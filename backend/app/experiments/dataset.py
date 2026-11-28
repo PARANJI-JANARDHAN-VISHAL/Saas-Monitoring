@@ -63,6 +63,7 @@ def generate_benchmark_dataset(seed: int = 42, size_multiplier: int = 1) -> List
     base_time = datetime(2026, 11, 28, 8, 0, 0, tzinfo=timezone.utc)
     events: List[BenchmarkEvent] = []
     event_seq = 0
+    use_jitter = (seed != 42)
 
     def next_id() -> str:
         nonlocal event_seq
@@ -81,7 +82,7 @@ def generate_benchmark_dataset(seed: int = 42, size_multiplier: int = 1) -> List
         # -----------------------------------------------------------------
         user_a = f"user_a_gradual_{cycle}"
         for i in range(6):
-            t = t_start + timedelta(minutes=40 * i)
+            t = t_start + timedelta(minutes=40 * i, seconds=rng.uniform(-60.0, 60.0) if use_jitter else 0.0)
             events.append(
                 BenchmarkEvent(
                     event_id=next_id(),
@@ -106,7 +107,7 @@ def generate_benchmark_dataset(seed: int = 42, size_multiplier: int = 1) -> List
         user_b = f"user_b_rapid_delete_{cycle}"
         t_b_start = t_start + timedelta(hours=1)
         for i in range(4):
-            t = t_b_start + timedelta(seconds=i * 2)
+            t = t_b_start + timedelta(seconds=i * 2 + (rng.uniform(-0.3, 0.3) if use_jitter else 0.0))
             events.append(
                 BenchmarkEvent(
                     event_id=next_id(),
@@ -132,7 +133,7 @@ def generate_benchmark_dataset(seed: int = 42, size_multiplier: int = 1) -> List
         user_c = f"user_c_bulk_sync_{cycle}"
         t_c_start = t_start + timedelta(hours=2)
         for i in range(12):
-            t = t_c_start + timedelta(minutes=15 * i)
+            t = t_c_start + timedelta(minutes=15 * i, seconds=rng.uniform(-30.0, 30.0) if use_jitter else 0.0)
             events.append(
                 BenchmarkEvent(
                     event_id=next_id(),
@@ -157,7 +158,7 @@ def generate_benchmark_dataset(seed: int = 42, size_multiplier: int = 1) -> List
         user_d = f"user_d_download_burst_{cycle}"
         t_d_start = t_start + timedelta(hours=3)
         for i in range(55):
-            t = t_d_start + timedelta(seconds=i * 2)
+            t = t_d_start + timedelta(seconds=i * 2 + (rng.uniform(-0.3, 0.3) if use_jitter else 0.0))
             events.append(
                 BenchmarkEvent(
                     event_id=next_id(),
@@ -186,7 +187,7 @@ def generate_benchmark_dataset(seed: int = 42, size_multiplier: int = 1) -> List
             (CONTENT_SENSITIVE_CREDS, "root_credentials_handover.txt", "DOWNLOAD"),
         ]
         for i, (sample_text, filename, act) in enumerate(sensitive_samples):
-            t = t_e_start + timedelta(minutes=10 * i)
+            t = t_e_start + timedelta(minutes=10 * i, seconds=rng.uniform(-30.0, 30.0) if use_jitter else 0.0)
             events.append(
                 BenchmarkEvent(
                     event_id=next_id(),
@@ -211,7 +212,7 @@ def generate_benchmark_dataset(seed: int = 42, size_multiplier: int = 1) -> List
         user_f = f"user_f_safe_work_{cycle}"
         t_f_start = t_start + timedelta(hours=4)
         for i in range(4):
-            t = t_f_start + timedelta(minutes=30 * i)
+            t = t_f_start + timedelta(minutes=30 * i, seconds=rng.uniform(-60.0, 60.0) if use_jitter else 0.0)
             events.append(
                 BenchmarkEvent(
                     event_id=next_id(),

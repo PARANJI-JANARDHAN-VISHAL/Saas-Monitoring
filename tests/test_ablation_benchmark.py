@@ -294,3 +294,41 @@ def test_json_and_csv_report_generation(tmp_path: Path):
         assert "F1 Score" in row
         assert "Accuracy" in row
         assert "FPR" in row
+
+
+# -----------------------------------------------------------------------------
+# 11. Multi-Seed Deterministic Validation (Phase 8H)
+# -----------------------------------------------------------------------------
+def test_multi_seed_deterministic_validation():
+    """Verify benchmark metrics stability and mathematical consistency across diverse seeds."""
+    test_seeds = [42, 101, 202, 303, 404]
+    configs = get_all_configs()
+
+    for seed in test_seeds:
+        dataset = generate_benchmark_dataset(seed=seed)
+        assert len(dataset) == 85
+        # Verify chronological timestamp monotonicity
+        timestamps = [e.timestamp for e in dataset]
+        assert timestamps == sorted(timestamps)
+
+        runner = AblationBenchmarkRunner(seed=seed)
+        report = runner.run_all(dataset=dataset)
+        assert len(report.results) == 6
+
+        for result in report.results:
+            m = result.metrics
+            # Total events conservation: TP + FP + TN + FN == total_events == 85
+            assert m.true_positives + m.false_positives + m.true_negatives + m.false_negatives == 85
+            assert m.total_events == 85
+
+            # C4 through C6 must maintain zero false positives on benign users
+            if result.config_id in (ConfigurationId.C4, ConfigurationId.C5, ConfigurationId.C6):
+                assert m.false_positives == 0
+                assert m.false_positive_rate == 0.0
+                assert m.precision == 1.0
+
+            # C6 must achieve high recall (>= 95%) and F1 (>= 97%)
+            if result.config_id == ConfigurationId.C6:
+                assert m.recall >= 0.95
+                assert m.f1_score >= 0.97
+

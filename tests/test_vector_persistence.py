@@ -141,3 +141,39 @@ def test_vector_metadata_service_integration(tmp_path: Path):
     deleted = service.delete_file("doc_graph_01")
     assert deleted is True
     assert service.get_status()["total_indexed"] == 0
+
+
+def test_vector_persistence_corrupt_json_recovery_and_atomic_writes(tmp_path: Path):
+    """Verify graceful recovery from corrupt JSON files and atomic write protections."""
+    store_file = tmp_path / "corrupt_store.json"
+
+    # 1. Simulate corrupted JSON on disk
+    store_file.write_text("{'broken_json_syntax': True, invalid", encoding="utf-8")
+    assert store_file.exists()
+
+    # 2. LocalVectorDatabase must not crash; it logs a warning and starts empty
+    vdb = LocalVectorDatabase(persistence_path=store_file)
+    assert vdb.count() == 0
+    assert vdb.index == {}
+    assert vdb.metadata == {}
+
+    # 3. New insert safely restores a valid database
+    meta = {"name": "recovery_test.pdf", "sensitivity_tier": "SAFE"}
+    text = build_metadata_vector_text(meta)
+    vdb.insert("rec_01", text, meta)
+    assert vdb.count() == 1
+
+    # 4. Confirm disk file is now valid JSON
+    with open(store_file, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    assert "rec_01" in data["index"]
+
+    # 5. Simulate orphaned .tmp file from an interrupted write
+    tmp_store = store_file.with_suffix(".json.tmp")
+    tmp_store.write_text("{\"incomplete\": true}", encoding="utf-8")
+
+    # Reloading vdb must read the valid main file, unaffected by the .tmp file
+    vdb_reloaded = LocalVectorDatabase(persistence_path=store_file)
+    assert vdb_reloaded.count() == 1
+    assert "rec_01" in vdb_reloaded.index
+
