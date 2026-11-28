@@ -127,8 +127,9 @@ class EventMapper:
         action = cls.map_action(method, path, parsed_url.query, saas)
         resource_id = cls.extract_resource_info(path, saas)
         
+        event_id = str(uuid.uuid4())
         session_id = cls.get_identity_from_headers(headers)
-        validation = SaaSTokenValidator.validate_request_identity(headers, saas)
+        validation = SaaSTokenValidator.validate_request_identity(headers, saas, event_id=event_id)
         if validation.session_id:
             session_id = validation.session_id
         
@@ -156,7 +157,7 @@ class EventMapper:
         }
         
         return EventModel(
-            event_id=str(uuid.uuid4()),
+            event_id=event_id,
             user_id=user_id,
             session_id=session_id,
             saas_app=saas,

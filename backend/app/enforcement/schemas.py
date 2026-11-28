@@ -73,3 +73,24 @@ class EnforcementRecommendation(BaseModel):
 
 class RollbackRequest(BaseModel):
     reason: str = Field(min_length=3, max_length=500)
+
+
+class InlineEvaluationRequest(BaseModel):
+    user_id: Optional[str] = None
+    session_id: Optional[str] = None
+    saas_app: str
+    action: str
+    resource_id: Optional[str] = None
+    identity_status: Optional[str] = None
+    method: Optional[str] = None
+    path: Optional[str] = None
+    client_ip: Optional[str] = None
+
+
+class InlineEvaluationResponse(BaseModel):
+    decision: str = "ALLOW"
+    reason: str = "allowed_benign_request"
+    policy_id: str = "POL-DEFAULT-ALLOW"
+    risk_score: Optional[float] = None
+    user_enforcement_status: Optional[str] = None
+

@@ -15,6 +15,8 @@ from app.enforcement.schemas import (
     EnforcementRecommendation,
     EnforcementRequest,
     EnforcementResponseModel,
+    InlineEvaluationRequest,
+    InlineEvaluationResponse,
     RollbackRequest,
 )
 from app.enforcement.service import (
@@ -212,3 +214,79 @@ async def get_user_responses(
         .limit(limit)
     )
     return await cursor.to_list(length=limit)
+
+
+@router.post("/evaluate-request", response_model=InlineEvaluationResponse)
+async def evaluate_inline_request(
+    payload: InlineEvaluationRequest,
+    request: Request,
+):
+    """Evaluate real-time inline enforcement for intercepted SaaS requests.
+    
+    Inspects user status, target resource sensitivity, and risk profile.
+    Used by the transparent MITM proxy prior to upstream forwarding.
+    """
+    db = get_database()
+    if db is None:
+        return InlineEvaluationResponse(
+            decision="ALLOW",
+            reason="database_unavailable_fail_open",
+            policy_id="POL-DB-UNAVAILABLE-FAIL-OPEN",
+        )
+
+    # 1. Check user account enforcement status
+    if payload.user_id:
+        user = await db.users.find_one({"user_id": payload.user_id})
+        if user and user.get("enforcement_status") == "RESTRICTED":
+            await record_audit(
+                db,
+                payload.user_id,
+                user.get("role", "USER"),
+                "enforcement.inline_block",
+                "user",
+                payload.user_id,
+                "success",
+                reason="User account is restricted by administrator",
+                metadata={"saas_app": payload.saas_app, "action": payload.action},
+                client_ip=payload.client_ip or (request.client.host if request.client else None),
+            )
+            return InlineEvaluationResponse(
+                decision="BLOCK",
+                reason="User account is restricted by administrator",
+                policy_id="POL-RESTRICTED-USER",
+                user_enforcement_status="RESTRICTED",
+            )
+
+    # 2. Check target resource sensitivity if known in db.files
+    if payload.resource_id:
+        file_doc = await db.files.find_one({"file_id": payload.resource_id})
+        if file_doc:
+            sensitivity = file_doc.get("sensitivity_score") or 0.0
+            if sensitivity >= 60.0:
+                if payload.action in ("DELETE", "PERMISSION_CHANGE", "DOWNLOAD") and payload.identity_status != "VERIFIED":
+                    return InlineEvaluationResponse(
+                        decision="BLOCK",
+                        reason=f"Operation on sensitive resource ({sensitivity:.1f}) blocked for unverified identity",
+                        policy_id="POL-SENSITIVE-RESOURCE-PROTECT",
+                        risk_score=sensitivity,
+                    )
+
+    # 3. Check active critical risk assessment
+    if payload.user_id and payload.action in ("DELETE", "PERMISSION_CHANGE"):
+        critical_risk = await db.risk_assessments.find_one(
+            {"user_id": payload.user_id, "risk_category": "CRITICAL"},
+            sort=[("timestamp", -1)],
+        )
+        if critical_risk:
+            return InlineEvaluationResponse(
+                decision="BLOCK",
+                reason="Critical risk assessment restricts destructive operations",
+                policy_id="POL-CRITICAL-RISK-DESTRUCTIVE",
+                risk_score=critical_risk.get("overall_risk_score"),
+            )
+
+    return InlineEvaluationResponse(
+        decision="ALLOW",
+        reason="Allowed by security policy",
+        policy_id="POL-DEFAULT-ALLOW",
+    )

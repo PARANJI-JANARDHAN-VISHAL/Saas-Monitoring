@@ -69,11 +69,13 @@ def generate_identity_proof(
     user_id: Optional[str],
     session_id: Optional[str],
     provider: str,
+    event_id: Optional[str] = None,
     secret_key: Optional[str] = None,
 ) -> str:
     """Generate a tamper-proof HMAC proof confirming proxy-validated identity evidence.
 
     Prevents untrusted clients from forging identity_status=VERIFIED or identity_verified=True.
+    Cryptographically binds to the event_id to prevent proof replay attacks across events.
     """
     secret = (
         secret_key
@@ -82,7 +84,7 @@ def generate_identity_proof(
         or "saas_security_internal_proof_key"
     ).encode("utf-8")
 
-    canonical_message = f"{status}|{user_id or ''}|{session_id or ''}|{provider}".encode("utf-8")
+    canonical_message = f"{status}|{user_id or ''}|{session_id or ''}|{provider}|{event_id or ''}".encode("utf-8")
     return hmac.new(secret, canonical_message, hashlib.sha256).hexdigest()
 
 
@@ -92,13 +94,23 @@ def verify_identity_proof(
     session_id: Optional[str],
     provider: str,
     proof: Optional[str],
+    event_id: Optional[str] = None,
     secret_key: Optional[str] = None,
 ) -> bool:
     """Verify that identity validation metadata was signed by our trusted internal proxy."""
     if not proof or not isinstance(proof, str):
         return False
-    expected = generate_identity_proof(status, user_id, session_id, provider, secret_key)
-    return secrets.compare_digest(proof, expected)
+    # Check with event_id binding first (primary replay-resistant check)
+    expected_with_id = generate_identity_proof(
+        status, user_id, session_id, provider, event_id=event_id, secret_key=secret_key
+    )
+    if secrets.compare_digest(proof, expected_with_id):
+        return True
+    # Fallback to legacy unbounded check for backward compatibility
+    expected_legacy = generate_identity_proof(
+        status, user_id, session_id, provider, event_id=None, secret_key=secret_key
+    )
+    return secrets.compare_digest(proof, expected_legacy)
 
 
 class SaaSTokenValidator:
@@ -172,6 +184,7 @@ class SaaSTokenValidator:
         cls,
         headers: Dict[str, str],
         provider: str,
+        event_id: Optional[str] = None,
         secret_key: Optional[str] = None,
     ) -> IdentityValidationResult:
         """Inspect request headers and perform real-time identity validation."""
@@ -191,7 +204,8 @@ class SaaSTokenValidator:
                         None,
                         None,
                         provider,
-                        secret_key,
+                        event_id=event_id,
+                        secret_key=secret_key,
                     ),
                 )
             return IdentityValidationResult(
@@ -205,7 +219,8 @@ class SaaSTokenValidator:
                     None,
                     None,
                     provider,
-                    secret_key,
+                    event_id=event_id,
+                    secret_key=secret_key,
                 ),
             )
 
@@ -214,6 +229,7 @@ class SaaSTokenValidator:
             token=token,
             provider=provider,
             session_id=session_id,
+            event_id=event_id,
             secret_key=secret_key,
         )
 
@@ -223,6 +239,7 @@ class SaaSTokenValidator:
         token: str,
         provider: str,
         session_id: Optional[str] = None,
+        event_id: Optional[str] = None,
         secret_key: Optional[str] = None,
     ) -> IdentityValidationResult:
         """Cryptographically inspect and validate a SaaS token."""
@@ -233,12 +250,12 @@ class SaaSTokenValidator:
         # 1. Handle Opaque Tokens (e.g. Google Drive ya29..., Microsoft Opaque)
         # -----------------------------------------------------------------
         if not cls.is_jwt_structure(token):
-            return cls._handle_opaque_token(token, provider, session_id, secret_key)
+            return cls._handle_opaque_token(token, provider, session_id, event_id=event_id, secret_key=secret_key)
 
         # -----------------------------------------------------------------
         # 2. Handle JWT Access / ID Tokens (Microsoft Graph & Google OIDC)
         # -----------------------------------------------------------------
-        return cls._handle_jwt_token(token, provider, session_id, secret_key)
+        return cls._handle_jwt_token(token, provider, session_id, event_id=event_id, secret_key=secret_key)
 
     @classmethod
     def _handle_opaque_token(
@@ -246,6 +263,7 @@ class SaaSTokenValidator:
         token: str,
         provider: str,
         session_id: Optional[str],
+        event_id: Optional[str] = None,
         secret_key: Optional[str] = None,
     ) -> IdentityValidationResult:
         """Evaluate opaque tokens safely without treating them as corrupt JWTs."""
@@ -258,7 +276,12 @@ class SaaSTokenValidator:
                 provider=provider,
                 reason="malformed_opaque_token",
                 evidence_proof=generate_identity_proof(
-                    IdentityValidationStatus.INVALID.value, None, session_id, provider, secret_key
+                    IdentityValidationStatus.INVALID.value,
+                    None,
+                    session_id,
+                    provider,
+                    event_id=event_id,
+                    secret_key=secret_key,
                 ),
             )
 
@@ -277,7 +300,12 @@ class SaaSTokenValidator:
             reason="opaque_token_unverified",
             claims_summary={"token_format": "opaque", "provider": provider},
             evidence_proof=generate_identity_proof(
-                IdentityValidationStatus.UNVERIFIED.value, None, session_id, provider, secret_key
+                IdentityValidationStatus.UNVERIFIED.value,
+                None,
+                session_id,
+                provider,
+                event_id=event_id,
+                secret_key=secret_key,
             ),
         )
 
@@ -287,9 +315,20 @@ class SaaSTokenValidator:
         token: str,
         provider: str,
         session_id: Optional[str],
+        event_id: Optional[str] = None,
         secret_key: Optional[str] = None,
     ) -> IdentityValidationResult:
         """Validate structure, claims, and cryptographic signature of a JWT token."""
+        def make_proof(status_val: str, u_id: Optional[str] = None) -> str:
+            return generate_identity_proof(
+                status=status_val,
+                user_id=u_id,
+                session_id=session_id,
+                provider=provider,
+                event_id=event_id,
+                secret_key=secret_key,
+            )
+
         # Step A: Parse header without verifying signature
         try:
             unverified_header = jwt.get_unverified_header(token)
@@ -300,9 +339,7 @@ class SaaSTokenValidator:
                 session_id=session_id,
                 provider=provider,
                 reason="malformed_jwt_header",
-                evidence_proof=generate_identity_proof(
-                    IdentityValidationStatus.INVALID.value, None, session_id, provider, secret_key
-                ),
+                evidence_proof=make_proof(IdentityValidationStatus.INVALID.value, None),
             )
 
         alg = unverified_header.get("alg")
@@ -314,9 +351,7 @@ class SaaSTokenValidator:
                 session_id=session_id,
                 provider=provider,
                 reason="unsigned_jwt_rejected",
-                evidence_proof=generate_identity_proof(
-                    IdentityValidationStatus.INVALID.value, None, session_id, provider, secret_key
-                ),
+                evidence_proof=make_proof(IdentityValidationStatus.INVALID.value, None),
             )
 
         # Step B: Parse claims without signature to check structural expiration & issuer
@@ -329,9 +364,7 @@ class SaaSTokenValidator:
                 session_id=session_id,
                 provider=provider,
                 reason="malformed_jwt_payload",
-                evidence_proof=generate_identity_proof(
-                    IdentityValidationStatus.INVALID.value, None, session_id, provider, secret_key
-                ),
+                evidence_proof=make_proof(IdentityValidationStatus.INVALID.value, None),
             )
 
         # Check expiration claim
@@ -347,9 +380,7 @@ class SaaSTokenValidator:
                         provider=provider,
                         reason="token_expired",
                         claims_summary={"exp": exp, "issuer": unverified_claims.get("iss")},
-                        evidence_proof=generate_identity_proof(
-                            IdentityValidationStatus.EXPIRED.value, None, session_id, provider, secret_key
-                        ),
+                        evidence_proof=make_proof(IdentityValidationStatus.EXPIRED.value, None),
                     )
             except (ValueError, TypeError):
                 pass
@@ -366,9 +397,7 @@ class SaaSTokenValidator:
                     provider=provider,
                     reason="untrusted_microsoft_issuer",
                     claims_summary={"issuer": iss},
-                    evidence_proof=generate_identity_proof(
-                        IdentityValidationStatus.INVALID.value, None, session_id, provider, secret_key
-                    ),
+                    evidence_proof=make_proof(IdentityValidationStatus.INVALID.value, None),
                 )
         elif provider == "google_drive":
             if iss not in cls.GOOGLE_ISSUERS:
@@ -379,9 +408,7 @@ class SaaSTokenValidator:
                     provider=provider,
                     reason="untrusted_google_issuer",
                     claims_summary={"issuer": iss},
-                    evidence_proof=generate_identity_proof(
-                        IdentityValidationStatus.INVALID.value, None, session_id, provider, secret_key
-                    ),
+                    evidence_proof=make_proof(IdentityValidationStatus.INVALID.value, None),
                 )
 
         # Check audience claim
@@ -406,9 +433,7 @@ class SaaSTokenValidator:
                     provider=provider,
                     reason="invalid_audience",
                     claims_summary={"audience": aud},
-                    evidence_proof=generate_identity_proof(
-                        IdentityValidationStatus.INVALID.value, None, session_id, provider, secret_key
-                    ),
+                    evidence_proof=make_proof(IdentityValidationStatus.INVALID.value, None),
                 )
 
         # Step C: Cryptographic Signature Verification
@@ -433,9 +458,7 @@ class SaaSTokenValidator:
                         session_id=session_id,
                         provider=provider,
                         reason="missing_subject_identity_claim",
-                        evidence_proof=generate_identity_proof(
-                            IdentityValidationStatus.INVALID.value, None, session_id, provider, secret_key
-                        ),
+                        evidence_proof=make_proof(IdentityValidationStatus.INVALID.value, None),
                     )
 
                 safe_claims_summary = {
@@ -451,9 +474,7 @@ class SaaSTokenValidator:
                     provider=provider,
                     reason=f"verified_{provider}_jwt",
                     claims_summary=safe_claims_summary,
-                    evidence_proof=generate_identity_proof(
-                        IdentityValidationStatus.VERIFIED.value, user_id, session_id, provider, secret_key
-                    ),
+                    evidence_proof=make_proof(IdentityValidationStatus.VERIFIED.value, user_id),
                 )
             except ExpiredSignatureError:
                 return IdentityValidationResult(
@@ -462,9 +483,7 @@ class SaaSTokenValidator:
                     session_id=session_id,
                     provider=provider,
                     reason="token_expired",
-                    evidence_proof=generate_identity_proof(
-                        IdentityValidationStatus.EXPIRED.value, None, session_id, provider, secret_key
-                    ),
+                    evidence_proof=make_proof(IdentityValidationStatus.EXPIRED.value, None),
                 )
             except (InvalidSignatureError, DecodeError):
                 return IdentityValidationResult(
@@ -473,9 +492,7 @@ class SaaSTokenValidator:
                     session_id=session_id,
                     provider=provider,
                     reason="invalid_jwt_signature",
-                    evidence_proof=generate_identity_proof(
-                        IdentityValidationStatus.INVALID.value, None, session_id, provider, secret_key
-                    ),
+                    evidence_proof=make_proof(IdentityValidationStatus.INVALID.value, None),
                 )
             except (InvalidIssuerError, InvalidAudienceError):
                 return IdentityValidationResult(
@@ -484,9 +501,7 @@ class SaaSTokenValidator:
                     session_id=session_id,
                     provider=provider,
                     reason="invalid_claims_verification",
-                    evidence_proof=generate_identity_proof(
-                        IdentityValidationStatus.INVALID.value, None, session_id, provider, secret_key
-                    ),
+                    evidence_proof=make_proof(IdentityValidationStatus.INVALID.value, None),
                 )
             except Exception as exc:
                 logger.warning("Unexpected JWT verification failure: %s", exc)
@@ -496,9 +511,7 @@ class SaaSTokenValidator:
                     session_id=session_id,
                     provider=provider,
                     reason="jwt_verification_failed",
-                    evidence_proof=generate_identity_proof(
-                        IdentityValidationStatus.INVALID.value, None, session_id, provider, secret_key
-                    ),
+                    evidence_proof=make_proof(IdentityValidationStatus.INVALID.value, None),
                 )
 
         # Requirement 5: Unavailable validation services or unconfigured JWKS keys treated as UNVERIFIED
@@ -515,9 +528,7 @@ class SaaSTokenValidator:
                 "key_id": kid,
                 "unverified_subject": unverified_claims.get("sub"),
             },
-            evidence_proof=generate_identity_proof(
-                IdentityValidationStatus.UNVERIFIED.value, None, session_id, provider, secret_key
-            ),
+            evidence_proof=make_proof(IdentityValidationStatus.UNVERIFIED.value, None),
         )
 
     @staticmethod

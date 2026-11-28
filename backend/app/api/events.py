@@ -53,6 +53,7 @@ async def create_event(
         session_id=event.session_id,
         provider=event.saas_app,
         proof=proof,
+        event_id=event.event_id,
     )
 
     if raw_status == IdentityValidationStatus.VERIFIED.value and is_trusted_proof:

@@ -190,3 +190,85 @@ async def test_unknown_risk_returns_404(client, db):
         "/api/enforcement/respond", json={"risk_id": "missing"}, headers=admin
     )
     assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_evaluate_request_allows_normal_active_user(client, db):
+    await create_user("enf-eval-user")
+    res = await client.post(
+        "/api/enforcement/evaluate-request",
+        json={
+            "user_id": "enf-eval-user",
+            "saas_app": "onedrive",
+            "action": "ACCESS",
+            "identity_status": "VERIFIED",
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["decision"] == "ALLOW"
+    assert data["policy_id"] == "POL-DEFAULT-ALLOW"
+
+
+@pytest.mark.asyncio
+async def test_evaluate_request_blocks_restricted_user(client, db):
+    await create_user("enf-restricted-user")
+    await db.users.update_one(
+        {"user_id": "enf-restricted-user"},
+        {"$set": {"enforcement_status": "RESTRICTED"}},
+    )
+    res = await client.post(
+        "/api/enforcement/evaluate-request",
+        json={
+            "user_id": "enf-restricted-user",
+            "saas_app": "onedrive",
+            "action": "DOWNLOAD",
+            "identity_status": "VERIFIED",
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["decision"] == "BLOCK"
+    assert data["policy_id"] == "POL-RESTRICTED-USER"
+    assert "restricted" in data["reason"].lower()
+
+
+@pytest.mark.asyncio
+async def test_evaluate_request_protects_sensitive_file(client, db):
+    # Insert sensitive file
+    await db.files.insert_one({
+        "file_id": "sensitive-financial-doc-99",
+        "name": "financial_records.xlsx",
+        "sensitivity_score": 85.0,
+        "source": "onedrive",
+    })
+
+    # Unverified identity attempt to download
+    res_unverified = await client.post(
+        "/api/enforcement/evaluate-request",
+        json={
+            "user_id": None,
+            "saas_app": "onedrive",
+            "action": "DOWNLOAD",
+            "resource_id": "sensitive-financial-doc-99",
+            "identity_status": "UNVERIFIED",
+        },
+    )
+    assert res_unverified.status_code == 200
+    assert res_unverified.json()["decision"] == "BLOCK"
+    assert res_unverified.json()["policy_id"] == "POL-SENSITIVE-RESOURCE-PROTECT"
+
+    # Verified identity attempt to download
+    res_verified = await client.post(
+        "/api/enforcement/evaluate-request",
+        json={
+            "user_id": "audited-manager",
+            "saas_app": "onedrive",
+            "action": "DOWNLOAD",
+            "resource_id": "sensitive-financial-doc-99",
+            "identity_status": "VERIFIED",
+        },
+    )
+    assert res_verified.status_code == 200
+    assert res_verified.json()["decision"] == "ALLOW"
+
