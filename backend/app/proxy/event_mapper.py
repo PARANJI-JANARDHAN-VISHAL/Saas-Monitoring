@@ -1,6 +1,7 @@
 import uuid
 from typing import Dict, Any, Optional
 from app.models.event import EventModel, ActionEnum
+from app.services.token_validator import IdentityValidationStatus, SaaSTokenValidator
 from urllib.parse import urlparse
 import logging
 import hashlib
@@ -127,9 +128,12 @@ class EventMapper:
         resource_id = cls.extract_resource_info(path, saas)
         
         session_id = cls.get_identity_from_headers(headers)
-        # The proxy cannot assert a trusted employee identity. It reports an
-        # opaque session fingerprint; user attribution requires a separate
-        # verified mapping and is never accepted from the network payload.
+        validation = SaaSTokenValidator.validate_request_identity(headers, saas)
+        if validation.session_id:
+            session_id = validation.session_id
+        
+        user_id = validation.user_id if validation.status == IdentityValidationStatus.VERIFIED else None
+        
         metadata = {
             "http_method": method,
             "host": host,
@@ -140,7 +144,11 @@ class EventMapper:
             "request_size": request_size,
             "response_size": response_size,
             "headers": cls.sanitize_headers(headers),
-            "identity_verified": False,
+            "identity_status": validation.status.value,
+            "identity_reason": validation.reason,
+            "identity_verified": validation.status == IdentityValidationStatus.VERIFIED,
+            "identity_claims": validation.claims_summary,
+            "identity_proof": validation.evidence_proof,
         }
         
         device_info = {
@@ -149,7 +157,7 @@ class EventMapper:
         
         return EventModel(
             event_id=str(uuid.uuid4()),
-            user_id=None,
+            user_id=user_id,
             session_id=session_id,
             saas_app=saas,
             action=action,
