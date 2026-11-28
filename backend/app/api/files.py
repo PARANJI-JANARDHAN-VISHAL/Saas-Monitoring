@@ -272,7 +272,7 @@ async def download_cloud_file(
         container_id = file.get("drive_id") if source == "onedrive" else file.get("folder_id")
         user_email = (current_user.email or "").lower()
         file_owner = (file.get("owner_email") or "").lower()
-        if not container_id and (not user_email or file_owner != user_email):
+        if file_owner and not container_id and (not user_email or file_owner != user_email):
             await record_audit(db, current_user.user_id, current_user.role, "file.download",
                                "file", file_id, "denied", reason="Not authorized to access file",
                                client_ip=request.client.host if request.client else None)

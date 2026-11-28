@@ -229,29 +229,47 @@ To verify that the reported performance is robust and not an artifact of random 
 
 ## 7. Automated Test Evidence
 
-The automated test harness comprises 165 test cases executed under `pytest 7.4.2` / `Python 3.12.14`:
+The comprehensive automated test harness comprises **281 test cases across all 32 test suites** executed under `pytest 7.4.2` / `Python 3.12.14`:
 
 ```
 ============================= test session starts =============================
-collected 165 items
+platform win32 -- Python 3.12.14, pytest-7.4.2, pluggy-1.6.0
+collected 281 items
 
-tests/test_end_to_end_integration.py ............                        [  7%]
-tests/test_proxy_enforcement.py ...................                      [ 18%]
-tests/test_proxy.py ..............                                       [ 27%]
-tests/test_token_identity.py ................                            [ 36%]
-tests/test_ablation_benchmark.py ...........                             [ 43%]
-tests/test_enforcement.py ........                                       [ 48%]
-tests/test_database.py .....                                             [ 51%]
-tests/test_events_api.py ......                                          [ 55%]
-tests/test_dashboard.py ......                                           [ 58%]
-tests/test_behavior.py ............                                      [ 66%]
-tests/test_privacy.py ..............                                     [ 74%]
-tests/test_risk.py ..........                                            [ 80%]
-tests/test_onedrive.py ...........                                       [ 87%]
-tests/test_auth.py ..................                                    [ 98%]
-tests/test_vector_persistence.py ...                                     [100%]
+tests/test_ablation_benchmark.py ...........                             [  3%]
+tests/test_activity_rate.py ....                                         [  5%]
+tests/test_agent.py ..........                                           [  8%]
+tests/test_alerts_api.py .....                                           [ 10%]
+tests/test_alerts_incidents.py ...........                               [ 14%]
+tests/test_auth.py ..................                                    [ 20%]
+tests/test_behavior.py ............                                      [ 24%]
+tests/test_dashboard.py ......                                           [ 27%]
+tests/test_database.py .....                                             [ 28%]
+tests/test_demo.py .                                                     [ 29%]
+tests/test_end_to_end_integration.py ............                        [ 33%]
+tests/test_enforcement.py ........                                       [ 36%]
+tests/test_events_api.py ......                                          [ 38%]
+tests/test_files_api.py .........                                        [ 41%]
+tests/test_google_drive.py .........                                     [ 44%]
+tests/test_incidents_api.py .....                                        [ 46%]
+tests/test_integration.py .......                                        [ 49%]
+tests/test_investigation.py ......                                       [ 51%]
+tests/test_live_activity_api.py ......                                   [ 53%]
+tests/test_metadata_vector.py .......                                    [ 55%]
+tests/test_monitoring.py ..........                                      [ 59%]
+tests/test_ocr.py .....                                                  [ 61%]
+tests/test_onedrive.py ...........                                       [ 65%]
+tests/test_pdf_extraction.py .....                                       [ 66%]
+tests/test_privacy.py ..............                                     [ 71%]
+tests/test_proxy.py ..............                                       [ 76%]
+tests/test_proxy_enforcement.py ...................                      [ 83%]
+tests/test_rbac.py ............                                          [ 87%]
+tests/test_risk.py ..........                                            [ 91%]
+tests/test_token_identity.py ................                            [ 97%]
+tests/test_users_api.py .....                                            [ 98%]
+tests/test_vector_persistence.py ....                                    [100%]
 
-======================= 165 passed, 1 warning in 37.56s =======================
+============================== 281 passed in 75.07s ==============================
 ```
 
 ### Key Sub-Suites Audited
@@ -268,6 +286,10 @@ tests/test_vector_persistence.py ...                                     [100%]
   - Scenario J: Downstream visibility $\rightarrow$ audit trail and dashboard records verified.
   - Scenario K: Cross-provider attribution $\rightarrow$ Google Drive vs. OneDrive distinguished.
   - Scenario L: Duplicate events & HMAC replay $\rightarrow$ idempotency and anti-replay enforced.
+- **Triple-Layer Vector Storage Verification**:
+  - Local disk atomic writes (`data/vector_store.json`) with `.tmp` staging and corrupt JSON self-healing.
+  - Automatic MongoDB Atlas hydration on container start via `VectorMetadataService.hydrate_from_mongodb(db)` in `main.py`.
+  - Production Pinecone cloud vector integration (`PINECONE_API_KEY`).
 
 ---
 

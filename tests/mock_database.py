@@ -65,7 +65,21 @@ def _matches(doc, query):
                 return False
             continue
 
-        actual = doc.get(key)
+        if "." in key:
+            parts = key.split(".")
+            actual = doc
+            exists = True
+            for part in parts:
+                if isinstance(actual, dict) and part in actual:
+                    actual = actual[part]
+                else:
+                    actual = None
+                    exists = False
+                    break
+        else:
+            actual = doc.get(key)
+            exists = key in doc
+
         if key == "_id":
             if str(actual) != str(expected):
                 return False
@@ -81,7 +95,6 @@ def _matches(doc, query):
                 elif op == "$nin" and actual in val:
                     return False
                 elif op == "$exists":
-                    exists = key in doc
                     if exists != bool(val):
                         return False
                 elif op == "$lt" and not (actual is not None and actual < val):
@@ -179,6 +192,37 @@ class MockCollection:
                 lst = matched.setdefault(k, [])
                 lst.append(copy.deepcopy(val))
         return type("UpdateResult", (), {"matched_count": 1, "modified_count": 1, "upserted_id": None})()
+
+    async def find_one_and_update(self, filter, update, return_document=False, upsert=False, *args, **kwargs):
+        matched = None
+        for d in self.docs:
+            if _matches(d, filter):
+                matched = d
+                break
+        if not matched:
+            if upsert:
+                new_doc = copy.deepcopy(filter)
+                if "$set" in update:
+                    new_doc.update(update["$set"])
+                await self.insert_one(new_doc)
+                return copy.deepcopy(new_doc)
+            return None
+
+        old_doc = copy.deepcopy(matched)
+        if "$set" in update:
+            matched.update(copy.deepcopy(update["$set"]))
+        if "$addToSet" in update:
+            for k, val in update["$addToSet"].items():
+                lst = matched.setdefault(k, [])
+                if val not in lst:
+                    lst.append(copy.deepcopy(val))
+        if "$push" in update:
+            for k, val in update["$push"].items():
+                lst = matched.setdefault(k, [])
+                lst.append(copy.deepcopy(val))
+        if return_document:
+            return copy.deepcopy(matched)
+        return old_doc
 
     async def update_many(self, query, update, upsert=False):
         count = 0

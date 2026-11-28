@@ -301,7 +301,7 @@ def test_json_and_csv_report_generation(tmp_path: Path):
 # -----------------------------------------------------------------------------
 def test_multi_seed_deterministic_validation():
     """Verify benchmark metrics stability and mathematical consistency across diverse seeds."""
-    test_seeds = [42, 101, 202, 303, 404]
+    test_seeds = [42, 101, 202, 303, 404, 505, 606, 707, 808, 909, 1001]
     configs = get_all_configs()
 
     for seed in test_seeds:

@@ -177,3 +177,52 @@ def test_vector_persistence_corrupt_json_recovery_and_atomic_writes(tmp_path: Pa
     assert vdb_reloaded.count() == 1
     assert "rec_01" in vdb_reloaded.index
 
+
+@pytest.mark.asyncio
+async def test_vector_service_hydrate_from_mongodb():
+    """Verify that VectorMetadataService rehydrates vectors from MongoDB records after container restart."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    mock_db = MagicMock()
+    mock_cursor = MagicMock()
+    mock_cursor.to_list = AsyncMock(
+        return_value=[
+            {
+                "file_id": "f_atlas_01",
+                "name": "executive_payroll_compensation.xlsx",
+                "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "sensitivity_tier": "HIGH_RISK",
+                "sensitivity_score": 85,
+                "sharing_scope": "external",
+                "vector_tokens": "executive payroll compensation fmt_xlsx tier_high_risk scope_external",
+            },
+            {
+                "file_id": "f_atlas_02",
+                "name": "annual_public_calendar.pdf",
+                "mime_type": "application/pdf",
+                "sensitivity_tier": "SAFE",
+                "sensitivity_score": 5,
+                "sharing_scope": "public",
+                "vector_tokens": "annual public calendar fmt_pdf tier_safe scope_public",
+            },
+        ]
+    )
+    mock_db.files.find.return_value = mock_cursor
+
+    # Clean local store simulating a fresh cloud container start
+    fresh_local_db = LocalVectorDatabase()
+    service = VectorMetadataService(fresh_local_db)
+    assert fresh_local_db.count() == 0
+
+    # Hydrate from mock MongoDB
+    hydrated = await service.hydrate_from_mongodb(mock_db)
+    assert hydrated == 2
+    assert fresh_local_db.count() == 2
+    assert "f_atlas_01" in fresh_local_db.index
+    assert "f_atlas_02" in fresh_local_db.index
+
+    # Verify similarity search functions over the rehydrated vectors
+    similar = service.search_similar("f_atlas_01")
+    assert isinstance(similar, list)
+
+

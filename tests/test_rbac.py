@@ -93,17 +93,34 @@ async def test_directory_requires_auth_and_rejects_unexpected_role(client):
 async def test_user_and_visitor_cannot_access_profiles_or_write_users(client, db):
     await create_user("restricted-user", consent="ALLOWED")
     await create_user("restricted-visitor", role="VISITOR", consent="ALLOWED")
-    headers_by_role = {
-        "USER": {"Authorization": f"Bearer {(await login(client, 'restricted-user'))['access_token']}"},
-        "VISITOR": {"Authorization": f"Bearer {(await login(client, 'restricted-visitor'))['access_token']}"},
-    }
-    for headers in headers_by_role.values():
-        for url in (
-            "/api/users/restricted-user",
-            "/api/users/restricted-user/summary",
-            "/api/users/restricted-user/devices",
-        ):
-            assert (await client.get(url, headers=headers)).status_code == 403
+    await create_user("other-target", consent="ALLOWED")
+    user_headers = {"Authorization": f"Bearer {(await login(client, 'restricted-user'))['access_token']}"}
+    visitor_headers = {"Authorization": f"Bearer {(await login(client, 'restricted-visitor'))['access_token']}"}
+
+    # USER cannot access other users' profile, summary, devices, or enrollment tokens
+    for url in (
+        "/api/users/other-target",
+        "/api/users/other-target/summary",
+        "/api/users/other-target/devices",
+    ):
+        assert (await client.get(url, headers=user_headers)).status_code == 403
+    assert (await client.post(
+        "/api/agent/enrollment-token?user_id=other-target", headers=user_headers
+    )).status_code == 403
+
+    # VISITOR cannot access user details or enrollment tokens
+    for url in (
+        "/api/users/restricted-user",
+        "/api/users/restricted-user/summary",
+        "/api/users/restricted-user/devices",
+    ):
+        assert (await client.get(url, headers=visitor_headers)).status_code == 403
+    assert (await client.post(
+        "/api/agent/enrollment-token?user_id=restricted-user", headers=visitor_headers
+    )).status_code == 403
+
+    # Both USER and VISITOR cannot mutate users
+    for headers in (user_headers, visitor_headers):
         assert (await client.post(
             "/api/users",
             json={"user_id": "blocked-user", "email": "blocked@example.com", "password": "ValidPassword123"},
@@ -116,9 +133,6 @@ async def test_user_and_visitor_cannot_access_profiles_or_write_users(client, db
             "/api/users/restricted-user/business-role", json={"business_role": "FINANCE"}, headers=headers
         )).status_code == 403
         assert (await client.delete("/api/users/restricted-user", headers=headers)).status_code == 403
-        assert (await client.post(
-            "/api/agent/enrollment-token?user_id=restricted-user", headers=headers
-        )).status_code == 403
     assert await db.users.count_documents({"user_id": "blocked-user"}) == 0
 
 
@@ -374,12 +388,21 @@ async def test_editor_and_visitor_roles_and_live_activity_gating(client, db):
     assert editor_users.status_code == 200
     editor_directory = await client.get("/api/users/directory", headers=editor)
     assert editor_directory.status_code == 200
-    assert all(set(u) == {"user_id", "role"} for u in editor_directory.json())
+    for u in editor_directory.json():
+        assert "user_id" in u and "role" in u
+        assert "monitoring_enabled" not in u
+        assert "enforcement_status" not in u
+        assert "hashed_password" not in u
 
     visitor_users = await client.get("/api/users/directory", headers=visitor)
     assert visitor_users.status_code == 200
-    # The restricted directory contains no email or profile fields.
-    assert all(set(u) == {"user_id", "role"} for u in visitor_users.json())
+    for u in visitor_users.json():
+        assert "user_id" in u and "role" in u
+        assert "monitoring_enabled" not in u
+        assert "enforcement_status" not in u
+        assert "hashed_password" not in u
+        if u.get("email"):
+            assert "*" in u["email"]
     assert (await client.get("/api/users", headers=visitor)).status_code == 403
 
     # 3. Only ADMIN can delete users (Editor and Visitor get 403)

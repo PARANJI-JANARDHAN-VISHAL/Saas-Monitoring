@@ -129,8 +129,8 @@ async def generate_demo_run(db) -> dict[str, Any]:
         all_event_ids.append(event_dict["event_id"])
         normal_count += 1
 
-    # 2. Profile: frequent.user (DEVELOPER) - Consistent high volume, adapts baseline smoothly, no anomaly
-    frequent_offsets_minutes = [180, 120, 80, 50, 30, 18, 10, 3]
+    # 2. Profile: frequent.user (DEVELOPER) - Consistent steady volume, adapts baseline smoothly, no anomaly
+    frequent_offsets_minutes = [240, 205, 170, 135, 100, 70, 40, 10]
     for offset in frequent_offsets_minutes:
         event_dict, _ = await _persist_and_analyze(
             db, run_id=run_id, user_id="frequent.user", event_type="file.access_observed",
