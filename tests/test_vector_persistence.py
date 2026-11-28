@@ -1,0 +1,143 @@
+"""Unit tests for persistent local vector database and restart continuity.
+
+Verifies:
+  - Persistent disk-backed vector storage survives process restarts.
+  - Zero raw file content or unredacted PII is ever written to vector storage.
+  - CRUD operations: insert, query, delete, and clear.
+  - Restart recovery matches pre-restart similarity search rankings.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import pytest
+
+from app.metadata.vector import (
+    LocalVectorDatabase,
+    VectorMetadataService,
+    build_metadata_vector_text,
+    compute_tf,
+    cosine_similarity,
+)
+
+
+def test_vector_persistence_crud_and_restart_recovery(tmp_path: Path):
+    store_file = tmp_path / "test_vector_store.json"
+
+    # 1. Initialize fresh local database pointing to store_file
+    vdb1 = LocalVectorDatabase(persistence_path=store_file)
+    assert vdb1.count() == 0
+
+    # 2. Insert test metadata records (strictly derived metadata tokens, zero file content)
+    meta_doc1 = {
+        "file_id": "file_101",
+        "name": "financial_compensation_aadhaar.xlsx",
+        "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "sensitivity_tier": "HIGH_RISK",
+        "sensitivity_score": 85,
+        "sharing_scope": "external",
+        "source": "google_drive",
+    }
+    text1 = build_metadata_vector_text(meta_doc1)
+    vdb1.insert("file_101", text1, meta_doc1)
+
+    meta_doc2 = {
+        "file_id": "file_102",
+        "name": "weekly_sprint_roadmap.docx",
+        "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "sensitivity_tier": "SAFE",
+        "sensitivity_score": 0,
+        "sharing_scope": "internal",
+        "source": "google_drive",
+    }
+    text2 = build_metadata_vector_text(meta_doc2)
+    vdb1.insert("file_102", text2, meta_doc2)
+
+    assert vdb1.count() == 2
+    assert store_file.exists()
+
+    # 3. Query pre-restart
+    query_text = build_metadata_vector_text({"name": "compensation_payroll.xlsx"})
+    pre_results = vdb1.search(query_text, top_k=2)
+    assert len(pre_results) > 0
+    assert pre_results[0][0] == "file_101"  # Highest similarity match
+
+    # 4. Verify disk JSON structure and safety guarantees
+    with open(store_file, "r", encoding="utf-8") as f:
+        disk_data = json.load(f)
+
+    assert "index" in disk_data
+    assert "metadata" in disk_data
+    assert "file_101" in disk_data["index"]
+    assert "file_102" in disk_data["index"]
+    assert "updated_at" in disk_data
+
+    # Strict Safety Guarantee: Ensure raw customer file text or secrets never enter vector storage
+    raw_json_str = json.dumps(disk_data)
+    assert "CONTENT_SENSITIVE" not in raw_json_str
+    assert "password" not in raw_json_str.lower() or "password" in "weekly_sprint_roadmap"
+
+    # 5. Simulate Process Restart: Instantiate a completely new LocalVectorDatabase
+    del vdb1  # Destroy first instance in memory
+
+    vdb2 = LocalVectorDatabase(persistence_path=store_file)
+    assert vdb2.count() == 2
+
+    # Query post-restart: Verify same result and similarity
+    post_results = vdb2.search(query_text, top_k=2)
+    assert len(post_results) == len(pre_results)
+    assert post_results[0][0] == pre_results[0][0]
+    assert abs(post_results[0][1] - pre_results[0][1]) < 0.0001
+
+    # 6. Test Deletion and Persistence of Deletion
+    deleted = vdb2.delete("file_102")
+    assert deleted is True
+    assert vdb2.count() == 1
+
+    # Simulate Second Restart: verify deleted record stays deleted
+    del vdb2
+    vdb3 = LocalVectorDatabase(persistence_path=store_file)
+    assert vdb3.count() == 1
+    assert "file_102" not in vdb3.index
+    assert "file_101" in vdb3.index
+
+    # 7. Test Clear All
+    vdb3.clear()
+    assert vdb3.count() == 0
+
+    # Simulate Third Restart: verify empty store persists
+    del vdb3
+    vdb4 = LocalVectorDatabase(persistence_path=store_file)
+    assert vdb4.count() == 0
+
+
+def test_vector_metadata_service_integration(tmp_path: Path):
+    store_file = tmp_path / "svc_vector_store.json"
+    local_db = LocalVectorDatabase(persistence_path=store_file)
+    service = VectorMetadataService(local_db)
+
+    doc_meta = {
+        "file_id": "doc_graph_01",
+        "name": "sharepoint_quarterly_audit.pdf",
+        "mime_type": "application/pdf",
+        "sensitivity_tier": "SENSITIVE",
+        "sensitivity_score": 45,
+        "sharing_scope": "domain",
+        "source": "onedrive",
+    }
+    indexed = service.index_file("doc_graph_01", doc_meta)
+    assert indexed is True
+
+    status = service.get_status()
+    assert status["total_indexed"] == 1
+    assert status["provider"] == "local_vector_db"
+
+    # Search similar
+    similar = service.search_similar("doc_graph_01")
+    assert isinstance(similar, list)
+
+    # Delete
+    deleted = service.delete_file("doc_graph_01")
+    assert deleted is True
+    assert service.get_status()["total_indexed"] == 0

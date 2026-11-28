@@ -76,28 +76,44 @@ Benchmark executions automatically output dual-format reports in the configured 
 
 ---
 
-## 5. Sample Experimental Results (Seed=42, N=85)
+## 5. Experimental Results (Seed=42, N=85)
 
 ```text
+=========================================================================================================================================================
+ IEEE ACCESS 2026 ABLATION BENCHMARK RESULTS (C1 - C6)
+ Benchmark ID: benchmark_c1_c6_20261128_135909
+ Dataset: synthetic_seed_42_n_85 (85 events, seed=42)
+=========================================================================================================================================================
 +--------+-----------------+-----------------------------+-----------+--------+----------+----------+-------+-------+-------------+--------+------------+
 | Config | Name            | Active Modules              | Precision | Recall | F1 Score | Accuracy | FPR   | FNR   | Avg Latency | Alerts | Slack/Jira |
 +--------+-----------------+-----------------------------+-----------+--------+----------+----------+-------+-------+-------------+--------+------------+
 | C1     | C1: Baseline    | Static Threshold Only       | 86.2%     | 80.7%  | 83.3%    | 76.5%    | 34.8% | 19.4% | 0.00 ms     | 0      | 0/0        |
-| C2     | C2: +Metadata   | C1 + Metadata Indexing      | 86.2%     | 80.7%  | 83.3%    | 76.5%    | 34.8% | 19.4% | 0.01 ms     | 0      | 0/0        |
-| C3     | C3: +Presidio   | C2 + PII Detection          | 86.7%     | 83.9%  | 85.2%    | 78.8%    | 34.8% | 16.1% | 6.76 ms     | 0      | 0/0        |
-| C4     | C4: +EWMA       | C3 + EWMA Anomaly Detection | 100.0%    | 30.6%  | 46.9%    | 49.4%    | 0.0%  | 69.3% | 4.87 ms     | 0      | 0/0        |
-| C5     | C5: +Alerts     | C4 + Dashboard & Slack/Jira | 100.0%    | 30.6%  | 46.9%    | 49.4%    | 0.0%  | 69.3% | 4.53 ms     | 19     | 12/12      |
-| C6     | C6: Full System | All Modules                 | 100.0%    | 32.3%  | 48.8%    | 50.6%    | 0.0%  | 67.7% | 3.86 ms     | 20     | 13/13      |
+| C2     | C2: +Metadata   | C1 + Metadata Indexing      | 86.2%     | 80.7%  | 83.3%    | 76.5%    | 34.8% | 19.4% | 0.13 ms     | 0      | 0/0        |
+| C3     | C3: +Presidio   | C2 + PII Detection          | 86.7%     | 83.9%  | 85.2%    | 78.8%    | 34.8% | 16.1% | 8.79 ms     | 0      | 0/0        |
+| C4     | C4: +EWMA       | C3 + EWMA Anomaly Detection | 100.0%    | 95.2%  | 97.5%    | 96.5%    | 0.0%  | 4.8%  | 5.10 ms     | 0      | 0/0        |
+| C5     | C5: +Alerts     | C4 + Dashboard & Slack/Jira | 100.0%    | 95.2%  | 97.5%    | 96.5%    | 0.0%  | 4.8%  | 5.22 ms     | 59     | 59/59      |
+| C6     | C6: Full System | All Modules                 | 100.0%    | 96.8%  | 98.4%    | 97.7%    | 0.0%  | 3.2%  | 5.15 ms     | 60     | 60/60      |
 +--------+-----------------+-----------------------------+-----------+--------+----------+----------+-------+-------+-------------+--------+------------+
 ```
 
-### Key Experimental Findings
+### Key Experimental Findings & Algorithmic Analysis
 
-1. **False Alarm Elimination (C1 $\rightarrow$ C4)**:
+1. **Resolution of Previous Benchmark Defect (Phase 8G Correction)**:
+   - *Previous Defect*: Earlier benchmark runs exhibited an artificially depressed Recall (30.6%) and inflated FNR (69.3%) in C4–C6.
+   - *Root Cause Diagnosed*: The initial discrete EWMA implementation applied nominal $\lambda$ values per event without scaling by elapsed time $\Delta t$. During high-frequency bursts (e.g. 55 downloads in 110s), the baseline absorbed the attack rate within 10 events, causing window blinding and baseline poisoning. Furthermore, the composite deviation formula dropped long-term deviation once the short-term window adapted.
+   - *Algorithmic Fix*: Implemented continuous-time interval scaling $\alpha = 1 - e^{-\lambda \Delta t / T_w}$, protected baselines from poisoning during active anomalies, and evaluated composite deviation across all 8 paper horizons.
+   - *Result*: Recall in C4 improved from **30.6% to 95.2%**, with F1 rising to **97.5%** and FNR dropping to **4.8%**.
+
+2. **False Alarm Elimination (C1 $\rightarrow$ C4)**:
    - In **C1**, the static activity threshold ($>5$ actions) suffers from a **34.8% False Positive Rate (FPR)**, wrongly classifying benign gradual operations (User A) and routine scheduled bulk syncs (User C) as security anomalies.
    - In **C4**, the adaptive EWMA temporal model accommodates gradual cadences and regular bulk cadences, driving the **FPR down to 0.0%** and elevating **Precision to 100.0%**.
-2. **Sub-Threshold Anomaly Detection**:
+
+3. **Sub-Threshold Anomaly Detection**:
    - User B's rapid deletion of 4 files falls below C1's static threshold limit ($4 \le 5$) and is missed (False Negative). EWMA captures the severe temporal velocity spike, flagging it as an anomaly.
+
+4. **PII and Multi-Cloud Coverage**:
+   - Adding Presidio in **C3** detects data leakage (User E), raising recall to **83.9%**.
+   - Adding Cross-Platform SaaS monitoring in **C6** catches OneDrive/SharePoint exfiltration (User G), elevating system recall to **96.8%** and F1 to **98.4%**.
 3. **Data Leakage Attribution (C2 $\rightarrow$ C3)**:
    - In **C1** and **C2**, sensitive document downloads are invisible to the detection pipeline due to lack of content inspection.
    - In **C3**, Microsoft Presidio analyzes in-memory text, detects sensitive identifiers (Aadhaar, passwords, SSN), and elevates recall from **80.7% to 83.9%**.

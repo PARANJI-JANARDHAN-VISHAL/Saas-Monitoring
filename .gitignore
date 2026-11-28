@@ -12,3 +12,5 @@ credentials/token.json
 node_modules/
 dist/
 *.log
+data/
+

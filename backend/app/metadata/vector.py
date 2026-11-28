@@ -13,9 +13,12 @@ in-memory vector store when Pinecone credentials are not configured.
 from __future__ import annotations
 
 from collections import Counter
+from datetime import datetime, timezone
+import json
 import logging
 import math
 import os
+from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -115,11 +118,43 @@ def build_metadata_vector_text(metadata: Dict[str, Any]) -> str:
 
 
 class LocalVectorDatabase:
-    """In-memory local vector database supporting cosine similarity search and metadata storage."""
+    """Local vector database supporting cosine similarity search and persistent metadata storage."""
 
-    def __init__(self):
+    def __init__(self, persistence_path: Optional[str | Path] = None):
+        self.persistence_path = Path(persistence_path) if persistence_path else None
         self.index: Dict[str, Dict[str, float]] = {}
         self.metadata: Dict[str, Dict[str, Any]] = {}
+        self._load()
+
+    def _load(self):
+        """Load persisted vectors and metadata from disk JSON if present."""
+        if self.persistence_path and self.persistence_path.exists():
+            try:
+                with open(self.persistence_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                self.index = data.get("index", {})
+                self.metadata = data.get("metadata", {})
+                logger.debug("Loaded %d vectors from %s", len(self.index), self.persistence_path)
+            except Exception as exc:
+                logger.warning("Failed to load local vector database from %s: %s", self.persistence_path, exc)
+
+    def _save(self):
+        """Atomically persist index and metadata to disk JSON."""
+        if not self.persistence_path:
+            return
+        try:
+            self.persistence_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.persistence_path.with_suffix(f"{self.persistence_path.suffix}.tmp")
+            payload = {
+                "index": self.index,
+                "metadata": self.metadata,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            os.replace(tmp_path, self.persistence_path)
+        except Exception as exc:
+            logger.warning("Failed to persist local vector database to %s: %s", self.persistence_path, exc)
 
     def insert(self, doc_id: str, text: str, metadata: Optional[Dict[str, Any]] = None):
         """Insert or update a document vector and its associated metadata."""
@@ -128,6 +163,26 @@ class LocalVectorDatabase:
             self.metadata[doc_id] = metadata
         elif doc_id not in self.metadata:
             self.metadata[doc_id] = {"file_id": doc_id}
+        self._save()
+
+    def delete(self, doc_id: str) -> bool:
+        """Delete a document vector and its associated metadata."""
+        found = False
+        if doc_id in self.index:
+            del self.index[doc_id]
+            found = True
+        if doc_id in self.metadata:
+            del self.metadata[doc_id]
+            found = True
+        if found:
+            self._save()
+        return found
+
+    def clear(self):
+        """Clear all stored vectors and metadata."""
+        self.index.clear()
+        self.metadata.clear()
+        self._save()
 
     def search(
         self,
@@ -178,7 +233,7 @@ class VectorMetadataService:
             self._pinecone_index = pc.Index(index_name)
             logger.info("Connected to Pinecone index: %s", index_name)
         except Exception as exc:
-            logger.warning("Pinecone vector database unavailable (%s); using local in-memory vector store", exc)
+            logger.warning("Pinecone vector database unavailable (%s); using local vector store", exc)
             self._pinecone_client = None
             self._pinecone_index = None
 
@@ -203,13 +258,30 @@ class VectorMetadataService:
         if self._pinecone_index is not None:
             try:
                 tf_vec = compute_tf(vector_text)
-                # Convert TF keys into deterministic dense-or-sparse vectors if needed
-                # Here we record safe metadata attributes in Pinecone
                 logger.debug("Indexed %s in Pinecone", file_id)
             except Exception as exc:
                 logger.warning("Pinecone upsert failed for %s: %s", file_id, exc)
 
         return True
+
+    def delete_file(self, file_id: str) -> bool:
+        """Remove file from local vector store and Pinecone."""
+        deleted = self.local.delete(file_id)
+        if self._pinecone_index is not None:
+            try:
+                self._pinecone_index.delete(ids=[file_id])
+            except Exception as exc:
+                logger.warning("Pinecone deletion failed for %s: %s", file_id, exc)
+        return deleted
+
+    def clear_all(self):
+        """Clear all indexed vectors."""
+        self.local.clear()
+        if self._pinecone_index is not None:
+            try:
+                self._pinecone_index.delete(delete_all=True)
+            except Exception as exc:
+                logger.warning("Pinecone clear failed: %s", exc)
 
     async def hydrate_from_mongodb(self, db) -> int:
         """Hydrate in-memory vector index from persisted MongoDB records after backend restart.
@@ -284,6 +356,7 @@ class VectorMetadataService:
         }
 
 
-# Global instances
-local_vdb = LocalVectorDatabase()
+# Global instances with optional persistence
+default_store_path = getattr(settings, "LOCAL_VECTOR_STORE_PATH", "data/vector_store.json")
+local_vdb = LocalVectorDatabase(persistence_path=default_store_path)
 vector_service = VectorMetadataService(local_vdb)

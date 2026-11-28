@@ -55,16 +55,18 @@ async def analyze_behavior(
         if not hasattr(profile, "recent_downloads") or profile.recent_downloads is None:
             profile.recent_downloads = []
 
-        # 2. Calculate rate
+        # 2. Calculate rate and elapsed time
         previous_ts = get_utc_timestamp(profile.last_activity_timestamp)
         current_rate = calculate_activity_rate(current_ts, previous_ts)
+        delta_t = max(1.0, current_ts - previous_ts)
         
-        # 3. Update EWMA
-        new_ewma = update_all_ewma_windows(current_rate, profile.ewma)
+        # 3. EWMA update will be computed after anomaly evaluation to prevent baseline poisoning
+        new_ewma = profile.ewma
     else:
         # Cold start
         # Use an initial rate of 1.0 since there's no previous event
         current_rate = 1.0
+        delta_t = 3600.0
         new_ewma = initialize_ewma_windows(current_rate)
         profile = BehaviorProfileModel(
             user_id=user_id,
@@ -126,7 +128,10 @@ async def analyze_behavior(
             finding.anomaly_type = "ROLE_ACCESS_MISMATCH"
         finding.reason = f"{activity_reason} {finding.role_reason}"
     
-    # 6. Save updated baseline
+    # 6. Compute updated baseline with continuous-time interval scaling.
+    # Dampen rate during an active anomaly to prevent baseline poisoning from attacks.
+    rate_for_baseline = current_rate if not finding.is_anomaly else min(current_rate, 5.0 * profile.ewma.get("1h", 1.0))
+    new_ewma = update_all_ewma_windows(rate_for_baseline, profile.ewma, delta_t_sec=delta_t)
     profile.last_activity_timestamp = current_time
     profile.ewma = new_ewma
     profile.updated_at = datetime.now(timezone.utc)

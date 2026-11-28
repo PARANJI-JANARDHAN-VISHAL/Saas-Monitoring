@@ -49,18 +49,17 @@ def detect_anomaly(
         window_deviations.get("2h", 1.0),
     )
     long_term_dev = max(
+        window_deviations.get("8h", 1.0),
         window_deviations.get("1d", 1.0),
         window_deviations.get("7d", 1.0),
         window_deviations.get("30d", 1.0),
         window_deviations.get("90d", 1.0),
     )
 
-    # 2. Multi-window composite deviation
-    # Checks short-term acceleration vs long-term baseline divergence
-    if short_term_dev > 1.0 and long_term_dev > 1.0:
-        composite_deviation = max(dev_1h, 0.6 * short_term_dev + 0.4 * long_term_dev)
-    else:
-        composite_deviation = dev_1h
+    # 2. Multi-window composite deviation: captures maximum divergence across all 8 horizons
+    # This prevents window blinding where rapid short-term adaptation obscures massive
+    # divergence against established medium and long-term historical baselines.
+    composite_deviation = max(short_term_dev, long_term_dev)
 
     deviation_ratio = round(composite_deviation, 2)
     is_rate_anomaly = deviation_ratio > ANOMALY_DEVIATION_THRESHOLD

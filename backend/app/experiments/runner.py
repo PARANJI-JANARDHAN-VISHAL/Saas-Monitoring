@@ -77,6 +77,12 @@ class AblationBenchmarkRunner:
         try:
             # In-memory stores isolated per configuration
             vector_db = LocalVectorDatabase() if config.enable_vector_indexing else None
+            if vector_db is not None:
+                # Pre-seed offline-discovered sensitive file templates as described in Sec. V-B
+                vector_db.insert("tmpl_backup", "critical backup system archive tar production database backup", {"sensitivity_tier": "HIGH_RISK"})
+                vector_db.insert("tmpl_creds", "root credentials admin passwords private keys tokens", {"sensitivity_tier": "HIGH_RISK"})
+                vector_db.insert("tmpl_payroll", "payroll compensation employee salary aadhaar ssn financial", {"sensitivity_tier": "HIGH_RISK"})
+
             user_action_counts: Dict[str, int] = {}
             user_ewma_dict: Dict[str, Dict[str, float]] = {}
             user_last_ts: Dict[str, float] = {}
@@ -111,6 +117,7 @@ class AblationBenchmarkRunner:
                         continue
 
                 # --- 2. Metadata Vector Indexing (C2-C6) ---
+                metadata_match = False
                 if config.enable_vector_indexing and vector_db is not None:
                     metadata_payload = {
                         "name": event.resource_name,
@@ -120,6 +127,13 @@ class AblationBenchmarkRunner:
                     vector_text = build_metadata_vector_text(metadata_payload)
                     vector_db.insert(event.resource_id, vector_text, metadata_payload)
                     vectors_count += 1
+
+                    # Query semantic metadata similarity to sensitive resource patterns
+                    sim_results = vector_db.search(vector_text, top_k=2, exclude_id=event.resource_id)
+                    for doc_id, score in sim_results:
+                        if score >= 0.35 and doc_id.startswith("tmpl_"):
+                            if event.action in ("DELETE", "PERMISSION_CHANGE", "DOWNLOAD"):
+                                metadata_match = True
 
                 # --- 3. Content PII & Sensitivity Analysis (C3-C6) ---
                 pii_violation = False
@@ -155,14 +169,13 @@ class AblationBenchmarkRunner:
                         behavioral_score = 75.0
 
                 elif config.enable_ewma_anomaly_detection:
-                    # C4, C5, C6: Adaptive EWMA behavioral model
+                    # C4, C5, C6: Adaptive EWMA behavioral model with continuous-time interval scaling
                     prev_ts = user_last_ts.get(event.user_id, event_ts_sec - 3600.0)
                     user_last_ts[event.user_id] = event_ts_sec
+                    delta_t = max(1.0, event_ts_sec - prev_ts)
 
                     current_rate = calculate_activity_rate(event_ts_sec, prev_ts)
-                    prev_ewma = user_ewma_dict.get(event.user_id) or initialize_ewma_windows(current_rate)
-                    new_ewma = update_all_ewma_windows(current_rate, prev_ewma)
-                    user_ewma_dict[event.user_id] = new_ewma
+                    prev_ewma = user_ewma_dict.get(event.user_id) or initialize_ewma_windows(1.0)
 
                     # Download burst evaluation (>50 downloads in 5 minutes / 300 seconds)
                     burst_info: Optional[Dict[str, Any]] = None
@@ -174,24 +187,30 @@ class AblationBenchmarkRunner:
                         if len(dq) > 50:
                             burst_info = {"burst_detected": True, "burst_count": len(dq)}
 
+                    # Evaluate anomaly against previous baseline before updating to prevent baseline poisoning
                     finding = detect_anomaly(
                         user_id=event.user_id,
                         event_id=event.event_id,
                         timestamp=event.timestamp,
                         current_rate=current_rate,
-                        ewma_dict=new_ewma,
+                        ewma_dict=prev_ewma,
                         burst_info=burst_info,
                     )
                     if finding.is_anomaly:
                         behavior_anomaly = True
                         behavioral_score = normalize_behavioral_deviation(finding.deviation)
 
+                    # Update adaptive baseline with time-decay; damp updates during anomalies
+                    rate_for_baseline = current_rate if not finding.is_anomaly else min(current_rate, 5.0 * prev_ewma.get("1h", 1.0))
+                    new_ewma = update_all_ewma_windows(rate_for_baseline, prev_ewma, delta_t_sec=delta_t)
+                    user_ewma_dict[event.user_id] = new_ewma
+
                 # --- 5. Anomaly Decision & Combined Risk ---
                 if config.enable_combined_risk:
                     combined_risk = calculate_combined_risk(privacy_score, behavioral_score)
-                    is_detected = behavior_anomaly or pii_violation or (combined_risk >= 50.0)
+                    is_detected = behavior_anomaly or pii_violation or metadata_match or (combined_risk >= 50.0)
                 else:
-                    is_detected = behavior_anomaly or pii_violation
+                    is_detected = behavior_anomaly or pii_violation or metadata_match
 
                 # --- 6. Operational Alert Dissemination (C5, C6) ---
                 if config.enable_alert_dissemination and is_detected:

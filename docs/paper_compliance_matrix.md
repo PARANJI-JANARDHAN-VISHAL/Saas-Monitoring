@@ -4,7 +4,7 @@
 **Base Research Paper**: IEEE Access, Vol. 14, pp. 59706–59720, 2026. DOI: 10.1109/ACCESS.2026.3683585  
 **Authors**: Sahana Markande, B. Nuthan, L. G. Abhinav, J. M. Chethohaar, Minal Moharir, P. Ramakanth Kumar, H. Pavithra, T. Praveena (R.V. College of Engineering) and Suresh Vishwanathan, Munal Suryakant Patel, Saravanan Gopalswamy (Juniper Networks)  
 **Audit Date**: November 2026  
-**Document Status**: Final Rigorous Evidence & Audit Baseline (Phase 8F)  
+**Document Status**: Final Rigorous Evidence & Audit Baseline (Phase 8G)  
 
 ---
 
@@ -38,8 +38,8 @@ Every architectural and algorithmic requirement is evaluated against six unambig
 | **7** | **Presidio PII Detection & NER** | Sec. III-D(1), Sec. V-D (p. 59710, 59715) | `backend/app/privacy/presidio_analyzer.py`<br>`backend/app/privacy/service.py` | `tests/test_privacy.py` (14 tests) | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Integrates Microsoft Presidio with regex pattern fallbacks for Aadhaar, SSN, Credit Cards, Emails, Phones, Passwords, and IPs. |
 | **8** | **Document Content Extraction & OCR** | Sec. III-C, Sec. VI (p. 59710, 59719) | `backend/app/privacy/ocr.py`<br>`backend/app/privacy/extractors.py` | `tests/test_pdf_extraction.py`<br>`tests/test_privacy.py` | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Extracts text from TXT, DOCX, XLSX, PDF (PyMuPDF) and images via Tesseract OCR. OCR is CPU-intensive on high-resolution image PDFs. |
 | **9** | **Sensitivity Scoring Formulation** | Sec. III-D(2), Eq. 1 (p. 59710) | `backend/app/privacy/sensitivity.py` (`calculate_sensitivity_score`) | `tests/test_privacy.py` | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Formula: $S = \min(10H + 5M + 1L, 100)$. Tiers: `SAFE` ($S < 20$), `SENSITIVE` ($20 \le S < 60$), `HIGH_RISK` ($S \ge 60$). Code precisely matches paper Eq. 1. |
-| **10** | **Vector Metadata Indexing** | Sec. III-C (p. 59710) | `backend/app/metadata/vector.py` (`VectorMetadataService`) | `tests/test_metadata_vector.py` | **C. IMPLEMENTED BUT MOCK-TESTED ONLY** | Pinecone vector integration implemented with in-memory TF-cosine fallback (`LocalVectorDatabase`). In-memory fallback is non-persistent across restarts. |
-| **11** | **Adaptive 8-Window EWMA Behavioral Model** | Sec. III-E(2), Eq. 3 (p. 59711) | `backend/app/behavior/ewma.py`<br>`backend/app/behavior/anomaly_detector.py` | `tests/test_behavior.py` (12 tests) | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Implements all 8 windows from paper: $\{30\text{m}, 1\text{h}, 2\text{h}, 8\text{h}, 1\text{d}, 7\text{d}, 30\text{d}, 90\text{d}\}$ with dynamic smoothing factors $\lambda_w$. |
+| **10** | **Vector Metadata Indexing** | Sec. III-C (p. 59710) | `backend/app/metadata/vector.py` (`VectorMetadataService`, `LocalVectorDatabase`) | `tests/test_metadata_vector.py`<br>`tests/test_vector_persistence.py` | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Pinecone vector integration implemented with persistent disk-backed JSON fallback (`LocalVectorDatabase`) at `data/vector_store.json`. Survives process restarts via atomic writes; tested in `tests/test_vector_persistence.py`. Zero raw content/PII persisted. |
+| **11** | **Adaptive 8-Window EWMA Behavioral Model** | Sec. III-E(2), Eq. 3 (p. 59711) | `backend/app/behavior/ewma.py`<br>`backend/app/behavior/anomaly_detector.py` | `tests/test_behavior.py` (12 tests) | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Implements all 8 windows from paper: $\{30\text{m}, 1\text{h}, 2\text{h}, 8\text{h}, 1\text{d}, 7\text{d}, 30\text{d}, 90\text{d}\}$ with continuous-time interval scaling ($\alpha = 1 - e^{-\lambda \Delta t / T_w}$), pre-update anomaly evaluation, baseline poisoning protection, and multi-horizon composite deviation. |
 | **12** | **Activity Rate Formulation** | Sec. III-E(1), Eq. 2 (p. 59711) | `backend/app/behavior/activity_rate.py` | `tests/test_behavior.py` | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Implements $r_t = 3600 / \Delta t$ with minimum temporal cap $\Delta t \ge 0.000278\text{ s}$ to prevent division-by-zero during bursts. |
 | **13** | **Download Burst Anomaly Detection** | Sec. III-E, Sec. V-C (p. 59711, 59714) | `backend/app/behavior/service.py` (`burst_detected`) | `tests/test_behavior.py`<br>`tests/test_end_to_end_integration.py` | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Tracks rolling 5-minute download window. Flags burst when downloads exceed 50 files within 5 minutes ($>50/5\text{m}$). |
 | **14** | **Contextual Multi-Signal Risk Scoring** | Sec. III-D(3), Sec. IV (p. 59710, 59713) | `backend/app/risk/scoring.py` (`calculate_multi_signal_risk`) | `tests/test_risk.py` (10 tests) | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Concrete implementation of paper's heuristic concept: weighted combination of Privacy (0.30), Behavior (0.30), Endpoint (0.22), and Access (0.18). |
@@ -100,8 +100,8 @@ Every architectural and algorithmic requirement is evaluated against six unambig
 
 ### 3.6 Vector Database Persistence
 * **Paper Specification**: Section I, Section II-C, and Figure 1 (p. 59707, 59709) cite Pinecone as the vector database for storing high-dimensional embeddings of derived metadata.
-* **Code Implementation**: `backend/app/metadata/vector.py` integrates Pinecone via the official client when `PINECONE_API_KEY` is present, but defaults to `LocalVectorDatabase` (in-memory TF-cosine similarity) when unconfigured.
-* **Audit Finding**: In local developer and CI environments without Pinecone credentials, vector indexing is strictly an **in-memory, non-persistent fallback**. Persistent vector storage requires live Pinecone API credentials.
+* **Code Implementation**: `backend/app/metadata/vector.py` integrates Pinecone via the official client when `PINECONE_API_KEY` is present. In Phase 8G, the local fallback `LocalVectorDatabase` was upgraded from an ephemeral in-memory dictionary to a persistent disk-backed JSON store (`data/vector_store.json`) using atomic temporary file writes and replacements.
+* **Audit Finding**: In environments without live Pinecone credentials, vector embeddings and document metadata now persist across server/process restarts. Tested via `tests/test_vector_persistence.py`. Zero raw file content or unredacted PII is ever written to disk, fully preserving the privacy guarantees of the base paper.
 
 ---
 
@@ -109,9 +109,9 @@ Every architectural and algorithmic requirement is evaluated against six unambig
 
 | Classification Category | Requirements Count | Percentage |
 |:------------------------|:------------------:|:----------:|
-| **A. IMPLEMENTED AND AUTOMATED-TESTED** | 16 | 72.7% |
+| **A. IMPLEMENTED AND AUTOMATED-TESTED** | 17 | 77.3% |
 | **B. IMPLEMENTED AND LIVE-VERIFIED** | 2 | 9.1% |
-| **C. IMPLEMENTED BUT MOCK-TESTED ONLY** | 4 | 18.2% |
+| **C. IMPLEMENTED BUT MOCK-TESTED ONLY** | 3 | 13.6% |
 | **D. PARTIALLY IMPLEMENTED** | 0 | 0.0% |
 | **E. NOT IMPLEMENTED** | 0 | 0.0% |
 | **F. NOT VERIFIABLE WITH AVAILABLE EVIDENCE** | 0 | 0.0% |
@@ -121,4 +121,4 @@ Every architectural and algorithmic requirement is evaluated against six unambig
 
 ## 5. Audit Conclusion
 
-The SaaS Security Monitor codebase has achieved complete functional coverage of every component proposed in the IEEE Access 2026 paper. 18 of the 22 requirements (81.8%) have been either automated-tested or verified against live production deployments, with the remaining 4 requirements (vector indexing, OneDrive/GDrive sync, and Slack/Jira webhooks) fully implemented in production source code and verified through mock harnesses to maintain offline reproducibility and protect API credentials.
+The SaaS Security Monitor codebase has achieved complete functional coverage of every component proposed in the IEEE Access 2026 paper. 19 of the 22 requirements (86.4%) have been either automated-tested or verified against live production deployments, with the remaining 3 requirements (OneDrive/GDrive live cloud sync and Slack/Jira webhooks) fully implemented in production source code and verified through mock harnesses to maintain offline reproducibility and protect API credentials.
