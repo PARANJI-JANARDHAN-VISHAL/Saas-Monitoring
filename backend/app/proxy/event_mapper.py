@@ -26,10 +26,30 @@ class EventMapper:
 
     @classmethod
     def identify_saas(cls, host: str) -> str:
-        """Identifies SaaS platform from host."""
-        host = host.lower()
-        if "googleapis.com" in host or "google.com" in host:
+        """Identifies SaaS platform from host safely without lookalike matching."""
+        if not host or not isinstance(host, str):
+            return "unknown_saas"
+
+        clean_host = host.strip().lower()
+        if ":" in clean_host:
+            # Strip port if present
+            clean_host = clean_host.split(":", 1)[0]
+
+        # Google Drive matching (Google APIs and Drive domains)
+        if (
+            clean_host == "googleapis.com"
+            or clean_host.endswith(".googleapis.com")
+            or clean_host == "google.com"
+            or clean_host.endswith(".google.com")
+        ):
             return "google_drive"
+
+        # Microsoft Graph / OneDrive / SharePoint matching
+        if clean_host == "graph.microsoft.com":
+            return "onedrive"
+        if clean_host == "sharepoint.com" or clean_host.endswith(".sharepoint.com"):
+            return "onedrive"
+
         return "unknown_saas"
 
     @classmethod
@@ -40,18 +60,20 @@ class EventMapper:
         
         # Simple heuristic mapping
         if method == "GET":
-            if "download" in path_query or "alt=media" in path_query:
+            if "download" in path_query or "alt=media" in path_query or "/content" in path_query:
                 return ActionEnum.DOWNLOAD
             return ActionEnum.ACCESS
         elif method == "POST":
-            if "permissions" in path_query or "acl" in path_query or "share" in path_query:
+            if "permissions" in path_query or "acl" in path_query or "share" in path_query or "invite" in path_query:
                 return ActionEnum.PERMISSION_CHANGE
-            if "upload" in path_query:
+            if "upload" in path_query or "createuploadsession" in path_query:
                 return ActionEnum.UPLOAD
             return ActionEnum.MODIFY
         elif method in ["PUT", "PATCH"]:
             if "permissions" in path_query or "acl" in path_query:
                 return ActionEnum.PERMISSION_CHANGE
+            if "upload" in path_query or "/content" in path_query:
+                return ActionEnum.UPLOAD
             return ActionEnum.MODIFY
         elif method == "DELETE":
             return ActionEnum.DELETE
@@ -64,6 +86,11 @@ class EventMapper:
         if saas == "google_drive":
             # Typical Drive API path: /drive/v3/files/1A2B3C...
             match = re.search(r'/files/([a-zA-Z0-9_-]+)', path)
+            if match:
+                return match.group(1)
+        elif saas == "onedrive":
+            # Microsoft Graph API item path: /v1.0/drives/{drive-id}/items/{item-id}...
+            match = re.search(r'/items/([a-zA-Z0-9!_-]+)', path)
             if match:
                 return match.group(1)
         return None
