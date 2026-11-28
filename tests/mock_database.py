@@ -92,6 +92,10 @@ def _matches(doc, query):
                     return False
                 elif op == "$gte" and not (actual is not None and actual >= val):
                     return False
+                elif op == "$regex":
+                    flags = re.IGNORECASE if "i" in expected.get("$options", "") else 0
+                    if not (actual is not None and re.search(val, str(actual), flags)):
+                        return False
         elif actual != expected:
             return False
     return True
@@ -112,6 +116,14 @@ class MockCollection:
             if any(existing.get("dedupe_key") == d["dedupe_key"] for existing in self.docs):
                 from pymongo.errors import DuplicateKeyError
                 raise DuplicateKeyError("E11000 duplicate key error collection: alerts index: dedupe_key")
+        if self.name == "events" and "event_id" in d and d["event_id"]:
+            if any(existing.get("event_id") == d["event_id"] for existing in self.docs):
+                from pymongo.errors import DuplicateKeyError
+                raise DuplicateKeyError("E11000 duplicate key error collection: events index: event_id")
+        if self.name == "users" and "user_id" in d and d["user_id"]:
+            if any(existing.get("user_id") == d["user_id"] for existing in self.docs):
+                from pymongo.errors import DuplicateKeyError
+                raise DuplicateKeyError("E11000 duplicate key error collection: users index: user_id")
 
         self.docs.append(d)
         res = type("InsertResult", (), {"inserted_id": d["_id"]})()
@@ -192,6 +204,13 @@ class MockCollection:
     async def drop(self):
         self.docs.clear()
 
+    async def index_information(self):
+        return {
+            "_id_": {"v": 2, "key": [("_id", 1)]},
+            "event_id_1": {"v": 2, "key": [("event_id", 1)], "unique": True},
+            "dedupe_key_1": {"v": 2, "key": [("dedupe_key", 1)], "unique": True},
+        }
+
     async def create_index(self, *args, **kwargs):
         return "idx_created"
 
@@ -212,6 +231,19 @@ class MockCollection:
                     for d in current_docs:
                         val = d.get(key_attr)
                         grouped[val] = grouped.get(val, 0) + 1
+                    current_docs = [{"_id": k, "count": v} for k, v in grouped.items()]
+                elif isinstance(group_field, dict) and "$dateToString" in group_field:
+                    date_spec = group_field["$dateToString"]
+                    date_field = date_spec.get("date", "").lstrip("$")
+                    for d in current_docs:
+                        val = d.get(date_field)
+                        if isinstance(val, datetime):
+                            k = val.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:00:00Z")
+                            grouped[k] = grouped.get(k, 0) + 1
+                    current_docs = [{"_id": k, "count": v} for k, v in sorted(grouped.items())]
+                else:
+                    for d in current_docs:
+                        grouped["all"] = grouped.get("all", 0) + 1
                     current_docs = [{"_id": k, "count": v} for k, v in grouped.items()]
             elif "$sort" in stage:
                 sort_spec = stage["$sort"]

@@ -107,6 +107,15 @@ async def create_event(
                 client_ip=request.client.host if request.client else None,
                 metadata={"source": "saas_proxy", "identity_status": identity_status},
             )
+            # When an authenticated verified user identity is present, trigger automatic risk & behavioral evaluation
+            if inserted and verified_user_id:
+                try:
+                    from app.services.risk_pipeline import evaluate_persisted_endpoint_event
+                    event_doc = await db.events.find_one({"event_id": event.event_id})
+                    if event_doc:
+                        await evaluate_persisted_endpoint_event(db, event_doc)
+                except Exception as auto_risk_exc:
+                    logger.warning("Auto risk evaluation failed for proxy event %s: %s", event.event_id, auto_risk_exc)
         return {
             "status": "success" if inserted else "duplicate",
             "event_id": event.event_id,
