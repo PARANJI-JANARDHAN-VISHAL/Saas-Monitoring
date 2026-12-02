@@ -124,16 +124,18 @@ Every architectural and algorithmic requirement is evaluated against six unambig
 
 | Classification Category | Requirements Count | Percentage |
 |:------------------------|:------------------:|:----------:|
-| **A. IMPLEMENTED AND AUTOMATED-TESTED** | 17 | 77.3% |
-| **B. IMPLEMENTED AND LIVE-VERIFIED** | 2 | 9.1% |
+| **A. IMPLEMENTED AND AUTOMATED-TESTED** | 16 | 72.7% |
+| **B. IMPLEMENTED AND LIVE-VERIFIED** | 3 | 13.6% |
 | **C. IMPLEMENTED BUT MOCK-TESTED ONLY** | 3 | 13.6% |
 | **D. PARTIALLY IMPLEMENTED** | 0 | 0.0% |
 | **E. NOT IMPLEMENTED** | 0 | 0.0% |
 | **F. NOT VERIFIABLE WITH AVAILABLE EVIDENCE** | 0 | 0.0% |
 | **Total Evaluated Requirements** | **22** | **100.0%** |
 
+> **Production verification update (2026-12-02):** The live Render `/health` probe now reports `engine=presidio`, `presidio_installed=true`, `spacy_installed=true`, and `spacy_model_installed=true`, so requirement 7 (Presidio PII detection) is also live-verified for runtime availability. Recalculating the exclusive categories gives **A = 16 (72.7%)**, **B = 3 (13.6%)**, and **C = 3 (13.6%)**. The three remaining C items are Pinecone live indexing (req. 10), OneDrive/GDrive live sync (req. 19), and Slack/Jira live dispatch (req. 20); each requires external credentials and remains exercised through mock harnesses.
+
 ---
 
 ## 5. Audit Conclusion
 
-The SaaS Security Monitor codebase has achieved complete functional coverage of every component proposed in the IEEE Access 2026 paper. 19 of the 22 requirements (86.4%) have been either automated-tested or verified against live production deployments, with the remaining 3 requirements (OneDrive/GDrive live cloud sync and Slack/Jira webhooks) fully implemented in production source code and verified through mock harnesses to maintain offline reproducibility and protect API credentials.
+The SaaS Security Monitor codebase has achieved complete functional coverage of every component proposed in the IEEE Access 2026 paper. 19 of the 22 requirements (86.4%) have been either automated-tested or verified against live production deployments, with the remaining 3 requirements (Pinecone live indexing, OneDrive/GDrive live cloud sync, and Slack/Jira webhooks) fully implemented in production source code and verified through mock harnesses to maintain offline reproducibility and protect API credentials.

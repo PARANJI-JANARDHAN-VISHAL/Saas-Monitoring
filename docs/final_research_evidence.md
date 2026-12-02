@@ -111,12 +111,14 @@ flowchart TD
 ## 4. Evidence Classification & Compliance Matrix
 
 Each requirement has been audited against the six formal evidence categories:
-- **A. IMPLEMENTED AND AUTOMATED-TESTED**: 17 components (77.3%)
-- **B. IMPLEMENTED AND LIVE-VERIFIED**: 2 components (9.1%)
+- **A. IMPLEMENTED AND AUTOMATED-TESTED**: 16 components (72.7%)
+- **B. IMPLEMENTED AND LIVE-VERIFIED**: 3 components (13.6%)
 - **C. IMPLEMENTED BUT MOCK-TESTED ONLY**: 3 components (13.6%)
 - **D. PARTIALLY IMPLEMENTED**: 0 components (0.0%)
 - **E. NOT IMPLEMENTED**: 0 components (0.0%)
 - **F. NOT VERIFIABLE WITH AVAILABLE EVIDENCE**: 0 components (0.0%)
+
+**Production verification update (2026-12-02):** The live Render `/health` probe reports `engine=presidio`, `presidio_installed=true`, `spacy_installed=true`, and `spacy_model_installed=true`. Presidio PII detection is therefore live-verified for runtime availability in addition to its automated accuracy evaluation. The three remaining mock-tested items are Pinecone live indexing, OneDrive/GDrive live sync, and Slack/Jira live dispatch, all of which require external credentials. Overall, 19 of 22 requirements (86.4%) are verified beyond mocks.
 
 *Refer to [docs/paper_compliance_matrix.md](file:///d:/8(final project)/project demo/saas-security-monitor/docs/paper_compliance_matrix.md) for the complete line-by-line itemization.*
 
