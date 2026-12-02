@@ -458,6 +458,21 @@ export default function SystemHealth() {
                         label="Google Drive"
                       />
                     </div>
+                    {health.integrations?.google_drive?.error && (
+                      <p className="mt-2 text-[10px] text-red-400">
+                        Error: {health.integrations.google_drive.error}
+                      </p>
+                    )}
+                    {health.integrations?.google_drive?.last_sync_at && (
+                      <p className="mt-1 text-[10px] text-slate-500">
+                        Last sync: {formatDateTime(health.integrations.google_drive.last_sync_at)}
+                        {health.integrations.google_drive.last_sync_result && (
+                          <span className="ml-2 text-slate-400">
+                            ({health.integrations.google_drive.last_sync_result})
+                          </span>
+                        )}
+                      </p>
+                    )}
                   </div>
                 </div>
                 <p className="mt-3 text-[11px] leading-relaxed text-slate-500">

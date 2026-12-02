@@ -15,6 +15,7 @@ from app.privacy.ocr import get_ocr_status
 from app.privacy.presidio_analyzer import get_privacy_engine_status
 from app.services.audit import record_audit, verify_audit_chain
 from app.services.google_drive import drive_service
+from app.services.integration_health import get_google_drive_health, probe_google_drive
 from app.services.jira import get_jira_status, is_jira_configured, probe_jira_connection
 from app.services.onedrive import onedrive_service
 from app.services.slack import get_slack_status, is_slack_configured, probe_slack_connection
@@ -68,6 +69,7 @@ async def system_health(current_user: UserModel = Depends(get_current_admin_user
     # Perform a real runtime probe (not just a package-presence check) so the
     # console can never display AVAILABLE without a successful engine build.
     pii_status = await asyncio.to_thread(get_privacy_engine_status, True)
+    google_drive_status = await get_google_drive_health(db)
 
     return {
         "version": APP_VERSION,
@@ -110,10 +112,7 @@ async def system_health(current_user: UserModel = Depends(get_current_admin_user
             "onedrive_configured": onedrive_service.is_configured(),
             "slack": get_slack_status(),
             "jira": get_jira_status(),
-            "google_drive": {
-                "configured": drive_service.is_configured(),
-                "status": "configured" if drive_service.is_configured() else "not_configured",
-            },
+            "google_drive": google_drive_status,
             "onedrive": onedrive_service.get_status(),
         },
         "runtime": {
@@ -144,6 +143,19 @@ async def test_jira_integration(
     This does not create an issue. Credentials are never returned.
     """
     return await asyncio.to_thread(probe_jira_connection)
+
+
+@router.post("/system/integrations/google-drive/test")
+async def test_google_drive_integration(
+    current_user: UserModel = Depends(require_admin_mfa_if_enabled),
+):
+    """Verify Google Drive credentials and shared-folder access.
+
+    Performs one read-only folder lookup and never lists or downloads files.
+    Credentials and the folder ID are never returned.
+    """
+    await asyncio.to_thread(probe_google_drive)
+    return await get_google_drive_health(get_database())
 
 
 @router.get("/system/audit-logs")
