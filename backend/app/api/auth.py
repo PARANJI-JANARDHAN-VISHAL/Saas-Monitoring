@@ -76,8 +76,17 @@ def _set_auth_cookies(response: Response, token: str, csrf_token: str) -> None:
 
 
 def _clear_auth_cookies(response: Response) -> None:
-    response.delete_cookie(ACCESS_COOKIE, path="/")
-    response.delete_cookie(CSRF_COOKIE, path="/")
+    # Mirror the attributes used when the cookies were created. A clearing
+    # cookie that disagrees with the original on Secure/SameSite is not
+    # guaranteed to be accepted in the same cross-site context, which would
+    # leave a session behind after logout.
+    attributes = {
+        "path": "/",
+        "secure": settings.COOKIE_SECURE,
+        "samesite": _get_samesite_mode(),
+    }
+    response.delete_cookie(ACCESS_COOKIE, httponly=True, **attributes)
+    response.delete_cookie(CSRF_COOKIE, httponly=False, **attributes)
 
 
 @router.post("/register", response_model=UserResponse, status_code=201)
