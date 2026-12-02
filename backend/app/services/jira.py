@@ -88,34 +88,94 @@ def get_jira_issue_url(issue_key: Optional[str]) -> Optional[str]:
 
 
 def get_jira_status() -> Dict[str, Any]:
-    """Return runtime Jira integration health, configured project, and delivery status."""
+    """Return runtime Jira integration health, configured project, and delivery status.
+
+    ``configured`` only means the base URL and token are present. ``connected``
+    is only reported after a real ticket creation or a successful API probe.
+    """
     creds = get_jira_credentials()
     if not (creds["base_url"] and creds["token"]):
         return {
             "status": "not_configured",
             "state": "NOT CONFIGURED",
             "configured": False,
+            "credentials_present": False,
+            "verified": False,
             "project_key": creds["project_key"],
             "last_delivery_at": _last_jira_delivery_at,
         }
-    if _last_jira_status == "failed":
+    if _last_jira_status in {"failed", "error"}:
         return {
-            "status": "failed",
+            "status": "error",
             "state": "ERROR",
             "configured": True,
+            "credentials_present": True,
+            "verified": False,
             "project_key": creds["project_key"],
             "error": _last_jira_error or "Ticket creation failed",
+            "last_error": _last_jira_error or "Ticket creation failed",
             "last_delivery_at": _last_jira_delivery_at,
+        }
+    if _last_jira_status == "connected" or _last_jira_delivery_at is not None:
+        return {
+            "status": "connected",
+            "state": "CONNECTED",
+            "configured": True,
+            "credentials_present": True,
+            "verified": True,
+            "project_key": creds["project_key"],
+            "last_delivery_at": _last_jira_delivery_at,
+            "last_issue_key": _last_jira_issue_key,
+            "last_issue_url": _last_jira_issue_url,
         }
     return {
         "status": "configured",
         "state": "CONFIGURED",
         "configured": True,
+        "credentials_present": True,
+        "verified": False,
         "project_key": creds["project_key"],
         "last_delivery_at": _last_jira_delivery_at,
         "last_issue_key": _last_jira_issue_key,
         "last_issue_url": _last_jira_issue_url,
     }
+
+
+def probe_jira_connection() -> Dict[str, Any]:
+    """Verify Jira credentials against the read-only ``/myself`` endpoint.
+
+    This does not create an issue and never returns the token or email address.
+    """
+    global _last_jira_status, _last_jira_error
+    creds = get_jira_credentials()
+    if not (creds["base_url"] and creds["token"]):
+        return get_jira_status()
+
+    base_url = creds["base_url"]
+    root = base_url.split("/rest/api")[0].rstrip("/")
+    endpoint = f"{root}/rest/api/2/myself"
+    if not endpoint.startswith("https://"):
+        _last_jira_status = "error"
+        _last_jira_error = "Insecure HTTP URL"
+        return get_jira_status()
+
+    headers = {"Accept": "application/json"}
+    if creds["email"]:
+        auth_bytes = f"{creds['email']}:{creds['token']}".encode("utf-8")
+        headers["Authorization"] = f"Basic {base64.b64encode(auth_bytes).decode('ascii')}"
+    else:
+        headers["Authorization"] = f"Bearer {creds['token']}"
+    try:
+        response = requests.get(endpoint, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS, verify=True)
+        response.raise_for_status()
+        _last_jira_status = "connected"
+        _last_jira_error = None
+        return get_jira_status()
+    except Exception as exc:
+        _last_jira_status = "error"
+        _last_jira_error = str(type(exc).__name__)
+        logger.error("Jira connectivity probe failed: %s", type(exc).__name__)
+        return get_jira_status()
 
 
 def create_jira_issue(
@@ -232,18 +292,15 @@ def create_jira_issue(
         res_data = response.json() if response.content else {}
         issue_key = res_data.get("key")
         issue_url = get_jira_issue_url(issue_key)
-        _last_jira_status = "configured"
+        _last_jira_status = "connected"
         _last_jira_error = None
         _last_jira_delivery_at = datetime.now(timezone.utc)
         _last_jira_issue_key = issue_key
         _last_jira_issue_url = issue_url
         logger.info("Jira incident ticket created successfully: %s (%s)", issue_key or "created", issue_url or "")
         return "sent", issue_key
-        _last_jira_issue_key = issue_key
-        logger.info("Jira incident ticket created successfully: %s", issue_key or "created")
-        return "sent", issue_key
     except Exception as exc:
-        _last_jira_status = "failed"
+        _last_jira_status = "error"
         _last_jira_error = str(type(exc).__name__)
         logger.error("Jira ticket creation failed: %s", type(exc).__name__)
         return "failed", None

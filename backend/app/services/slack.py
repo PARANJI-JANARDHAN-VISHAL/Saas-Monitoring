@@ -39,29 +39,87 @@ def is_slack_configured() -> bool:
 
 
 def get_slack_status() -> Dict[str, Any]:
-    """Return runtime Slack integration health and delivery status."""
+    """Return runtime Slack integration health and delivery status.
+
+    ``configured`` only means a webhook URL is present. ``connected`` is only
+    reported after a real delivery succeeded in this process. A failed delivery
+    is reported as ``error`` with a non-secret exception type.
+    """
     url = get_slack_webhook_url()
     if not url:
         return {
             "status": "not_configured",
             "state": "NOT CONFIGURED",
             "configured": False,
+            "credentials_present": False,
+            "verified": False,
             "last_delivery_at": _last_slack_delivery_at,
         }
-    if _last_slack_status == "failed":
+    if _last_slack_status in {"failed", "error"}:
         return {
-            "status": "failed",
+            "status": "error",
             "state": "ERROR",
             "configured": True,
+            "credentials_present": True,
+            "verified": False,
             "error": _last_slack_error or "Delivery failed",
+            "last_error": _last_slack_error or "Delivery failed",
+            "last_delivery_at": _last_slack_delivery_at,
+        }
+    if _last_slack_status == "connected" or _last_slack_delivery_at is not None:
+        return {
+            "status": "connected",
+            "state": "CONNECTED",
+            "configured": True,
+            "credentials_present": True,
+            "verified": True,
             "last_delivery_at": _last_slack_delivery_at,
         }
     return {
         "status": "configured",
         "state": "CONFIGURED",
         "configured": True,
+        "credentials_present": True,
+        "verified": False,
         "last_delivery_at": _last_slack_delivery_at,
     }
+
+
+def probe_slack_connection() -> Dict[str, Any]:
+    """Deliver a harmless test message to verify the webhook.
+
+    Only call this from an explicit administrator action; it sends a real Slack
+    message. The webhook URL and response body are never returned.
+    """
+    global _last_slack_status, _last_slack_error, _last_slack_delivery_at
+    url = get_slack_webhook_url()
+    if not url:
+        return get_slack_status()
+    if not url.startswith("https://"):
+        _last_slack_status = "error"
+        _last_slack_error = "Insecure HTTP URL"
+        return get_slack_status()
+    payload = {
+        "text": "SaaS Security Monitor connectivity check: Slack delivery verified.",
+    }
+    try:
+        response = requests.post(
+            url,
+            json=payload,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            verify=True,
+            headers={"Content-Type": "application/json"},
+        )
+        response.raise_for_status()
+        _last_slack_status = "connected"
+        _last_slack_error = None
+        _last_slack_delivery_at = datetime.now(timezone.utc)
+        return get_slack_status()
+    except Exception as exc:
+        _last_slack_status = "error"
+        _last_slack_error = str(type(exc).__name__)
+        logger.error("Slack connectivity probe failed: %s", type(exc).__name__)
+        return get_slack_status()
 
 
 def send_slack_notification(
@@ -170,13 +228,13 @@ def send_slack_notification(
             headers={"Content-Type": "application/json"},
         )
         response.raise_for_status()
-        _last_slack_status = "configured"
+        _last_slack_status = "connected"
         _last_slack_error = None
         _last_slack_delivery_at = datetime.now(timezone.utc)
         logger.info("Slack alert successfully delivered for event %s (severity: %s)", event_id, severity)
         return "sent"
     except Exception as exc:
-        _last_slack_status = "failed"
+        _last_slack_status = "error"
         _last_slack_error = str(type(exc).__name__)
         logger.error("Slack alert delivery failed for event %s: %s", event_id, type(exc).__name__)
         return "failed"

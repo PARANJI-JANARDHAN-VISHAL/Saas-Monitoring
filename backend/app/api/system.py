@@ -15,9 +15,9 @@ from app.privacy.ocr import get_ocr_status
 from app.privacy.presidio_analyzer import get_privacy_engine_status
 from app.services.audit import record_audit, verify_audit_chain
 from app.services.google_drive import drive_service
-from app.services.jira import get_jira_status, is_jira_configured
+from app.services.jira import get_jira_status, is_jira_configured, probe_jira_connection
 from app.services.onedrive import onedrive_service
-from app.services.slack import get_slack_status, is_slack_configured
+from app.services.slack import get_slack_status, is_slack_configured, probe_slack_connection
 
 router = APIRouter()
 
@@ -121,6 +121,29 @@ async def system_health(current_user: UserModel = Depends(get_current_admin_user
             "platform": platform.platform(),
         },
     }
+
+
+@router.post("/system/integrations/slack/test")
+async def test_slack_integration(
+    current_user: UserModel = Depends(require_admin_mfa_if_enabled),
+):
+    """Deliver one real Slack test message and report the measured result.
+
+    Credentials are never returned. When no webhook is configured the response
+    is ``not_configured`` and nothing is sent.
+    """
+    return await asyncio.to_thread(probe_slack_connection)
+
+
+@router.post("/system/integrations/jira/test")
+async def test_jira_integration(
+    current_user: UserModel = Depends(get_current_admin_user),
+):
+    """Verify Jira credentials with a read-only ``/myself`` API call.
+
+    This does not create an issue. Credentials are never returned.
+    """
+    return await asyncio.to_thread(probe_jira_connection)
 
 
 @router.get("/system/audit-logs")

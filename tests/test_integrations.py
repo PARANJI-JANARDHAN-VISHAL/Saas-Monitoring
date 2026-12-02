@@ -112,12 +112,12 @@ def test_slack_and_jira_error_handling(monkeypatch):
 
     slack_res = slack_service.send_slack_notification({"severity": "CRITICAL", "user_id": "u1"})
     assert slack_res == "failed"
-    assert slack_service.get_slack_status()["status"] == "failed"
+    assert slack_service.get_slack_status()["status"] == "error"
 
     jira_status, key = jira_service.create_jira_issue({"severity": "CRITICAL", "user_id": "u1"})
     assert jira_status == "failed"
     assert key is None
-    assert jira_service.get_jira_status()["status"] == "failed"
+    assert jira_service.get_jira_status()["status"] == "error"
 
 
 @pytest.mark.asyncio
@@ -312,12 +312,14 @@ def test_system_health_integration_status_reporting(monkeypatch):
 
     slack_st_ok = slack_service.get_slack_status()
     jira_st_ok = jira_service.get_jira_status()
-    assert slack_st_ok["state"] == "CONFIGURED"
+    assert slack_st_ok["state"] == "CONNECTED"
     assert slack_st_ok["configured"] is True
+    assert slack_st_ok["verified"] is True
     assert slack_st_ok["last_delivery_at"] is not None
 
-    assert jira_st_ok["state"] == "CONFIGURED"
+    assert jira_st_ok["state"] == "CONNECTED"
     assert jira_st_ok["configured"] is True
+    assert jira_st_ok["verified"] is True
     assert jira_st_ok["last_issue_key"] == "SEC-55"
     assert jira_st_ok["last_issue_url"] == "https://jira.example/browse/SEC-55"
     assert jira_st_ok["last_delivery_at"] is not None
@@ -333,9 +335,67 @@ def test_system_health_integration_status_reporting(monkeypatch):
     slack_st_err = slack_service.get_slack_status()
     jira_st_err = jira_service.get_jira_status()
     assert slack_st_err["state"] == "ERROR"
-    assert slack_st_err["status"] == "failed"
+    assert slack_st_err["status"] == "error"
+    assert slack_st_err["verified"] is False
     assert jira_st_err["state"] == "ERROR"
-    assert jira_st_err["status"] == "failed"
+    assert jira_st_err["status"] == "error"
+    assert jira_st_err["verified"] is False
+
+
+def test_configured_without_delivery_is_not_connected(monkeypatch):
+    """Credentials present but unverified must report ``configured``, not ``connected``."""
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.example/services/token")
+    monkeypatch.setenv("JIRA_BASE_URL", "https://jira.example")
+    monkeypatch.setenv("JIRA_API_TOKEN", "token")
+    monkeypatch.setattr(slack_service, "_last_slack_status", "not_configured")
+    monkeypatch.setattr(slack_service, "_last_slack_delivery_at", None)
+    monkeypatch.setattr(jira_service, "_last_jira_status", "not_configured")
+    monkeypatch.setattr(jira_service, "_last_jira_delivery_at", None)
+
+    slack_st = slack_service.get_slack_status()
+    jira_st = jira_service.get_jira_status()
+    assert slack_st["status"] == "configured"
+    assert slack_st["configured"] is True
+    assert slack_st["verified"] is False
+    assert jira_st["status"] == "configured"
+    assert jira_st["configured"] is True
+    assert jira_st["verified"] is False
+
+
+def test_slack_probe_marks_connected_on_success(monkeypatch):
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.example/services/token")
+    monkeypatch.setattr(slack_service, "_last_slack_status", "not_configured")
+    monkeypatch.setattr(slack_service, "_last_slack_delivery_at", None)
+
+    response = Mock()
+    response.raise_for_status = Mock()
+    post = Mock(return_value=response)
+    monkeypatch.setattr(slack_service.requests, "post", post)
+
+    status = slack_service.probe_slack_connection()
+    assert status["status"] == "connected"
+    assert status["verified"] is True
+    assert post.call_count == 1
+    # The probe must not leak the webhook URL in the returned status.
+    assert "hooks.example" not in str(status)
+
+
+def test_jira_probe_marks_connected_on_success(monkeypatch):
+    monkeypatch.setenv("JIRA_BASE_URL", "https://jira.example")
+    monkeypatch.setenv("JIRA_API_TOKEN", "token")
+    monkeypatch.setattr(jira_service, "_last_jira_status", "not_configured")
+
+    response = Mock()
+    response.raise_for_status = Mock()
+    get = Mock(return_value=response)
+    monkeypatch.setattr(jira_service.requests, "get", get)
+
+    status = jira_service.probe_jira_connection()
+    assert status["status"] == "connected"
+    assert status["verified"] is True
+    assert get.call_count == 1
+    assert get.call_args.args[0] == "https://jira.example/rest/api/2/myself"
+    assert "token" not in str(status)
 
 
 @pytest.mark.asyncio
