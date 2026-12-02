@@ -5,6 +5,7 @@ import pytest
 from app.privacy.presidio_analyzer import (
     RegexAnalyzerEngine,
     get_engine_name,
+    get_privacy_engine_status,
     reset_analyzer,
 )
 from app.privacy.ocr import get_ocr_status
@@ -25,11 +26,26 @@ def require_local_ocr() -> None:
         pytest.skip(status.get("reason", "Tesseract OCR is unavailable"))
 
 
+def test_privacy_engine_status_never_claims_availability_without_probe():
+    reset_analyzer()
+    unprobed = get_privacy_engine_status(initialize=False)
+    assert unprobed["available"] is False
+    assert unprobed["initialized"] is False
+    assert unprobed["status"] == "unavailable"
+
+    probed = get_privacy_engine_status(initialize=True)
+    assert probed["available"] is True
+    assert probed["initialized"] is True
+    assert probed["active"] in {"regex", "presidio"}
+    assert probed["status"] in {"regex", "presidio"}
+    assert probed["checked_at"]
+
+
 def test_regex_engine_detects_identifiers():
     engine = RegexAnalyzerEngine()
     results = engine.analyze(
         "email jane@example.com ssn 123-45-6789 password: hunter2 "
-        "card 4111 1111 1111 1111 ip 10.0.0.5"
+        "card 4111 1111 1111 1111 ip 10.0.0.5 phone +91 98765 43210"
     )
     types = {item.entity_type for item in results}
     assert "EMAIL_ADDRESS" in types
@@ -37,6 +53,7 @@ def test_regex_engine_detects_identifiers():
     assert "PASSWORD" in types
     assert "CREDIT_CARD" in types
     assert "IP_ADDRESS" in types
+    assert "PHONE_NUMBER" in types
 
 
 def test_regex_engine_is_deterministic_and_ignores_empty():

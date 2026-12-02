@@ -1,3 +1,4 @@
+import asyncio
 import os
 import platform
 from datetime import datetime, timezone
@@ -11,7 +12,7 @@ from app.core.dependencies import get_current_admin_user, require_admin_mfa_if_e
 from app.database.mongodb import get_database
 from app.models.user import UserModel
 from app.privacy.ocr import get_ocr_status
-from app.privacy.presidio_analyzer import active_engine_name
+from app.privacy.presidio_analyzer import get_privacy_engine_status
 from app.services.audit import record_audit, verify_audit_chain
 from app.services.google_drive import drive_service
 from app.services.jira import get_jira_status, is_jira_configured
@@ -64,6 +65,10 @@ async def system_health(current_user: UserModel = Depends(get_current_admin_user
         except Exception:
             stale_devices = 0
 
+    # Perform a real runtime probe (not just a package-presence check) so the
+    # console can never display AVAILABLE without a successful engine build.
+    pii_status = await asyncio.to_thread(get_privacy_engine_status, True)
+
     return {
         "version": APP_VERSION,
         "server_time": now,
@@ -91,10 +96,7 @@ async def system_health(current_user: UserModel = Depends(get_current_admin_user
             "stale": stale_devices,
             "stale_after_seconds": settings.AGENT_HEARTBEAT_STALE_SECONDS,
         },
-        "privacy_engine": {
-            "configured": settings.PII_ENGINE,
-            "active": active_engine_name(),
-        },
+        "privacy_engine": pii_status,
         "ocr_engine": get_ocr_status(),
         "risk_engine": {"auto_enabled": settings.AUTO_RISK_ENABLED},
         "retention": {

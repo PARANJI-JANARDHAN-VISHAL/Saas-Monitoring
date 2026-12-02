@@ -1,9 +1,12 @@
+import asyncio
 from datetime import datetime, timezone
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
 from app.database.mongodb import ping_database
+from app.privacy.ocr import get_ocr_status
+from app.privacy.presidio_analyzer import get_privacy_engine_status
 
 router = APIRouter()
 
@@ -14,14 +17,28 @@ APP_VERSION = "2.0.0"
 async def health_check():
     """Public liveness/readiness probe.
 
-    Returns no configuration, credentials or exception text.
+    Returns no configuration, credentials, file paths or exception text. The
+    PII status is derived from a real engine probe, never from package presence
+    alone, so a client cannot mistake an uninitialised engine for an available
+    one.
     """
     database_ok = await ping_database()
+    pii_status = await asyncio.to_thread(get_privacy_engine_status, True)
+    ocr_status = await asyncio.to_thread(get_ocr_status)
     body = {
         "status": "ok" if database_ok else "unhealthy",
         "database": "connected" if database_ok else "disconnected",
         "version": APP_VERSION,
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "privacy": {
+            "engine": pii_status.get("active") or "unavailable",
+            "status": pii_status.get("status"),
+            "available": bool(pii_status.get("available")),
+        },
+        "ocr": {
+            "engine": ocr_status.get("engine", "tesseract"),
+            "available": bool(ocr_status.get("available")),
+        },
     }
     if not database_ok:
         return JSONResponse(status_code=503, content=body)

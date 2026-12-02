@@ -67,13 +67,33 @@ function formatUptime(seconds) {
 
 function IntegrationStatusBadge({ status, configured, label }) {
   const normalizedStatus = status || (configured ? 'configured' : 'not_configured');
-  if (normalizedStatus === 'failed') {
-    return <Badge tone="red">{label}: Failed</Badge>;
+  if (normalizedStatus === 'failed' || normalizedStatus === 'error') {
+    return <Badge tone="red">{label}: Error</Badge>;
   }
-  if (normalizedStatus === 'configured' || configured) {
-    return <Badge tone="green">{label}: Configured</Badge>;
+  if (normalizedStatus === 'connected') {
+    return <Badge tone="green">{label}: Connected</Badge>;
+  }
+  if (normalizedStatus === 'configured') {
+    return <Badge tone="amber">{label}: Configured</Badge>;
   }
   return <Badge tone="neutral">{label}: Not configured</Badge>;
+}
+
+function piiEngineLabel(privacy) {
+  const status = privacy?.status;
+  if (status === 'presidio') return 'Presidio (en_core_web_sm)';
+  if (status === 'regex') return 'Regex (configured)';
+  if (status === 'regex_fallback') return 'Regex fallback';
+  if (status === 'unavailable') return 'Unavailable';
+  return privacy?.active || 'Unavailable';
+}
+
+function piiEngineTone(privacy) {
+  const status = privacy?.status;
+  if (status === 'presidio') return 'green';
+  if (status === 'regex') return 'amber';
+  if (status === 'regex_fallback') return 'orange';
+  return 'red';
 }
 
 export default function SystemHealth() {
@@ -323,7 +343,9 @@ export default function SystemHealth() {
                   <KeyValue label="Database">{health.database?.name || '—'}</KeyValue>
                   <KeyValue label="Risk auto-analysis">{health.risk_engine?.auto_enabled ? 'Enabled' : 'Disabled'}</KeyValue>
                   <KeyValue label="Privacy engine configured">{health.privacy_engine?.configured || '—'}</KeyValue>
-                  <KeyValue label="Privacy engine active">{health.privacy_engine?.active || '—'}</KeyValue>
+                  <KeyValue label="Privacy engine active">{piiEngineLabel(health.privacy_engine)}</KeyValue>
+                  <KeyValue label="Privacy model">{health.privacy_engine?.model_name || 'en_core_web_sm'}</KeyValue>
+                  <KeyValue label="Privacy probe">{health.privacy_engine?.checked_at ? formatDateTime(health.privacy_engine.checked_at) : '—'}</KeyValue>
                   <KeyValue label="OCR engine">
                     {health.ocr_engine?.available
                       ? `${health.ocr_engine.engine} ${health.ocr_engine.version || ''}`.trim()
@@ -455,9 +477,14 @@ export default function SystemHealth() {
                   ) : (
                     <Badge tone="red"><ShieldOff size={11} className="mr-0.5" /> database unavailable</Badge>
                   )}
-                  <Badge tone={health.privacy_engine?.active === 'presidio' ? 'green' : 'amber'}>
-                    PII engine: {health.privacy_engine?.active || 'unavailable'}
+                  <Badge tone={piiEngineTone(health.privacy_engine)}>
+                    PII engine: {piiEngineLabel(health.privacy_engine)}
                   </Badge>
+                  {health.privacy_engine?.fallback_reason ? (
+                    <Badge tone="orange">
+                      Fallback reason: {health.privacy_engine.fallback_reason}
+                    </Badge>
+                  ) : null}
                 </div>
               </Panel>
             </div>

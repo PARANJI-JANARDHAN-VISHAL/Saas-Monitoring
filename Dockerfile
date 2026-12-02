@@ -10,7 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY backend/requirements.txt requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
+COPY backend/requirements-ml.txt requirements-ml.txt
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-ml.txt
 
 COPY backend/ .
 

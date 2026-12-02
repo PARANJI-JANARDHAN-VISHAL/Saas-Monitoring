@@ -50,7 +50,18 @@ async def lifespan(app: FastAPI):
     if settings.APP_ENV != "test":
         import threading
         from app.privacy.ocr import _resolve_tesseract_cmd
+        from app.privacy.presidio_analyzer import get_privacy_engine_status
         from app.services.offline_analysis import periodic_offline_scheduler
+        pii_status = await asyncio.to_thread(get_privacy_engine_status, True)
+        logger.info(
+            "Startup PII engine readiness: active=%s status=%s presidio=%s spacy=%s model=%s reason=%s",
+            pii_status.get("active"),
+            pii_status.get("status"),
+            pii_status.get("presidio_installed"),
+            pii_status.get("spacy_installed"),
+            pii_status.get("spacy_model_installed"),
+            pii_status.get("fallback_reason"),
+        )
         threading.Thread(target=_resolve_tesseract_cmd, daemon=True, name="ocr-provisioner").start()
         scheduler_task = asyncio.create_task(
             periodic_offline_scheduler(interval_seconds=1800, stop_event=scheduler_stop)

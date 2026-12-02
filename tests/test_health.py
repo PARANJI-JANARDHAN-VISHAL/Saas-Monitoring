@@ -2,6 +2,8 @@
 
 import pytest
 
+from conftest import create_user, login
+
 
 @pytest.mark.asyncio
 async def test_health_is_public_and_does_not_leak_configuration(client):
@@ -10,7 +12,12 @@ async def test_health_is_public_and_does_not_leak_configuration(client):
     body = response.json()
     assert body["status"] == "ok"
     assert body["database"] == "connected"
-    assert set(body) == {"status", "database", "version", "timestamp"}
+    assert set(body) == {"status", "database", "version", "timestamp", "privacy", "ocr"}
+    assert body["privacy"]["engine"] in {"presidio", "regex", "unavailable"}
+    assert body["privacy"]["status"] in {"presidio", "regex", "regex_fallback", "unavailable"}
+    assert isinstance(body["privacy"]["available"], bool)
+    assert body["ocr"]["engine"] == "tesseract"
+    assert isinstance(body["ocr"]["available"], bool)
     text = response.text.lower()
     for secret_name in ("jwt_secret", "ingestion", "mongodb_uri", "password"):
         assert secret_name not in text
@@ -35,3 +42,22 @@ async def test_root_endpoint(client, monkeypatch):
     body = response.json()
     assert "version" in body
     assert body["commit"] == "abc1234def5678"
+
+
+@pytest.mark.asyncio
+async def test_system_health_reports_real_privacy_probe(client, db):
+    await create_user("health-admin", role="ADMIN")
+    token = (await login(client, "health-admin"))["access_token"]
+    response = await client.get(
+        "/api/system/health", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    privacy = body["privacy_engine"]
+    assert privacy["available"] is True
+    assert privacy["initialized"] is True
+    assert privacy["active"] in {"regex", "presidio"}
+    assert privacy["status"] in {"regex", "presidio"}
+    assert "checked_at" in privacy
+    assert "ocr_engine" in body
+    assert "available" in body["ocr_engine"]

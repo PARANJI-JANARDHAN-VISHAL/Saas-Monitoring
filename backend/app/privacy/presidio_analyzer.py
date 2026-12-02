@@ -19,11 +19,14 @@ persisted by this module.
 
 from __future__ import annotations
 
+import importlib.metadata
+import importlib.util
 import logging
 import re
 import threading
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
 from app.core.config import settings
 
@@ -43,7 +46,13 @@ CUSTOM_PATTERNS: Dict[str, str] = {
         r")(?![\d-])"
     ),
     "EMAIL_ADDRESS": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
-    "PHONE_NUMBER": r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?){2}\d{4}(?!\d)",
+    "PHONE_NUMBER": (
+        r"(?<!\d)(?:"
+        r"(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?){2}\d{4}"
+        r"|\+?\d{1,3}[-.\s]\d{5}[-.\s]\d{5}"
+        r"|\d{5}[-.\s]\d{5}"
+        r")(?!\d)"
+    ),
     "US_SSN": r"\b\d{3}-\d{2}-\d{4}\b",
     "IP_ADDRESS": r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b",
 }
@@ -189,12 +198,15 @@ def _deduplicate(results: List[PIIEntity]) -> List[PIIEntity]:
 
 
 _analyzer_engine = None
+_analyzer_error: Optional[str] = None
 _analyzer_lock = threading.Lock()
 
 
 def _create_engine():
+    global _analyzer_error
     configured = (settings.PII_ENGINE or "auto").strip().lower()
     if configured == "regex":
+        _analyzer_error = None
         logger.info("PII engine configured as regex")
         return RegexAnalyzerEngine()
     if configured not in {"auto", "presidio"}:
@@ -202,14 +214,17 @@ def _create_engine():
         configured = "auto"
     try:
         engine = PresidioAnalyzerEngine()
+        _analyzer_error = None
         logger.info("PII engine initialised: presidio (en_core_web_sm)")
         return engine
     except Exception as exc:
+        err_summary = f"{type(exc).__name__}: {str(exc)[:180]}"
+        _analyzer_error = err_summary
         if configured == "presidio":
             raise RuntimeError(
                 "PII_ENGINE=presidio was requested but Presidio could not be initialised"
             ) from exc
-        logger.warning("Presidio unavailable (%s); using regex PII fallback", exc)
+        logger.warning("Presidio unavailable (%s); using regex PII fallback", err_summary)
         return RegexAnalyzerEngine()
 
 
@@ -234,8 +249,58 @@ def active_engine_name() -> Optional[str]:
     return getattr(_analyzer_engine, "engine_name", None)
 
 
+def get_privacy_engine_status(initialize: bool = False) -> Dict[str, Any]:
+    """Return detailed non-sensitive status for the PII detection engine.
+
+    ``initialize=True`` performs a real runtime probe by constructing the engine
+    (including loading the spaCy model) if it has not been built yet. This is the
+    only way callers may claim the engine is available; package presence alone is
+    reported separately and never treated as availability.
+    """
+    configured = (settings.PII_ENGINE or "auto").strip().lower()
+    probe_error: Optional[str] = None
+    if initialize and _analyzer_engine is None:
+        try:
+            get_analyzer()
+        except Exception as exc:
+            probe_error = f"{type(exc).__name__}: {str(exc)[:180]}"
+            logger.warning("PII engine initialization probe failed: %s", probe_error)
+
+    active = active_engine_name()
+    if active == "presidio":
+        status = "presidio"
+    elif active == "regex":
+        status = "regex_fallback" if (_analyzer_error or probe_error) else "regex"
+    else:
+        status = "unavailable"
+
+    def _version(package: str) -> Optional[str]:
+        try:
+            return importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            return None
+
+    return {
+        "configured": configured,
+        "active": active,
+        "available": active is not None,
+        "initialized": _analyzer_engine is not None,
+        "status": status,
+        "model_name": "en_core_web_sm",
+        "presidio_installed": importlib.util.find_spec("presidio_analyzer") is not None,
+        "spacy_installed": importlib.util.find_spec("spacy") is not None,
+        "spacy_model_installed": importlib.util.find_spec("en_core_web_sm") is not None,
+        "presidio_version": _version("presidio-analyzer"),
+        "spacy_version": _version("spacy"),
+        "spacy_model_version": _version("en_core_web_sm"),
+        "fallback_reason": _analyzer_error or probe_error,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 def reset_analyzer() -> None:
     """Testing helper: force engine re-selection on next use."""
-    global _analyzer_engine
+    global _analyzer_engine, _analyzer_error
     with _analyzer_lock:
         _analyzer_engine = None
+        _analyzer_error = None

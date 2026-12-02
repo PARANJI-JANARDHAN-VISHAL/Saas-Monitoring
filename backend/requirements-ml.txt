@@ -1,7 +1,12 @@
-# Optional ML dependencies for real Presidio PII detection.
-# Without these the backend automatically uses the regex engine
-# (PII_ENGINE=auto). The active engine is visible in /api/system/health.
-presidio-analyzer>=2.2.355
-spacy>=3.7
-# Install the English model after this file:
-#   python -m spacy download en_core_web_sm
+# Presidio PII detection with a pinned spaCy English model.
+#
+# These are installed by backend/build.sh on Render and by both Dockerfiles.
+# PII_ENGINE=auto uses Presidio when this stack imports successfully and falls
+# back to the labelled regex engine otherwise. The active engine and the exact
+# fallback reason are exposed by /health and /api/system/health.
+presidio-analyzer>=2.2.355,<3.0
+spacy>=3.7,<3.9
+# Install the model wheel directly so the Render build does not depend on the
+# `spacy download` network helper at build time. This wheel matches spaCy 3.8.x
+# and is available for CPython 3.11 and 3.12.
+https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
