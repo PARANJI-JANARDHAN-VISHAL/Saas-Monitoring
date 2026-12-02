@@ -34,3 +34,11 @@ PyMuPDF>=1.24,<2.0
 
 # Vector Metadata Store
 pinecone>=5.0
+
+# PII detection stack. These are duplicated from requirements-ml.txt so that any
+# deployment which only runs `pip install -r requirements.txt` still installs
+# Presidio and the pinned spaCy model. PII_ENGINE=auto falls back to the labelled
+# regex engine only when this stack genuinely fails to import or initialise.
+presidio-analyzer>=2.2.355,<3.0
+spacy>=3.7,<3.9
+https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
