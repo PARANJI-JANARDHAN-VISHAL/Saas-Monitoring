@@ -53,7 +53,7 @@ services:
       - key: COOKIE_SECURE
         value: true
       - key: COOKIE_SAMESITE
-        value: none
+        value: lax
       - key: PII_ENGINE
         value: auto
       - key: PII_MAX_TEXT_LENGTH

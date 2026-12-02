@@ -146,3 +146,60 @@ async def test_hsts_is_emitted_only_when_cookie_secure(client, monkeypatch):
     secure = await client.get("/health")
     assert secure.status_code == 200
     assert "strict-transport-security" in secure.headers
+
+
+def test_render_blueprint_matches_same_origin_proxy_cookies():
+    """Render Blueprint must keep Secure=true and SameSite=lax for Option A proxy."""
+    from pathlib import Path
+    import yaml
+
+    blueprint_path = Path(__file__).resolve().parents[1] / "render.yaml"
+    blueprint = yaml.safe_load(blueprint_path.read_text(encoding="utf-8"))
+    env_vars = {
+        item["key"]: item.get("value")
+        for item in blueprint["services"][0]["envVars"]
+    }
+    assert env_vars["COOKIE_SECURE"] is True
+    assert env_vars["COOKIE_SAMESITE"] == "lax"
+
+
+@pytest.mark.asyncio
+async def test_same_origin_proxy_cookies_are_secure_and_samesite_lax(
+    https_client, monkeypatch
+):
+    monkeypatch.setattr(settings, "COOKIE_SECURE", True)
+    monkeypatch.setattr(settings, "COOKIE_SAMESITE", "lax")
+
+    await create_user("opta-user")
+    login = await https_client.post(
+        "/api/auth/login",
+        data={"username": "opta-user", "password": TEST_PASSWORD},
+    )
+    assert login.status_code == 200, login.text
+
+    access = _attributes(_cookie(login, "access_token"))
+    assert "httponly" in access, access
+    assert "secure" in access, access
+    assert access.get("samesite", "").lower() == "lax", access
+
+    csrf = _attributes(_cookie(login, "csrf_token"))
+    assert "httponly" not in csrf, csrf
+    assert "secure" in csrf, csrf
+    assert csrf.get("samesite", "").lower() == "lax", csrf
+
+    me = await https_client.get("/api/auth/me")
+    assert me.status_code == 200, me.text
+    assert me.json()["user_id"] == "opta-user"
+
+    logout = await https_client.post(
+        "/api/auth/logout", headers=csrf_headers(https_client)
+    )
+    assert logout.status_code == 200, logout.text
+    for name in ("access_token", "csrf_token"):
+        clearing = _attributes(_cookie(logout, name))
+        assert clearing.get("max-age") == "0" or "expires" in clearing, clearing
+        assert "secure" in clearing, clearing
+        assert clearing.get("samesite", "").lower() == "lax", clearing
+
+    after_logout = await https_client.get("/api/auth/me")
+    assert after_logout.status_code == 401, after_logout.text
