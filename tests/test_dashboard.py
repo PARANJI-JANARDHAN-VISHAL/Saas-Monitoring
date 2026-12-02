@@ -239,7 +239,30 @@ async def test_dashboard_live_saas_action_ranking_geo_and_blocked_users(client, 
     assert data["events"]["by_action"]["SHARE"] == 1
     assert data["events"]["user_ranking"][0] == {"user_id": "dash-blocked", "count": 2}
     assert any(g["location"] == "us-east" and g["count"] == 2 for g in data["events"]["geo_activity"])
+    assert data["users"]["restricted"] == 1
     assert len(data["enforcement"]["blocked_users"]) == 1
     assert data["enforcement"]["blocked_users"][0]["user_id"] == "dash-blocked"
     assert "slack_configured" in data["integrations"]
+
+
+@pytest.mark.asyncio
+async def test_dashboard_restricted_count_is_not_capped_by_preview_limit(client, db):
+    """The restricted counter counts every restricted account, not only the preview list."""
+    await create_user("dash-count-admin", role="ADMIN")
+    await db.users.insert_many([
+        {
+            "user_id": f"restricted-{i}",
+            "role": "USER",
+            "monitoring_enabled": "ALLOWED",
+            "enforcement_status": "RESTRICTED",
+        }
+        for i in range(25)
+    ])
+    admin_headers = {"Authorization": f"Bearer {(await login(client, 'dash-count-admin'))['access_token']}"}
+
+    res = await client.get("/api/dashboard/overview", headers=admin_headers)
+    assert res.status_code == 200
+    data = res.json()
+    assert data["users"]["restricted"] == 25
+    assert len(data["enforcement"]["blocked_users"]) == 20
 

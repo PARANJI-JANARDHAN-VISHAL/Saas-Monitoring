@@ -559,9 +559,9 @@ export default function Overview() {
               </div>
               <div className="space-y-1.5 border-t border-slate-800 pt-2">
                 <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                  Restricted accounts ({(data?.enforcement?.blocked_users || []).length})
+                  Restricted accounts ({formatNumber(data?.users?.restricted ?? 0)})
                 </p>
-                {(data?.enforcement?.blocked_users || []).length === 0 ? (
+                {(data?.users?.restricted ?? 0) === 0 ? (
                   <p className="text-[11px] text-slate-500">No user accounts are currently restricted.</p>
                 ) : (
                   data.enforcement.blocked_users.slice(0, 4).map((bu) => (

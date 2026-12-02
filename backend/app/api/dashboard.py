@@ -207,6 +207,7 @@ async def _dashboard_overview(current_user: UserModel, personal: bool = False):
             users_consented,
             users_pending,
             users_declined,
+            restricted_users_count,
             restricted_users_docs,
             jira_incidents_count,
             recent_enforcement_docs,
@@ -215,6 +216,7 @@ async def _dashboard_overview(current_user: UserModel, personal: bool = False):
             db.users.count_documents({"monitoring_enabled": "ALLOWED"}),
             db.users.count_documents({"monitoring_enabled": {"$in": ["NOT_ASKED"]}, "role": "USER"}),
             db.users.count_documents({"monitoring_enabled": {"$in": ["DECLINED", "REVOKED"]}}),
+            db.users.count_documents({"enforcement_status": "RESTRICTED"}),
             db.users.find({"enforcement_status": "RESTRICTED"}).limit(20).to_list(length=20),
             db.incidents.count_documents({"jira_issue_key": {"$ne": None}}),
             db.enforcement_responses.find({}).sort("timestamp", -1).limit(5).to_list(length=5),
@@ -224,7 +226,7 @@ async def _dashboard_overview(current_user: UserModel, personal: bool = False):
             "consented": users_consented,
             "pending_consent": users_pending,
             "declined_or_revoked": users_declined,
-            "restricted": len(restricted_users_docs),
+            "restricted": restricted_users_count,
         }
         response["enforcement"] = {
             "blocked_users": [
