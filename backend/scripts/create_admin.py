@@ -78,8 +78,8 @@ async def main() -> int:
 
         password = os.getenv("ADMIN_PASSWORD") or getpass.getpass("Administrator password: ")
         if args.temporary:
-            if len(password) < 8:
-                print("Temporary password must be at least 8 characters long.")
+            if len(password) < 12:
+                print("Temporary password must be at least 12 characters long.")
                 return 2
         else:
             try:

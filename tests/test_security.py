@@ -25,6 +25,14 @@ def test_password_policy_rejects_short_and_common():
         security.validate_password_strength("a" * 73)
 
 
+def test_password_policy_requires_twelve_characters():
+    with pytest.raises(ValueError, match="at least 12"):
+        security.validate_password_strength("ElevenChars")
+    security.validate_password_strength("TwelveChars1")
+    hashed = security.get_password_hash("TwelveChars1")
+    assert security.verify_password("TwelveChars1", hashed)
+
+
 def test_verify_password_handles_garbage_hash():
     assert security.verify_password("anything", "not-a-bcrypt-hash") is False
     assert security.verify_password("", "") is False

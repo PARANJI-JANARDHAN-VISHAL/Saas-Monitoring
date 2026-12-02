@@ -5,7 +5,12 @@ from pydantic import ValidationError
 
 from app.models.device import EnrollmentRequest, HeartbeatRequest
 from app.models.event import EndpointEventIn, EventModel
-from app.models.user import ConsentUpdate, UserCreate
+from app.models.user import (
+    ConsentUpdate,
+    PublicSignupRequest,
+    ResetPasswordRequest,
+    UserCreate,
+)
 
 
 def test_event_type_rejects_uppercase_or_spaces():
@@ -52,8 +57,22 @@ def test_consent_cannot_be_reset_to_not_asked():
 def test_user_create_password_bounds():
     with pytest.raises(ValidationError):
         UserCreate(user_id="abc", email="a@example.com", password="short")
+    with pytest.raises(ValidationError):
+        UserCreate(user_id="abc", email="a@example.com", password="ElevenChars")
     user = UserCreate(user_id="abc", email="A@Example.com", password="CorrectHorseBattery42")
     assert user.role == "USER"
+
+
+def test_signup_and_reset_password_require_twelve_characters():
+    with pytest.raises(ValidationError):
+        PublicSignupRequest(
+            email="a@example.com", password="ElevenChars", confirm_password="ElevenChars"
+        )
+    with pytest.raises(ValidationError):
+        ResetPasswordRequest(token="t" * 16, new_password="ElevenChars")
+    assert PublicSignupRequest(
+        email="a@example.com", password="TwelveChars1", confirm_password="TwelveChars1"
+    ).password == "TwelveChars1"
 
 
 def test_heartbeat_forbids_extra_fields():
