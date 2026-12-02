@@ -291,6 +291,9 @@ class VectorMetadataService:
         self._pinecone_index = None
         self._last_pinecone_error: Optional[str] = None
         self._pinecone_retry_count = 0
+        self._pinecone_probe_status: str = "not_configured"
+        self._pinecone_probe_error: Optional[str] = None
+        self._pinecone_probe_at: Optional[datetime] = None
         self._init_pinecone()
 
     def _init_pinecone(self):
@@ -604,17 +607,79 @@ class VectorMetadataService:
             for other_id, sim in results[:top_k]
         ]
 
+    def probe_connection(self) -> Dict[str, Any]:
+        """Verify Pinecone credentials with a read-only index statistics call.
+
+        Only an explicit administrator action should call this. When no API key
+        is configured nothing is sent. Errors are reduced to a short, non-secret
+        description and the local vector store remains the active fallback.
+        """
+        api_key = settings.PINECONE_API_KEY.strip() if hasattr(settings, "PINECONE_API_KEY") else ""
+        if not api_key:
+            self._pinecone_probe_status = "not_configured"
+            self._pinecone_probe_error = None
+            return self.get_status()
+
+        if self._pinecone_index is None:
+            self._init_pinecone()
+
+        if self._pinecone_index is None:
+            self._pinecone_probe_status = "error"
+            self._pinecone_probe_error = self._safe_pinecone_error(self._last_pinecone_error)
+            self._pinecone_probe_at = datetime.now(timezone.utc)
+            return self.get_status()
+
+        ok, _ = self._call_pinecone_with_retry(
+            "describe_index_stats",
+            lambda: self._pinecone_index.describe_index_stats(),
+        )
+        self._pinecone_probe_at = datetime.now(timezone.utc)
+        if ok:
+            self._pinecone_probe_status = "connected"
+            self._pinecone_probe_error = None
+        else:
+            self._pinecone_probe_status = "error"
+            self._pinecone_probe_error = self._safe_pinecone_error(self._last_pinecone_error)
+        return self.get_status()
+
+    @staticmethod
+    def _safe_pinecone_error(error: Optional[str]) -> str:
+        """Collapse provider errors to a short type/operation label."""
+        if not error:
+            return "Pinecone connection failed"
+        label = str(error).split(":", 1)[0].strip()
+        return label[:96] or "Pinecone connection failed"
+
     def get_status(self) -> Dict[str, Any]:
         api_key = settings.PINECONE_API_KEY.strip() if hasattr(settings, "PINECONE_API_KEY") else ""
+        configured = bool(api_key)
+        if not configured:
+            status, state = "not_configured", "NOT CONFIGURED"
+        elif self._pinecone_probe_status == "error":
+            status, state = "error", "ERROR"
+        elif self._pinecone_probe_status == "connected" or self.is_pinecone_active:
+            status, state = "connected", "CONNECTED"
+        elif self._last_pinecone_error:
+            status, state = "error", "ERROR"
+        else:
+            status, state = "configured", "CONFIGURED"
+
         return {
             "provider": "pinecone" if self.is_pinecone_active else "local_vector_db",
+            "status": status,
+            "state": state,
+            "configured": configured,
+            "connected": status == "connected",
+            "verified": status == "connected",
             "total_indexed": self.local.count(),
-            "pinecone_configured": bool(api_key),
+            "pinecone_configured": configured,
             "pinecone_active": self.is_pinecone_active,
             "embedding_dimension": self.embedding_dim,
             "metric": self.metric,
             "namespace": self.namespace,
             "retry_count": self._pinecone_retry_count,
+            "last_probe_at": self._pinecone_probe_at,
+            "error": self._pinecone_probe_error or (self._safe_pinecone_error(self._last_pinecone_error) if status == "error" else None),
             "last_error": self._last_pinecone_error,
         }
 

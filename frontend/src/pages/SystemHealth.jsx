@@ -474,6 +474,54 @@ export default function SystemHealth() {
                       </p>
                     )}
                   </div>
+
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold text-slate-200">OneDrive / SharePoint</p>
+                        <p className="text-[11px] text-slate-400">Microsoft Graph document library monitoring</p>
+                      </div>
+                      <IntegrationStatusBadge
+                        status={health.integrations?.onedrive?.status}
+                        configured={Boolean(health.integrations?.onedrive_configured)}
+                        label="OneDrive"
+                      />
+                    </div>
+                    {health.integrations?.onedrive?.error && (
+                      <p className="mt-2 text-[10px] text-red-400">
+                        Error: {health.integrations.onedrive.error}
+                      </p>
+                    )}
+                    {health.integrations?.onedrive?.last_sync_at && (
+                      <p className="mt-1 text-[10px] text-slate-500">
+                        Last sync: {formatDateTime(health.integrations.onedrive.last_sync_at)}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold text-slate-200">Pinecone Vector Store</p>
+                        <p className="text-[11px] text-slate-400">
+                          Provider: {health.integrations?.pinecone?.provider || 'local_vector_db'}
+                        </p>
+                      </div>
+                      <IntegrationStatusBadge
+                        status={health.integrations?.pinecone?.status}
+                        configured={Boolean(health.integrations?.pinecone?.configured)}
+                        label="Pinecone"
+                      />
+                    </div>
+                    {health.integrations?.pinecone?.error && (
+                      <p className="mt-2 text-[10px] text-red-400">
+                        Error: {health.integrations.pinecone.error}
+                      </p>
+                    )}
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      Indexed vectors: {formatNumber(health.integrations?.pinecone?.total_indexed ?? 0)}
+                    </p>
+                  </div>
                 </div>
                 <p className="mt-3 text-[11px] leading-relaxed text-slate-500">
                   External services safely skip outbound delivery when not configured. Credentials and tokens

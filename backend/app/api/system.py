@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from app.core.config import settings
 from app.core.dependencies import get_current_admin_user, require_admin_mfa_if_enabled
 from app.database.mongodb import get_database
+from app.metadata.vector import vector_service
 from app.models.user import UserModel
 from app.privacy.ocr import get_ocr_status
 from app.privacy.presidio_analyzer import get_privacy_engine_status
@@ -114,6 +115,7 @@ async def system_health(current_user: UserModel = Depends(get_current_admin_user
             "jira": get_jira_status(),
             "google_drive": google_drive_status,
             "onedrive": onedrive_service.get_status(),
+            "pinecone": vector_service.get_status(),
         },
         "runtime": {
             "python": platform.python_version(),
@@ -156,6 +158,28 @@ async def test_google_drive_integration(
     """
     await asyncio.to_thread(probe_google_drive)
     return await get_google_drive_health(get_database())
+
+
+@router.post("/system/integrations/onedrive/test")
+async def test_onedrive_integration(
+    current_user: UserModel = Depends(require_admin_mfa_if_enabled),
+):
+    """Verify Microsoft Graph credentials with a read-only drive lookup.
+
+    Never lists or downloads files and never returns credentials.
+    """
+    return await asyncio.to_thread(onedrive_service.probe_connection)
+
+
+@router.post("/system/integrations/pinecone/test")
+async def test_pinecone_integration(
+    current_user: UserModel = Depends(require_admin_mfa_if_enabled),
+):
+    """Verify Pinecone credentials with a read-only index statistics call.
+
+    Never returns the API key or index vectors.
+    """
+    return await asyncio.to_thread(vector_service.probe_connection)
 
 
 @router.get("/system/audit-logs")

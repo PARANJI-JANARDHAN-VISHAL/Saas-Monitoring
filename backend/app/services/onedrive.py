@@ -81,17 +81,31 @@ class OneDriveService:
                 "status": "not_configured",
                 "drive_configured": bool(self.drive_id),
                 "credentials_present": bool(self.tenant_id and self.client_id and self.client_secret),
+                "verified": False,
                 "last_sync_at": self._last_sync_at,
                 "last_delivery_at": self._last_delivery_at,
             }
-        if self._last_status == "failed":
+        if self._last_status in {"failed", "error"}:
             return {
                 "configured": True,
                 "state": "ERROR",
-                "status": "failed",
+                "status": "error",
                 "drive_configured": True,
                 "credentials_present": True,
+                "verified": False,
                 "error": self._last_error or "Microsoft Graph API failure",
+                "last_error": self._last_error or "Microsoft Graph API failure",
+                "last_sync_at": self._last_sync_at,
+                "last_delivery_at": self._last_delivery_at,
+            }
+        if self._last_status == "connected" or self._last_sync_at is not None:
+            return {
+                "configured": True,
+                "state": "CONNECTED",
+                "status": "connected",
+                "drive_configured": True,
+                "credentials_present": True,
+                "verified": True,
                 "last_sync_at": self._last_sync_at,
                 "last_delivery_at": self._last_delivery_at,
             }
@@ -101,6 +115,7 @@ class OneDriveService:
             "status": "configured",
             "drive_configured": True,
             "credentials_present": True,
+            "verified": False,
             "last_sync_at": self._last_sync_at,
             "last_delivery_at": self._last_delivery_at,
         }
@@ -161,6 +176,56 @@ class OneDriveService:
             self._last_error = str(type(exc).__name__)
             logger.error("OneDrive token acquisition request failed: %s", type(exc).__name__)
             raise RuntimeError(f"OneDrive connection failed: {type(exc).__name__}") from exc
+
+    def probe_connection(self) -> Dict[str, Any]:
+        """Verify Microsoft Graph credentials with a read-only drive lookup.
+
+        Performs one token request (cached when still valid) and one
+        ``/drives/{id}`` metadata request. Never lists or downloads files and
+        never returns the tenant, client, secret, token, or drive ID.
+        """
+        if not self.is_configured():
+            return self.get_status()
+
+        try:
+            token = self.get_access_token()
+            url = f"https://graph.microsoft.com/v1.0/drives/{self.drive_id}"
+            response = requests.get(
+                url,
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                timeout=REQUEST_TIMEOUT_SECONDS,
+                verify=True,
+            )
+            if response.status_code == 401:
+                self._token = None
+                token = self.get_access_token()
+                response = requests.get(
+                    url,
+                    headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                    verify=True,
+                )
+            response.raise_for_status()
+            if not isinstance(response.json(), dict):
+                raise RuntimeError("Microsoft Graph returned an unexpected drive response")
+        except Exception as exc:  # noqa: BLE001 - health probes must never raise
+            self._last_status = "error"
+            self._last_error = self._safe_probe_error(exc)
+            logger.error("OneDrive connectivity probe failed: %s", self._last_error)
+            return self.get_status()
+
+        self._last_status = "connected"
+        self._last_error = None
+        self._last_delivery_at = datetime.now(timezone.utc)
+        return self.get_status()
+
+    @staticmethod
+    def _safe_probe_error(exc: Exception) -> str:
+        """Return a short, non-secret probe failure description."""
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status:
+            return f"Microsoft Graph HTTP {status}"
+        return str(type(exc).__name__)
 
     def list_files(self, max_items: int = 500) -> List[Dict[str, Any]]:
         """Discover read-only OneDrive file metadata using Microsoft Graph API with pagination."""
@@ -245,7 +310,7 @@ class OneDriveService:
                 logger.error("OneDrive metadata discovery failed: %s", type(exc).__name__)
                 raise RuntimeError(f"OneDrive metadata discovery failed: {type(exc).__name__}") from exc
 
-        self._last_status = "configured"
+        self._last_status = "connected"
         self._last_error = None
         self._last_sync_at = datetime.now(timezone.utc)
         return records
