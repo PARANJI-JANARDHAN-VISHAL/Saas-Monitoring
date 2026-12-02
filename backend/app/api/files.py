@@ -22,6 +22,7 @@ from app.services.audit import record_audit
 from app.services.offline_analysis import (
     get_analysis_job,
     get_offline_analysis_summary,
+    retry_failed_analysis_jobs,
     run_offline_analysis,
     start_offline_analysis_job,
 )
@@ -214,6 +215,23 @@ async def trigger_offline_analysis(
     except Exception as exc:
         logger.exception("Offline analysis failed to execute")
         raise HTTPException(status_code=500, detail=f"Offline analysis failed: {exc}") from exc
+
+
+@router.post("/files/analyze-offline/retry-failed")
+async def retry_failed_offline_analysis(
+    background: bool = False,
+    current_user: UserModel = Depends(get_current_active_user),
+):
+    """Retry offline content analysis strictly for files in FAILED status (ADMIN and USER)."""
+    if current_user.role not in ("ADMIN", "USER"):
+        raise HTTPException(status_code=403, detail="Privileges required for offline content analysis")
+    db = get_database()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not connected")
+    return await retry_failed_analysis_jobs(
+        user_id=current_user.user_id,
+        background=background,
+    )
 
 
 @router.get("/files/analysis-jobs/{job_id}")

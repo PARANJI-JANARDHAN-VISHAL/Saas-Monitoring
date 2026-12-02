@@ -77,6 +77,7 @@ class AblationBenchmarkRunner:
         user_action_counts: Dict[str, int] = {}
         user_ewma_dict: Dict[str, Dict[str, float]] = {}
         user_last_ts: Dict[str, float] = {}
+        user_cold_start_pending: Dict[str, bool] = {}
         user_download_timestamps: Dict[str, deque[float]] = {}
 
         predictions: Dict[str, bool] = {}
@@ -89,6 +90,7 @@ class AblationBenchmarkRunner:
             "slack_count": 0,
             "jira_count": 0,
             "cross_platform_count": 0,
+            "blocked_count": 0,
         }
 
         for event in inputs:
@@ -158,12 +160,21 @@ class AblationBenchmarkRunner:
 
             elif config.enable_ewma_anomaly_detection:
                 # C4, C5, C6: Adaptive EWMA behavioral model with continuous-time interval scaling
+                is_first_event = event.user_id not in user_ewma_dict
                 prev_ts = user_last_ts.get(event.user_id, event_ts_sec - 3600.0)
                 user_last_ts[event.user_id] = event_ts_sec
                 delta_t = max(1.0, event_ts_sec - prev_ts)
 
                 current_rate = calculate_activity_rate(event_ts_sec, prev_ts)
-                prev_ewma = user_ewma_dict.get(event.user_id) or initialize_ewma_windows(1.0)
+                if is_first_event:
+                    prev_ewma = initialize_ewma_windows(1.0)
+                    user_cold_start_pending[event.user_id] = True
+                else:
+                    prev_ewma = user_ewma_dict[event.user_id]
+                    if user_cold_start_pending.get(event.user_id, False):
+                        user_cold_start_pending[event.user_id] = False
+                        if delta_t >= 60.0:
+                            prev_ewma = initialize_ewma_windows(current_rate)
 
                 # Download burst evaluation (>50 downloads in 5 minutes / 300 seconds)
                 burst_info: Optional[Dict[str, Any]] = None
@@ -193,7 +204,7 @@ class AblationBenchmarkRunner:
                 new_ewma = update_all_ewma_windows(rate_for_baseline, prev_ewma, delta_t_sec=delta_t)
                 user_ewma_dict[event.user_id] = new_ewma
 
-            # --- 5. Anomaly Decision & Combined Risk ---
+            # --- 5. Anomaly Decision & Combined Risk (strictly detection) ---
             if config.enable_combined_risk:
                 combined_risk = calculate_combined_risk(privacy_score, behavioral_score)
                 is_detected = behavior_anomaly or pii_violation or metadata_match or (combined_risk >= 50.0)
@@ -207,6 +218,16 @@ class AblationBenchmarkRunner:
                 if is_high_sev:
                     counters["slack_count"] += 1
                     counters["jira_count"] += 1
+
+            # --- 7. Inline Request Enforcement Counter (C6 only, kept separate from detection) ---
+            if config.enable_inline_enforcement and is_detected:
+                high_risk_block = (
+                    (privacy_score >= 60.0)
+                    or (behavioral_score >= 70.0)
+                    or (event.action in ("DOWNLOAD", "DELETE", "PERMISSION_CHANGE") and (pii_violation or behavior_anomaly or metadata_match))
+                )
+                if high_risk_block:
+                    counters["blocked_count"] += 1
 
             predictions[event.event_id] = bool(is_detected)
             latencies_ms.append((time.perf_counter() - t0) * 1000.0)
@@ -266,6 +287,7 @@ class AblationBenchmarkRunner:
                 slack_count=counters["slack_count"],
                 jira_count=counters["jira_count"],
                 cross_platform_count=counters["cross_platform_count"],
+                blocked_count=counters["blocked_count"],
             )
 
             return ExperimentResult(
@@ -334,6 +356,7 @@ class AblationBenchmarkRunner:
                     "PII Scanned": m.pii_detected_count,
                     "Alerts": m.alerts_generated_count,
                     "Slack/Jira": f"{m.slack_notifications_count}/{m.jira_tickets_count}",
+                    "Blocked": m.blocked_actions_count,
                 }
             )
 

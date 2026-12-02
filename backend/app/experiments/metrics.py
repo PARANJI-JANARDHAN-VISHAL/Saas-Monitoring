@@ -57,6 +57,7 @@ def compute_metrics(
     slack_count: int = 0,
     jira_count: int = 0,
     cross_platform_count: int = 0,
+    blocked_count: int = 0,
 ) -> BenchmarkMetrics:
     """Calculate and return a structured BenchmarkMetrics object."""
     total_events = true_positives + false_positives + true_negatives + false_negatives
@@ -109,4 +110,5 @@ def compute_metrics(
         slack_notifications_count=slack_count,
         jira_tickets_count=jira_count,
         cross_platform_events_count=cross_platform_count,
+        blocked_actions_count=blocked_count,
     )

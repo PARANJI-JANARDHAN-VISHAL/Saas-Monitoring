@@ -37,6 +37,7 @@ class AblationConfig(BaseModel):
     enable_combined_risk: bool = False
     enable_alert_dissemination: bool = False
     enable_cross_platform_saas: bool = False
+    enable_inline_enforcement: bool = False
 
 
 class BenchmarkMetrics(BaseModel):
@@ -68,6 +69,7 @@ class BenchmarkMetrics(BaseModel):
     slack_notifications_count: int = 0
     jira_tickets_count: int = 0
     cross_platform_events_count: int = 0
+    blocked_actions_count: int = 0
 
 
 class ExperimentResult(BaseModel):

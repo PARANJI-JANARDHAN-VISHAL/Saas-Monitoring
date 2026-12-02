@@ -508,3 +508,38 @@ async def test_onedrive_download_endpoint_and_telemetry():
         assert logged_event.saas_app == "onedrive"
         assert logged_event.resource_id == "onedrive_shared_1"
 
+
+def test_onedrive_get_file_permissions_extracts_external_recipients():
+    from app.services.onedrive import OneDriveService
+
+    svc = OneDriveService()
+    with patch.object(svc, "is_configured", return_value=True), \
+         patch.object(svc, "get_access_token", return_value="tok-123"), \
+         patch.object(svc, "_drive_id", "drive-99"), \
+         patch("app.services.onedrive.requests.get") as mock_get:
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+        resp.json.return_value = {
+            "value": [
+                {
+                    "id": "perm-1",
+                    "roles": ["read"],
+                    "grantedToV2": {"user": {"email": "ext.contractor@vendor.org", "displayName": "Vendor"}},
+                    "link": {"scope": "organization"},
+                },
+                {
+                    "id": "perm-2",
+                    "roles": ["write"],
+                    "grantedToV2": {"user": {"email": "alice@corp.com", "displayName": "Alice"}},
+                },
+            ]
+        }
+        mock_get.return_value = resp
+
+        perms = svc.get_file_permissions("onedrive_item_abc", internal_domain="corp.com")
+        assert perms["file_id"] == "onedrive_item_abc"
+        assert perms["permission_count"] == 2
+        assert perms["external_recipients"] == ["ext.contractor@vendor.org"]
+        assert len(perms["collaborators"]) == 2
+

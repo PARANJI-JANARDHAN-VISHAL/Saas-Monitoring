@@ -248,3 +248,97 @@ class TestOfflineAnalysisPipeline:
         assert summary["high_risk_count"] == 1
         assert summary["last_analysis_time"] is not None
         assert "vector_status" in summary
+
+    @pytest.mark.asyncio
+    async def test_retry_failed_jobs_scheduler_and_context_baseline(self, db, monkeypatch):
+        from app.services.offline_analysis import periodic_offline_scheduler, retry_failed_analysis_jobs
+
+        now = datetime.now(timezone.utc)
+        await db.behavior_profiles.insert_one({
+            "user_id": "owner@company.org",
+            "last_activity_timestamp": now - timedelta(hours=1),
+            "ewma": {w: 1.0 for w in ["30m", "1h", "2h", "8h", "1d", "7d", "30d", "90d"]},
+        })
+        await db.files.insert_many([
+            {
+                "file_id": "fail-1",
+                "name": "q4_payroll.txt",
+                "mime_type": "text/plain",
+                "source": "google_drive",
+                "owner_email": "owner@company.org",
+                "analysis_status": "FAILED",
+                "available": True,
+                "modified_time": now,
+            },
+            {
+                "file_id": "ok-1",
+                "name": "notes.txt",
+                "mime_type": "text/plain",
+                "source": "google_drive",
+                "owner_email": "owner@company.org",
+                "analysis_status": "COMPLETED",
+                "last_analyzed_at": now + timedelta(minutes=1),
+                "modified_time": now,
+                "available": True,
+            },
+        ])
+        await db.events.insert_many([
+            {
+                "event_id": "ev-h1",
+                "user_id": "alice@company.org",
+                "action": "DOWNLOAD",
+                "resource_id": "fail-1",
+                "timestamp": now,
+            },
+            {
+                "event_id": "ev-h2",
+                "user_id": "alice@company.org",
+                "action": "SHARE",
+                "resource_id": "fail-1",
+                "metadata": {"external_recipients": ["partner@outside.io"], "sharing_scope": "external"},
+                "timestamp": now,
+            },
+        ])
+
+        monkeypatch.setattr(
+            "app.services.offline_analysis.drive_service.download_file",
+            lambda fid: (io.BytesIO(b"Employee SSN 123-45-6789 password=Secret9!"), "text/plain"),
+        )
+
+        # Retry ONLY failed files -> ok-1 untouched, fail-1 reanalyzed with context
+        retry_res = await retry_failed_analysis_jobs(user_id="admin-1", background=False)
+        assert retry_res["total"] == 1
+        assert retry_res["processed"] == 1
+
+        updated = await db.files.find_one({"file_id": "fail-1"})
+        assert updated["analysis_status"] == "COMPLETED"
+        assert updated["historical_download_count"] == 1
+        assert updated["historical_share_count"] == 1
+        assert updated["sharing_scope"] == "external"
+        assert "partner@outside.io" in updated["external_recipients"]
+
+        baseline_doc = await db.offline_baselines.find_one({"file_id": "fail-1"})
+        assert baseline_doc is not None
+        assert "123-45-6789" not in str(baseline_doc)
+
+        prof = await db.behavior_profiles.find_one({"user_id": "owner@company.org"})
+        assert "fail-1" in (prof.get("offline_sensitive_files") or [])
+
+        # Periodic scheduler processes PENDING files cleanly and exits when stop_event is set
+        await db.files.insert_one({
+            "file_id": "sched-1",
+            "name": "scheduled_brief.txt",
+            "mime_type": "text/plain",
+            "source": "google_drive",
+            "analysis_status": "PENDING",
+            "available": True,
+            "modified_time": now,
+        })
+        import asyncio
+        stop_ev = asyncio.Event()
+        task = asyncio.create_task(periodic_offline_scheduler(interval_seconds=60, stop_event=stop_ev))
+        await asyncio.sleep(0.05)
+        stop_ev.set()
+        await task
+        sched_doc = await db.files.find_one({"file_id": "sched-1"})
+        assert sched_doc["analysis_status"] == "COMPLETED"

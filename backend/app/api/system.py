@@ -1,16 +1,18 @@
 import os
 import platform
 from datetime import datetime, timezone
-from typing import Optional
+from typing import List, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel
 
 from app.core.config import settings
-from app.core.dependencies import get_current_admin_user
+from app.core.dependencies import get_current_admin_user, require_admin_mfa_if_enabled
 from app.database.mongodb import get_database
 from app.models.user import UserModel
 from app.privacy.ocr import get_ocr_status
 from app.privacy.presidio_analyzer import active_engine_name
+from app.services.audit import record_audit, verify_audit_chain
 from app.services.google_drive import drive_service
 from app.services.jira import get_jira_status, is_jira_configured
 from app.services.onedrive import onedrive_service
@@ -160,3 +162,80 @@ async def get_consent_history(
     for entry in history:
         entry["_id"] = str(entry["_id"])
     return history
+
+
+@router.get("/system/audit-logs/verify")
+async def verify_audit_log_integrity(
+    limit: int = Query(1000, ge=1, le=5000),
+    current_user: UserModel = Depends(get_current_admin_user),
+):
+    """Verify cryptographic SHA-256 hash chain integrity across audit log entries (ADMIN only)."""
+    db = get_database()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not connected")
+    return await verify_audit_chain(db, limit=limit)
+
+
+class ProxyConfigPayload(BaseModel):
+    allowed_saas_domains: List[str] = ["drive.google.com", "www.googleapis.com", "graph.microsoft.com", "127.0.0.1", "localhost"]
+    sni_bypass_enabled: bool = True
+    redact_authorization_headers: bool = True
+    require_tls_pfs: bool = True
+
+
+@router.get("/system/proxy-config")
+async def get_proxy_config(
+    current_user: UserModel = Depends(get_current_admin_user),
+):
+    """Retrieve enterprise proxy selective-interception and TLS/PFS security settings (ADMIN only)."""
+    db = get_database()
+    stored = await db.system_config.find_one({"key": "proxy_security_config"}, {"_id": 0}) if db is not None else None
+    if stored:
+        return stored
+    defaults = ProxyConfigPayload().model_dump()
+    return {"key": "proxy_security_config", **defaults, "updated_at": None, "updated_by": None}
+
+
+@router.put("/system/proxy-config")
+async def update_proxy_config(
+    payload: ProxyConfigPayload,
+    request: Request,
+    current_user: UserModel = Depends(require_admin_mfa_if_enabled),
+):
+    """Update enterprise proxy allowlist / SNI bypass configuration (ADMIN + MFA when enabled)."""
+    db = get_database()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not connected")
+
+    now = datetime.now(timezone.utc)
+    cleaned_domains = sorted({d.strip().lower() for d in payload.allowed_saas_domains if d.strip()})
+    config_doc = {
+        "key": "proxy_security_config",
+        "allowed_saas_domains": cleaned_domains,
+        "sni_bypass_enabled": payload.sni_bypass_enabled,
+        "redact_authorization_headers": payload.redact_authorization_headers,
+        "require_tls_pfs": payload.require_tls_pfs,
+        "updated_at": now,
+        "updated_by": current_user.user_id,
+    }
+    await db.system_config.update_one(
+        {"key": "proxy_security_config"},
+        {"$set": config_doc},
+        upsert=True,
+    )
+    await record_audit(
+        db,
+        current_user.user_id,
+        current_user.role,
+        "proxy.config_updated",
+        "system_config",
+        "proxy_security_config",
+        "success",
+        metadata={
+            "domain_count": len(cleaned_domains),
+            "sni_bypass_enabled": payload.sni_bypass_enabled,
+            "mfa_verified": getattr(current_user, "mfa_enabled", False),
+        },
+        client_ip=request.client.host if request.client else None,
+    )
+    return config_doc

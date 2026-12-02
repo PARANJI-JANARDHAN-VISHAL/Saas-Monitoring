@@ -205,3 +205,36 @@ async def require_ingestion_key(x_ingestion_key: Optional[str] = Header(default=
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+async def require_admin_mfa_if_enabled(
+    request: Request,
+    x_mfa_code: Optional[str] = Header(default=None, alias="X-MFA-Code"),
+    current_user: UserModel = Depends(get_current_admin_user),
+) -> UserModel:
+    """Enforce RFC 6238 TOTP MFA on critical admin operations whenever the admin has MFA enabled."""
+    if not getattr(current_user, "mfa_enabled", False):
+        return current_user
+
+    from app.core.mfa import decrypt_mfa_secret, verify_totp
+    from app.services.audit import record_audit
+
+    secret = decrypt_mfa_secret(getattr(current_user, "mfa_secret_enc", None))
+    if not secret or not verify_totp(secret, x_mfa_code):
+        db = get_database()
+        await record_audit(
+            db,
+            current_user.user_id,
+            current_user.role,
+            "admin.mfa_challenge",
+            "security_config",
+            request.url.path,
+            "denied",
+            reason="Valid X-MFA-Code required for MFA-protected administrative operation",
+            client_ip=request.client.host if request.client else None,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Valid 6-digit MFA code required via X-MFA-Code header",
+        )
+    return current_user

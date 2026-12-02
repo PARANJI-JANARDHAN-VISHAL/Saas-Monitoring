@@ -18,20 +18,40 @@ def _serialize(document: dict[str, Any]) -> dict[str, Any]:
     return document
 
 
-async def _group_counts(collection: Any, match: dict, field: str) -> list[dict]:
+async def _group_counts(collection: Any, match: dict, field: str, limit: int = 10) -> list[dict]:
     """Aggregate category counts, with a lightweight fallback for test adapters."""
     if hasattr(collection, "aggregate"):
         return await collection.aggregate([
             {"$match": match},
             {"$group": {"_id": f"${field}", "count": {"$sum": 1}}},
-        ]).to_list(length=10)
+            {"$sort": {"count": -1}},
+        ]).to_list(length=limit)
     documents = await collection.find(match).to_list(length=10000)
     counts: dict[str, int] = {}
     for document in documents:
         value = document.get(field)
         if value:
             counts[value] = counts.get(value, 0) + 1
-    return [{"_id": key, "count": value} for key, value in counts.items()]
+    rows = [{"_id": key, "count": value} for key, value in counts.items()]
+    rows.sort(key=lambda r: r["count"], reverse=True)
+    return rows[:limit]
+
+
+async def _geo_ip_counts(collection: Any, match: dict, limit: int = 8) -> list[dict]:
+    """Aggregate real observed geographic / client IP origins from event device_info."""
+    docs = await collection.find(match).sort("timestamp", -1).limit(500).to_list(length=500)
+    buckets: dict[str, dict[str, Any]] = {}
+    for ev in docs:
+        dinfo = ev.get("device_info") or {}
+        geo = dinfo.get("geo") or dinfo.get("country") or dinfo.get("region")
+        ip = dinfo.get("ip_address")
+        label = str(geo).strip() if geo else (str(ip).strip() if ip else None)
+        if not label:
+            continue
+        rec = buckets.setdefault(label, {"location": label, "source": "geo_tag" if geo else "observed_ip", "count": 0})
+        rec["count"] += 1
+    ranked = sorted(buckets.values(), key=lambda r: r["count"], reverse=True)
+    return ranked[:limit]
 
 
 async def _hourly_counts(collection: Any, match: dict) -> list[dict]:
@@ -88,6 +108,10 @@ async def _dashboard_overview(current_user: UserModel, personal: bool = False):
         hourly_rows,
         recent_events,
         recent_alerts,
+        saas_rows,
+        action_rows,
+        user_rank_rows,
+        geo_rows,
     ) = await asyncio.gather(
         db.events.count_documents(scoped(timestamp={"$gte": day_ago})),
         db.events.count_documents(scoped(timestamp={"$gte": week_ago})),
@@ -112,6 +136,10 @@ async def _dashboard_overview(current_user: UserModel, personal: bool = False):
         _hourly_counts(db.events, scoped(timestamp={"$gte": day_ago})),
         db.events.find(scoped()).sort("timestamp", -1).limit(8).to_list(length=8),
         db.alerts.find(scoped()).sort("timestamp", -1).limit(8).to_list(length=8),
+        _group_counts(db.events, scoped(), "saas_app", limit=12),
+        _group_counts(db.events, scoped(), "action", limit=12),
+        _group_counts(db.events, scoped(user_id={"$ne": None}), "user_id", limit=8),
+        _geo_ip_counts(db.events, scoped(), limit=8),
     )
 
     by_severity = {row["_id"]: row["count"] for row in severity_rows}
@@ -142,6 +170,14 @@ async def _dashboard_overview(current_user: UserModel, personal: bool = False):
             "last_7d": events_7d,
             "last_event_at": last_event.get("timestamp") if last_event else None,
             "by_hour": by_hour,
+            "by_saas_app": {str(r["_id"]): r["count"] for r in saas_rows if r.get("_id")},
+            "by_action": {str(r["_id"]): r["count"] for r in action_rows if r.get("_id")},
+            "user_ranking": [
+                {"user_id": str(r["_id"]), "count": r["count"]}
+                for r in user_rank_rows
+                if r.get("_id")
+            ],
+            "geo_activity": geo_rows,
         },
         "alerts": {
             "open": open_alerts,
@@ -163,22 +199,50 @@ async def _dashboard_overview(current_user: UserModel, personal: bool = False):
     }
 
     if is_admin:
+        from app.services.jira import is_jira_configured
+        from app.services.slack import is_slack_configured
+
         (
             users_total,
             users_consented,
             users_pending,
             users_declined,
+            restricted_users_docs,
+            jira_incidents_count,
+            recent_enforcement_docs,
         ) = await asyncio.gather(
             db.users.count_documents({}),
             db.users.count_documents({"monitoring_enabled": "ALLOWED"}),
             db.users.count_documents({"monitoring_enabled": {"$in": ["NOT_ASKED"]}, "role": "USER"}),
             db.users.count_documents({"monitoring_enabled": {"$in": ["DECLINED", "REVOKED"]}}),
+            db.users.find({"enforcement_status": "RESTRICTED"}).limit(20).to_list(length=20),
+            db.incidents.count_documents({"jira_issue_key": {"$ne": None}}),
+            db.enforcement_responses.find({}).sort("timestamp", -1).limit(5).to_list(length=5),
         )
         response["users"] = {
             "total": users_total,
             "consented": users_consented,
             "pending_consent": users_pending,
             "declined_or_revoked": users_declined,
+            "restricted": len(restricted_users_docs),
+        }
+        response["enforcement"] = {
+            "blocked_users": [
+                {
+                    "user_id": u.get("user_id"),
+                    "email": u.get("email"),
+                    "enforcement_status": u.get("enforcement_status"),
+                    "reason": u.get("enforcement_reason") or "Automated policy restriction",
+                    "updated_at": u.get("enforcement_updated_at") or u.get("last_login_at"),
+                }
+                for u in restricted_users_docs
+            ],
+            "recent_actions": [_serialize(r) for r in recent_enforcement_docs],
+        }
+        response["integrations"] = {
+            "slack_configured": is_slack_configured(),
+            "jira_configured": is_jira_configured(),
+            "jira_tickets_count": jira_incidents_count,
         }
     else:
         response["account"] = {

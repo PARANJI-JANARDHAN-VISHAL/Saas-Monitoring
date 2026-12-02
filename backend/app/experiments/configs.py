@@ -94,6 +94,7 @@ ABLATION_CONFIGURATIONS: Dict[ConfigurationId, AblationConfig] = {
         enable_combined_risk=True,
         enable_alert_dissemination=True,
         enable_cross_platform_saas=True,
+        enable_inline_enforcement=True,
     ),
 }
 

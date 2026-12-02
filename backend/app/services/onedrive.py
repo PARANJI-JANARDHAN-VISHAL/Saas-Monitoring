@@ -320,5 +320,81 @@ class OneDriveService:
         except Exception:
             return None
 
+    def get_file_permissions(self, file_id: str, internal_domain: Optional[str] = None) -> Dict[str, Any]:
+        """Retrieve read-only sharing permissions & collaborators via Microsoft Graph."""
+        if not self.is_configured():
+            raise RuntimeError("OneDrive integration is not configured")
+
+        raw_id = file_id.removeprefix("onedrive_") if file_id.startswith("onedrive_") else file_id
+        token = self.get_access_token()
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        url = f"https://graph.microsoft.com/v1.0/drives/{self.drive_id}/items/{raw_id}/permissions"
+
+        response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS, verify=True)
+        if response.status_code == 401:
+            self._token = None
+            token = self.get_access_token()
+            headers["Authorization"] = f"Bearer {token}"
+            response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS, verify=True)
+        response.raise_for_status()
+
+        entries = response.json().get("value", [])
+        collaborators: List[Dict[str, Any]] = []
+        external_recipients: List[str] = []
+        sharing_scope = "private"
+
+        for perm in entries:
+            roles = [str(r) for r in (perm.get("roles") or ["read"])]
+            link = perm.get("link") or {}
+            scope = str(link.get("scope") or "").lower()
+            if scope == "anonymous":
+                sharing_scope = "public"
+            elif scope == "organization" and sharing_scope != "public":
+                sharing_scope = "domain"
+
+            identities: List[Dict[str, Any]] = []
+            for key in ("grantedToV2", "grantedTo"):
+                holder = perm.get(key)
+                if isinstance(holder, dict) and holder:
+                    identities.append(holder)
+            for holder in perm.get("grantedToIdentitiesV2") or perm.get("grantedToIdentities") or []:
+                if isinstance(holder, dict) and holder:
+                    identities.append(holder)
+
+            for holder in identities:
+                user_obj = holder.get("user") or holder.get("siteUser") or {}
+                email = user_obj.get("email") or user_obj.get("userPrincipalName")
+                name = user_obj.get("displayName") or email
+                if not (email or name):
+                    continue
+                is_external = bool(
+                    internal_domain
+                    and email
+                    and "@" in email
+                    and email.rsplit("@", 1)[-1].lower() != internal_domain.lower()
+                )
+                collaborators.append({
+                    "principal": email or name,
+                    "display_name": name,
+                    "roles": roles,
+                    "external": is_external,
+                    "permission_id": perm.get("id"),
+                })
+                if is_external and email and email not in external_recipients:
+                    external_recipients.append(email)
+                    if sharing_scope == "private":
+                        sharing_scope = "external"
+
+            if collaborators and sharing_scope == "private":
+                sharing_scope = "shared"
+
+        return {
+            "file_id": f"onedrive_{raw_id}",
+            "sharing_scope": sharing_scope,
+            "collaborators": collaborators,
+            "external_recipients": external_recipients,
+            "permission_count": len(entries),
+        }
+
 
 onedrive_service = OneDriveService()

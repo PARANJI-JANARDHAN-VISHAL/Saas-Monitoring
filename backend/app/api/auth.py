@@ -8,6 +8,7 @@ from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
+from pydantic import BaseModel
 
 from app.core.config import settings
 from app.core.dependencies import get_current_admin_user, get_current_user
@@ -578,3 +579,137 @@ async def reset_password(
         "status": "success",
         "message": "Your password has been reset successfully. You can now log in with your new password.",
     }
+
+
+class MFACodePayload(BaseModel):
+    code: str
+
+
+class MFADisablePayload(BaseModel):
+    current_password: str
+    code: str
+
+
+@router.post("/mfa/setup")
+async def setup_mfa(
+    request: Request,
+    current_user: UserModel = Depends(get_current_user),
+):
+    """Initialize RFC 6238 TOTP MFA enrollment for the authenticated account."""
+    from app.core.mfa import build_otpauth_uri, encrypt_mfa_secret, generate_totp_secret
+
+    db = get_database()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not connected")
+
+    secret = generate_totp_secret()
+    await db.users.update_one(
+        {"user_id": current_user.user_id},
+        {"$set": {"mfa_pending_secret_enc": encrypt_mfa_secret(secret)}},
+    )
+    await record_audit(
+        db,
+        current_user.user_id,
+        current_user.role,
+        "auth.mfa.setup_initiated",
+        "user",
+        current_user.user_id,
+        "success",
+        client_ip=request.client.host if request.client else None,
+    )
+    account_label = current_user.email or current_user.user_id
+    return {
+        "secret": secret,
+        "otpauth_uri": build_otpauth_uri(secret, account_label),
+    }
+
+
+@router.post("/mfa/enable", response_model=UserResponse)
+async def enable_mfa(
+    payload: MFACodePayload,
+    request: Request,
+    current_user: UserModel = Depends(get_current_user),
+):
+    """Verify the pending TOTP code and activate MFA on the user's account."""
+    from app.core.mfa import decrypt_mfa_secret, verify_totp
+
+    db = get_database()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not connected")
+
+    user_doc = await db.users.find_one({"user_id": current_user.user_id})
+    pending_enc = (user_doc or {}).get("mfa_pending_secret_enc")
+    secret = decrypt_mfa_secret(pending_enc)
+    if not secret or not verify_totp(secret, payload.code):
+        await record_audit(
+            db,
+            current_user.user_id,
+            current_user.role,
+            "auth.mfa.enable_failed",
+            "user",
+            current_user.user_id,
+            "denied",
+            reason="Invalid TOTP verification code",
+            client_ip=request.client.host if request.client else None,
+        )
+        raise HTTPException(status_code=400, detail="Invalid MFA verification code")
+
+    await db.users.update_one(
+        {"user_id": current_user.user_id},
+        {
+            "$set": {
+                "mfa_enabled": True,
+                "mfa_secret_enc": pending_enc,
+                "mfa_pending_secret_enc": None,
+            }
+        },
+    )
+    await record_audit(
+        db,
+        current_user.user_id,
+        current_user.role,
+        "auth.mfa.enabled",
+        "user",
+        current_user.user_id,
+        "success",
+        client_ip=request.client.host if request.client else None,
+    )
+    updated = await db.users.find_one({"user_id": current_user.user_id})
+    return UserResponse(**updated)
+
+
+@router.post("/mfa/disable", response_model=UserResponse)
+async def disable_mfa(
+    payload: MFADisablePayload,
+    request: Request,
+    current_user: UserModel = Depends(get_current_user),
+):
+    """Disable TOTP MFA after verifying both password and current 6-digit TOTP code."""
+    from app.core.mfa import decrypt_mfa_secret, verify_totp
+
+    db = get_database()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not connected")
+
+    if not verify_password(payload.current_password, current_user.hashed_password):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    secret = decrypt_mfa_secret(getattr(current_user, "mfa_secret_enc", None))
+    if not secret or not verify_totp(secret, payload.code):
+        raise HTTPException(status_code=400, detail="Invalid MFA verification code")
+
+    await db.users.update_one(
+        {"user_id": current_user.user_id},
+        {"$set": {"mfa_enabled": False, "mfa_secret_enc": None, "mfa_pending_secret_enc": None}},
+    )
+    await record_audit(
+        db,
+        current_user.user_id,
+        current_user.role,
+        "auth.mfa.disabled",
+        "user",
+        current_user.user_id,
+        "success",
+        client_ip=request.client.host if request.client else None,
+    )
+    updated = await db.users.find_one({"user_id": current_user.user_id})
+    return UserResponse(**updated)

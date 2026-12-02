@@ -20,12 +20,12 @@ from datetime import datetime, timezone
 import json
 import logging
 import os
-from typing import Optional
+from typing import Dict, Optional, Set
 from urllib.parse import urlparse
 import uuid
 
 import httpx
-from mitmproxy import http
+from mitmproxy import http, tls
 
 from app.core.config import settings
 from app.models.event import EventModel
@@ -44,11 +44,21 @@ logger = logging.getLogger(__name__)
 BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
 
 
+def is_pfs_cipher(tls_version: Optional[str], cipher_name: Optional[str]) -> bool:
+    """Return True if the negotiated TLS protocol/cipher provides Perfect Forward Secrecy (ECDHE/DHE/TLS 1.3)."""
+    ver = str(tls_version or "").upper()
+    cipher = str(cipher_name or "").upper()
+    if "1.3" in ver or "TLS1_3" in ver or "TLSV1.3" in ver:
+        return True
+    return ("ECDHE" in cipher) or ("_DHE_" in cipher) or cipher.startswith("DHE-")
+
+
 class APIMonitorProxy:
     def __init__(
         self,
         backend_url: Optional[str] = None,
         client: Optional[httpx.AsyncClient] = None,
+        allowed_hosts: Optional[Set[str]] = None,
     ):
         self.backend_url = (backend_url or BACKEND_URL).rstrip("/")
         self.api_url = f"{self.backend_url}{settings.API_V1_STR}/events"
@@ -58,6 +68,82 @@ class APIMonitorProxy:
         self.client = client or httpx.AsyncClient(timeout=10.0, verify=True, headers=self.headers)
         backend_parsed = urlparse(self.backend_url)
         self.backend_host = backend_parsed.hostname or "127.0.0.1"
+        env_hosts = {
+            h.strip().lower()
+            for h in os.getenv("PROXY_ALLOWED_HOSTS", "").split(",")
+            if h.strip()
+        }
+        self.allowed_hosts: Set[str] = (allowed_hosts or set()) | env_hosts
+        self.sni_bypassed_count = 0
+        self.tls_telemetry: Dict[str, Dict[str, object]] = {}
+
+    def is_approved_host(self, host: Optional[str]) -> bool:
+        """Selectively authorize enterprise SaaS domains and explicit test allowlist hosts."""
+        if not host:
+            return False
+        clean = host.strip().lower().split(":", 1)[0]
+        if clean in self.allowed_hosts:
+            return True
+        return EventMapper.identify_saas(clean) != "unknown_saas"
+
+    @staticmethod
+    def _extract_cipher_info(conn) -> tuple[Optional[str], Optional[str]]:
+        if conn is None:
+            return None, None
+        tls_ver = getattr(conn, "tls_version", None)
+        raw_cipher = getattr(conn, "cipher", None)
+        if isinstance(raw_cipher, (tuple, list)) and raw_cipher:
+            cipher_name = str(raw_cipher[0])
+        else:
+            cipher_name = str(raw_cipher) if raw_cipher else None
+        return (str(tls_ver) if tls_ver else None), cipher_name
+
+    def tls_clienthello(self, data: tls.ClientHelloData) -> None:
+        """Selective SNI interception: bypass non-SaaS personal/unapproved TLS hosts before MITM decryption."""
+        sni = None
+        client_hello = getattr(data, "client_hello", None)
+        if client_hello is not None:
+            sni = getattr(client_hello, "sni", None)
+        ctx = getattr(data, "context", None)
+        if not sni and ctx is not None:
+            sni = getattr(getattr(ctx, "client", None), "sni", None) or getattr(getattr(ctx, "server", None), "sni", None)
+        server_addr = None
+        if ctx is not None and getattr(getattr(ctx, "server", None), "address", None):
+            server_addr = ctx.server.address[0]
+
+        target_host = str(sni or server_addr or "").strip().lower()
+        # Never bypass loopback proxy backend unless explicit SNI denies non-SaaS host
+        if target_host and not self.is_approved_host(target_host):
+            data.ignore_connection = True
+            self.sni_bypassed_count += 1
+            logger.debug("SNI bypass: ignoring non-SaaS TLS connection to %s", target_host)
+
+    def tls_established_client(self, data: tls.TlsData) -> None:
+        """Capture negotiated TLS version & cipher suite on client->proxy leg."""
+        ctx = getattr(data, "context", None)
+        conn = getattr(data, "conn", None) or (getattr(ctx, "client", None) if ctx else None)
+        tls_ver, cipher = self._extract_cipher_info(conn)
+        conn_id = str(getattr(conn, "id", "client"))
+        rec = self.tls_telemetry.setdefault(conn_id, {})
+        rec.update({
+            "client_tls_version": tls_ver,
+            "client_cipher": cipher,
+            "client_pfs": is_pfs_cipher(tls_ver, cipher),
+        })
+
+    def tls_established_server(self, data: tls.TlsData) -> None:
+        """Capture negotiated TLS version & cipher suite on proxy->server upstream leg."""
+        ctx = getattr(data, "context", None)
+        conn = getattr(data, "conn", None) or (getattr(ctx, "server", None) if ctx else None)
+        client_conn = getattr(ctx, "client", None) if ctx else None
+        tls_ver, cipher = self._extract_cipher_info(conn)
+        conn_id = str(getattr(client_conn, "id", getattr(conn, "id", "server")))
+        rec = self.tls_telemetry.setdefault(conn_id, {})
+        rec.update({
+            "server_tls_version": tls_ver,
+            "server_cipher": cipher,
+            "server_pfs": is_pfs_cipher(tls_ver, cipher),
+        })
 
     async def send_event(self, event_data: dict):
         try:
@@ -80,7 +166,8 @@ class APIMonitorProxy:
 
     async def request(self, flow: http.HTTPFlow):
         """Intercept requests before upstream forwarding and apply transparent enforcement."""
-        host = flow.request.host
+        raw_host = flow.request.host
+        host = (flow.request.pretty_host or raw_host or "").split(":", 1)[0]
         path = flow.request.path
 
         # 1. Non-recursive loop prevention: never intercept our own backend calls
@@ -210,7 +297,7 @@ class APIMonitorProxy:
         if flow.metadata.get("enforcement_blocked"):
             return
 
-        host = flow.request.host
+        host = (flow.request.pretty_host or flow.request.host or "").split(":", 1)[0]
         saas_platform = EventMapper.identify_saas(host)
         if saas_platform == "unknown_saas":
             return
@@ -248,6 +335,10 @@ class APIMonitorProxy:
             event.action,
             status_code,
         )
+        conn_id = str(getattr(flow.client_conn, "id", ""))
+        tls_info = self.tls_telemetry.get(conn_id) if conn_id else None
+        if tls_info:
+            event.metadata["tls"] = dict(tls_info)
         await self.send_event(event.model_dump(mode="json"))
 
     async def done(self):

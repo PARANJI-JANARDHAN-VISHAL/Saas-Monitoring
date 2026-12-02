@@ -861,7 +861,61 @@ export default function SensitiveFiles() {
                   No monitored user interactions recorded yet for this file. Real downloads and proxy accesses are mapped dynamically.
                 </p>
               ) : (
-                <div className="space-y-2">
+                <div className="space-y-3">
+                  {/* Lineage summary: created_by, owned_by, sharing_scope, external_recipients */}
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/40 p-3 text-[11px] space-y-1.5">
+                    <div className="flex flex-wrap gap-2 items-center">
+                      {fileRelationships.created_by && (
+                        <span className="text-slate-600 dark:text-slate-300">
+                          Created by <span className="font-semibold text-slate-900 dark:text-white">{fileRelationships.created_by}</span>
+                        </span>
+                      )}
+                      {fileRelationships.sharing_scope && (
+                        <Badge tone={fileRelationships.sharing_scope === 'external' || fileRelationships.sharing_scope === 'public' ? 'red' : 'blue'}>
+                          Scope: {fileRelationships.sharing_scope}
+                        </Badge>
+                      )}
+                    </div>
+                    {(fileRelationships.external_recipients || []).length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-1">
+                        <span className="text-[10px] font-semibold text-red-500">External recipients:</span>
+                        {fileRelationships.external_recipients.map((rec) => (
+                          <span key={rec} className="rounded bg-red-500/10 px-1.5 py-0.5 font-mono text-[10px] text-red-500">
+                            {rec}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {(fileRelationships.sharing_chain || []).length > 0 && (
+                      <div className="pt-1.5 border-t border-slate-200 dark:border-slate-800 space-y-1">
+                        <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Sharing & Lineage Chain</p>
+                        {fileRelationships.sharing_chain.map((edge, idx) => (
+                          <div key={`${edge.from}-${edge.to}-${idx}`} className="flex items-center gap-1.5 font-mono text-[10px] text-slate-700 dark:text-slate-300">
+                            <span className="rounded bg-slate-200 dark:bg-slate-800 px-1">H{edge.hop}</span>
+                            <span>{edge.from}</span>
+                            <span>→</span>
+                            <span className="font-semibold text-blue-600 dark:text-blue-400">{edge.to}</span>
+                            <span className="text-slate-500">({edge.scope})</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {(fileRelationships.permission_history || []).length > 0 && (
+                      <div className="pt-1.5 border-t border-slate-200 dark:border-slate-800 space-y-1">
+                        <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Permission History</p>
+                        {fileRelationships.permission_history.slice(-5).map((perm, idx) => (
+                          <div key={perm.event_id || idx} className="flex items-center justify-between text-[10px] text-slate-600 dark:text-slate-400">
+                            <span>
+                              {perm.actor} · {perm.action} ({perm.previous_scope} → {perm.new_scope})
+                            </span>
+                            {perm.escalation && <Badge tone="red">Escalation</Badge>}
+                            {perm.revoked && <Badge tone="green">Revoked</Badge>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
                   {fileRelationships.users.map((u) => (
                     <div key={u.user_id} className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/40 p-3">
                       <div className="flex items-center justify-between">

@@ -204,3 +204,121 @@ async def test_zero_fake_data_when_no_interactions(client, db):
     assert response.json()["total_events"] == 0
     assert response.json()["unique_users_count"] == 0
     assert response.json()["users"] == []
+
+
+@pytest.mark.asyncio
+async def test_permission_lineage_escalation_revocation_cycle_guard_and_cross_cloud(client, db):
+    from datetime import timedelta
+
+    await create_user("lin-admin", role="ADMIN")
+    headers = {"Authorization": f"Bearer {(await login(client, 'lin-admin'))['access_token']}"}
+
+    t0 = datetime(2026, 11, 20, 10, 0, 0, tzinfo=timezone.utc)
+    file_id = "lin-file-01"
+    await db.files.insert_one({
+        "file_id": file_id,
+        "name": "M&A_Term_Sheet.pdf",
+        "mime_type": "application/pdf",
+        "source": "onedrive",
+        "owner_email": "alice@corp.com",
+        "owner_name": "alice@corp.com",
+        "sharing_scope": "private",
+        "available": True,
+    })
+
+    # Circular + multi-hop + duplicate + escalation + revocation sequence
+    await db.events.insert_many([
+        {
+            "event_id": "lin-1",
+            "user_id": "alice@corp.com",
+            "action": "UPLOAD",
+            "resource_id": file_id,
+            "saas_app": "onedrive",
+            "timestamp": t0,
+        },
+        {
+            "event_id": "lin-2",
+            "user_id": "alice@corp.com",
+            "action": "SHARE",
+            "resource_id": file_id,
+            "saas_app": "onedrive",
+            "metadata": {"external_recipients": ["bob@corp.com"], "sharing_scope": "internal"},
+            "timestamp": t0 + timedelta(minutes=2),
+        },
+        # Duplicate identical share edge should be deduplicated
+        {
+            "event_id": "lin-2b",
+            "user_id": "alice@corp.com",
+            "action": "SHARE",
+            "resource_id": file_id,
+            "saas_app": "onedrive",
+            "metadata": {"external_recipients": ["bob@corp.com"], "sharing_scope": "internal"},
+            "timestamp": t0 + timedelta(minutes=3),
+        },
+        # Escalation: internal -> external
+        {
+            "event_id": "lin-3",
+            "user_id": "bob@corp.com",
+            "action": "PERMISSION_CHANGE",
+            "resource_id": file_id,
+            "saas_app": "onedrive",
+            "metadata": {"external_recipients": ["partner@outside.org"], "sharing_scope": "external"},
+            "timestamp": t0 + timedelta(minutes=5),
+        },
+        # Circular back-share partner -> alice@corp.com must not loop endlessly
+        {
+            "event_id": "lin-4",
+            "user_id": "partner@outside.org",
+            "action": "SHARE",
+            "resource_id": file_id,
+            "saas_app": "onedrive",
+            "metadata": {"external_recipients": ["alice@corp.com"], "sharing_scope": "external"},
+            "timestamp": t0 + timedelta(minutes=6),
+        },
+        # Revocation back to private
+        {
+            "event_id": "lin-5",
+            "user_id": "alice@corp.com",
+            "action": "PERMISSION_CHANGE",
+            "resource_id": file_id,
+            "saas_app": "onedrive",
+            "metadata": {"sharing_scope": "private", "revoked": True},
+            "timestamp": t0 + timedelta(minutes=10),
+        },
+        # Cross-cloud event from alice on google_drive
+        {
+            "event_id": "lin-6",
+            "user_id": "alice@corp.com",
+            "action": "DOWNLOAD",
+            "resource_id": "other-drive-file",
+            "saas_app": "google_drive",
+            "timestamp": t0 + timedelta(minutes=12),
+        },
+    ])
+
+    resp = await client.get(f"/api/relationships/files/{file_id}", headers=headers)
+    assert resp.status_code == 200
+    data = resp.json()
+
+    assert data["created_by"] == "alice@corp.com"
+    assert data["owned_by"]["email"] == "alice@corp.com"
+    assert "alice@corp.com" in data["action_roles"]["modified_by"]
+    assert "bob@corp.com" in data["action_roles"]["shared_by"]
+    assert "partner@outside.org" in data["external_recipients"]
+
+    chain = data["sharing_chain"]
+    # Hop 1: alice -> bob (deduplicated once!), Hop 2: bob -> partner, Hop 3: cycle_avoided back to alice
+    assert len(chain) == 3
+    assert chain[0]["from"] == "alice@corp.com" and chain[0]["to"] == "bob@corp.com" and chain[0]["hop"] == 1
+    assert chain[1]["from"] == "bob@corp.com" and chain[1]["to"] == "partner@outside.org" and chain[1]["hop"] == 2
+    assert chain[2]["to"] == "alice@corp.com" and chain[2]["cycle_avoided"] is True
+
+    # Permission escalation & revocation recorded cleanly
+    history = data["permission_history"]
+    assert any(h["escalation"] is True and h["new_scope"] == "external" for h in history)
+    assert any(h["revoked"] is True and h["new_scope"] == "private" for h in history)
+
+    # Summary reports cross-cloud user
+    sum_resp = await client.get("/api/relationships/summary", headers=headers)
+    assert sum_resp.status_code == 200
+    assert "alice@corp.com" in sum_resp.json()["cross_cloud_users"]

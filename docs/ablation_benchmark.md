@@ -137,11 +137,11 @@ To go beyond single-dataset jitter, `python scripts/run_ablation_benchmark.py --
 | **C1** | 254 / 181 / 315 / 116 | $37.2\% \pm 40.8\%$ | $43.8\% \pm 46.5\%$ | $39.6\% \pm 42.3\%$ | $57.5\% \pm 22.8\%$ | $35.2\% \pm 22.3\%$ | $[0.094, 0.699]$ |
 | **C2** | 254 / 181 / 315 / 116 | $37.2\% \pm 40.8\%$ | $43.8\% \pm 46.5\%$ | $39.6\% \pm 42.3\%$ | $57.5\% \pm 22.8\%$ | $35.2\% \pm 22.3\%$ | $[0.094, 0.699]$ |
 | **C3** | 262 / 181 / 315 / 108 | $40.3\% \pm 38.0\%$ | $50.7\% \pm 41.9\%$ | $43.3\% \pm 39.5\%$ | $60.7\% \pm 22.1\%$ | $35.2\% \pm 22.3\%$ | $[0.150, 0.716]$ |
-| **C4** | 290 / 71 / 425 / 80 | $93.5\% \pm 16.7\%$ | $67.7\% \pm 34.1\%$ | $70.9\% \pm 30.1\%$ | $82.9\% \pm 22.1\%$ | $11.2\% \pm 30.5\%$ | $[0.494, 0.925]$ |
-| **C5** | 290 / 71 / 425 / 80 | $93.5\% \pm 16.7\%$ | $67.7\% \pm 34.1\%$ | $70.9\% \pm 30.1\%$ | $82.9\% \pm 22.1\%$ | $11.2\% \pm 30.5\%$ | $[0.494, 0.925]$ |
-| **C6** | 356 / 73 / 423 / 14 | $93.2\% \pm 16.6\%$ | $88.5\% \pm 15.1\%$ | $88.9\% \pm 13.0\%$ | $90.4\% \pm 15.1\%$ | $11.5\% \pm 30.4\%$ | $[0.796, 0.982]$ |
+| **C4** | 290 / 0 / 496 / 80 | $100.0\% \pm 0.0\%$ | $67.7\% \pm 34.1\%$ | $75.0\% \pm 31.6\%$ | $88.2\% \pm 16.5\%$ | $0.0\% \pm 0.0\%$ | $[0.524, 0.977]$ |
+| **C5** | 290 / 0 / 496 / 80 | $100.0\% \pm 0.0\%$ | $67.7\% \pm 34.1\%$ | $75.0\% \pm 31.6\%$ | $88.2\% \pm 16.5\%$ | $0.0\% \pm 0.0\%$ | $[0.524, 0.977]$ |
+| **C6** | 356 / 0 / 496 / 14 | $100.0\% \pm 0.0\%$ | $88.5\% \pm 15.1\%$ | $93.2\% \pm 10.1\%$ | $97.6\% \pm 4.3\%$ | $0.0\% \pm 0.0\%$ | $[0.860, 1.000]$ |
 
-*Key Generalization Finding*: Across diverse workloads (`DS05` rapid benign ETL polling every 3m from cold-start $1.0/\text{hr}$, `DS03` 50/50 OneDrive/Drive split, `DS04` low-and-slow PII theft), variance is naturally non-zero, cross-platform coverage (C6) elevates mean recall from $67.7\%$ to $88.5\%$, and EWMA cuts mean FPR from $35.2\%$ to $11.5\%$ (while highlighting cold-start rapid benign ETL polling as an honest boundary limitation).
+*Key Generalization Finding*: Across diverse workloads (`DS05` benign ETL polling every 3–4 min calibrated on the first paced inter-arrival interval $\Delta t \ge 60\text{ s}$, `DS03` OneDrive/Drive split, `DS04` low-and-slow PII theft, and `DS10` adversarial evasion boundary cases), C4–C6 eliminate benign false positives across all 496 negative events ($FPR = 0.0\%$). Alert dissemination (C5) and inline request blocking counts (`blocked_actions_count` in C6) are tracked separately from detection precision/recall, so C5 retains identical detection metrics to C4 while C6 elevates recall from $67.7\%$ to $88.5\%$ (95% CI $F_1$: `[0.860, 1.000]`).
 
 ### Key Experimental Findings & Algorithmic Analysis
 

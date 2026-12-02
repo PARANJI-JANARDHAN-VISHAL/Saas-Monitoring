@@ -463,6 +463,124 @@ export default function Overview() {
         </Panel>
       </div>
 
+      {/* IEEE Paper Figs. 2-8 Live Telemetry Distributions & Integrations */}
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+        <Panel title="SaaS platform & action breakdown" subtitle="Live events grouped by provider and action category">
+          {loading && !data ? (
+            <LoadingState />
+          ) : Object.keys(data?.events?.by_saas_app || {}).length === 0 ? (
+            <EmptyState icon={Activity} title="No SaaS events recorded" message="Events from endpoints and the proxy populate provider distributions." />
+          ) : (
+            <div className="space-y-4">
+              <div className="space-y-1.5">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">By SaaS platform</p>
+                {Object.entries(data.events.by_saas_app).map(([app, count]) => (
+                  <div key={app} className="flex items-center justify-between rounded-md border border-slate-800 bg-slate-900/40 px-2.5 py-1.5 text-xs">
+                    <span className="font-mono text-slate-300">{app}</span>
+                    <Badge tone="blue">{formatNumber(count)}</Badge>
+                  </div>
+                ))}
+              </div>
+              <div className="space-y-1.5 border-t border-slate-800 pt-3">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">By action category</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {Object.entries(data?.events?.by_action || {}).map(([act, count]) => (
+                    <span key={act} className="rounded-md border border-slate-800 bg-slate-900/60 px-2 py-1 text-[11px] text-slate-300">
+                      <span className="font-mono">{act}</span>: <span className="font-semibold text-white">{count}</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </Panel>
+
+        <Panel title="User ranking & network origins" subtitle="Top active accounts and observed IP/region origins">
+          {loading && !data ? (
+            <LoadingState />
+          ) : (data?.events?.user_ranking || []).length === 0 && (data?.events?.geo_activity || []).length === 0 ? (
+            <EmptyState icon={Users} title="No user activity yet" message="Monitored actions populate user rankings and observed origins." />
+          ) : (
+            <div className="space-y-4">
+              <div className="space-y-1.5">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Top active users</p>
+                {(data?.events?.user_ranking || []).slice(0, 5).map((u) => (
+                  <div key={u.user_id} className="flex items-center justify-between rounded-md border border-slate-800 bg-slate-900/40 px-2.5 py-1.5 text-xs">
+                    <span className="truncate font-medium text-slate-200">{u.user_id}</span>
+                    <span className="font-mono text-slate-400">{formatNumber(u.count)}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="space-y-1.5 border-t border-slate-800 pt-3">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Observed geographic / client IPs</p>
+                {(data?.events?.geo_activity || []).length === 0 ? (
+                  <p className="text-[11px] text-slate-500">No client IP or region metadata recorded on events yet.</p>
+                ) : (
+                  (data.events.geo_activity).slice(0, 5).map((g) => (
+                    <div key={g.location} className="flex items-center justify-between rounded-md border border-slate-800 bg-slate-900/40 px-2.5 py-1 text-[11px]">
+                      <span className="font-mono text-slate-300">{g.location}</span>
+                      <span className="text-slate-400">{g.count} ({g.source === 'geo_tag' ? 'region' : 'observed IP'})</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+        </Panel>
+
+        <Panel
+          title="Blocked users & integrations"
+          subtitle="Restricted accounts, Slack alerts & Jira incidents"
+          actions={
+            <Link to="/enforcement" className="text-xs font-semibold text-blue-400 hover:text-blue-300">
+              Manage enforcement →
+            </Link>
+          }
+        >
+          {loading && !data ? (
+            <LoadingState />
+          ) : (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="rounded-lg border border-slate-800 bg-slate-900/40 px-3 py-2">
+                  <p className="text-[10px] text-slate-500">Slack Webhook</p>
+                  <Badge tone={data?.integrations?.slack_configured ? 'green' : 'neutral'}>
+                    {data?.integrations?.slack_configured ? 'Configured' : 'Not configured'}
+                  </Badge>
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-slate-900/40 px-3 py-2">
+                  <p className="text-[10px] text-slate-500">Jira Ticketing</p>
+                  <Badge tone={data?.integrations?.jira_configured ? 'green' : 'neutral'}>
+                    {data?.integrations?.jira_configured
+                      ? `Configured (${data?.integrations?.jira_tickets_count || 0})`
+                      : 'Not configured'}
+                  </Badge>
+                </div>
+              </div>
+              <div className="space-y-1.5 border-t border-slate-800 pt-2">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Restricted accounts ({(data?.enforcement?.blocked_users || []).length})
+                </p>
+                {(data?.enforcement?.blocked_users || []).length === 0 ? (
+                  <p className="text-[11px] text-slate-500">No user accounts are currently restricted.</p>
+                ) : (
+                  data.enforcement.blocked_users.slice(0, 4).map((bu) => (
+                    <div key={bu.user_id} className="rounded-md border border-red-900/40 bg-red-950/20 px-2.5 py-1.5 text-[11px]">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-red-300">{bu.user_id}</span>
+                        <Badge tone="red">{bu.enforcement_status}</Badge>
+                      </div>
+                      <p className="mt-0.5 truncate text-slate-400">{bu.reason}</p>
+                      {bu.updated_at && <p className="text-[10px] text-slate-500">{formatDateTime(bu.updated_at)}</p>}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+        </Panel>
+      </div>
+
       {isAdminScope ? (
         <Panel title="Data scope note" subtitle="What these aggregates mean">
           <div className="grid gap-3 text-xs leading-relaxed text-slate-400 md:grid-cols-3">

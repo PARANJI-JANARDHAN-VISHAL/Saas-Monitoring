@@ -14,17 +14,25 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import math
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Tuple
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+PINECONE_EMBEDDING_DIM = 128
+PINECONE_METRIC = "cosine"
+PINECONE_NAMESPACE = "saas-metadata"
+PINECONE_MAX_RETRIES = 2
+PINECONE_TIMEOUT_SECONDS = 5.0
 
 
 def compute_tf(text: str) -> Dict[str, float]:
@@ -38,6 +46,57 @@ def compute_tf(text: str) -> Dict[str, float]:
     count = Counter(words)
     total_words = len(words)
     return {word: count[word] / total_words for word in count}
+
+
+def compute_dense_embedding(text: str, dim: int = PINECONE_EMBEDDING_DIM) -> List[float]:
+    """Deterministically project sanitized metadata tokens into an L2-normalized dense vector."""
+    tf = compute_tf(text)
+    vec = [0.0] * dim
+    if not tf:
+        # Pinecone rejects all-zero dense vectors; reserve basis dimension 0 for empty input.
+        vec[0] = 1.0
+        return vec
+
+    for term, weight in tf.items():
+        digest = hashlib.sha256(term.encode("utf-8")).digest()
+        bucket = int.from_bytes(digest[:4], "big") % dim
+        sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+        vec[bucket] += sign * weight
+
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm <= 0.0:
+        vec[0] = 1.0
+        return vec
+    return [round(v / norm, 6) for v in vec]
+
+
+def _matches_metadata_filter(meta: Dict[str, Any], metadata_filter: Optional[Dict[str, Any]]) -> bool:
+    """Evaluate a Pinecone-style flat/operator metadata filter locally."""
+    if not metadata_filter:
+        return True
+    for key, condition in metadata_filter.items():
+        val = meta.get(key)
+        if isinstance(condition, dict):
+            for op, expected in condition.items():
+                if op == "$eq" and val != expected:
+                    return False
+                if op == "$ne" and val == expected:
+                    return False
+                if op == "$in" and val not in expected:
+                    return False
+                if op == "$nin" and val in expected:
+                    return False
+                if op == "$gte" and (val is None or val < expected):
+                    return False
+                if op == "$lte" and (val is None or val > expected):
+                    return False
+                if op == "$gt" and (val is None or val <= expected):
+                    return False
+                if op == "$lt" and (val is None or val >= expected):
+                    return False
+        elif val != condition:
+            return False
+    return True
 
 
 def cosine_similarity(vec1: Dict[str, float], vec2: Dict[str, float]) -> float:
@@ -213,14 +272,29 @@ class LocalVectorDatabase:
 class VectorMetadataService:
     """Unified service for vector indexing with Pinecone support and local fallback."""
 
-    def __init__(self, local_store: LocalVectorDatabase):
+    def __init__(
+        self,
+        local_store: LocalVectorDatabase,
+        namespace: str = PINECONE_NAMESPACE,
+        embedding_dim: int = PINECONE_EMBEDDING_DIM,
+        metric: str = PINECONE_METRIC,
+        max_retries: int = PINECONE_MAX_RETRIES,
+        timeout_seconds: float = PINECONE_TIMEOUT_SECONDS,
+    ):
         self.local = local_store
+        self.namespace = namespace
+        self.embedding_dim = embedding_dim
+        self.metric = metric
+        self.max_retries = max(0, max_retries)
+        self.timeout_seconds = max(0.1, timeout_seconds)
         self._pinecone_client = None
         self._pinecone_index = None
+        self._last_pinecone_error: Optional[str] = None
+        self._pinecone_retry_count = 0
         self._init_pinecone()
 
     def _init_pinecone(self):
-        """Optionally initialize Pinecone client if credentials are configured and package installed."""
+        """Initialize Pinecone client if credentials are configured and package installed."""
         api_key = settings.PINECONE_API_KEY.strip() if hasattr(settings, "PINECONE_API_KEY") else ""
         if not api_key:
             return
@@ -229,10 +303,27 @@ class VectorMetadataService:
             import pinecone
             index_name = getattr(settings, "PINECONE_INDEX", "saas-metadata-index")
             pc = pinecone.Pinecone(api_key=api_key)
+
+            describe_fn = getattr(pc, "describe_index", None)
+            if callable(describe_fn):
+                desc = describe_fn(index_name)
+                idx_dim = desc.get("dimension") if isinstance(desc, dict) else getattr(desc, "dimension", None)
+                idx_metric = desc.get("metric") if isinstance(desc, dict) else getattr(desc, "metric", None)
+                if idx_dim is not None and int(idx_dim) != self.embedding_dim:
+                    raise ValueError(
+                        f"Pinecone index '{index_name}' dimension {idx_dim} != expected {self.embedding_dim}"
+                    )
+                if idx_metric is not None and str(idx_metric).lower() != self.metric.lower():
+                    raise ValueError(
+                        f"Pinecone index '{index_name}' metric '{idx_metric}' != expected '{self.metric}'"
+                    )
+
             self._pinecone_client = pc
             self._pinecone_index = pc.Index(index_name)
-            logger.info("Connected to Pinecone index: %s", index_name)
+            self._last_pinecone_error = None
+            logger.info("Connected to Pinecone index: %s (dim=%d, metric=%s)", index_name, self.embedding_dim, self.metric)
         except Exception as exc:
+            self._last_pinecone_error = str(exc)
             logger.warning("Pinecone vector database unavailable (%s); using local vector store", exc)
             self._pinecone_client = None
             self._pinecone_index = None
@@ -241,47 +332,104 @@ class VectorMetadataService:
     def is_pinecone_active(self) -> bool:
         return self._pinecone_index is not None
 
-    def index_file(self, file_id: str, metadata: Dict[str, Any]) -> bool:
-        """Vectorize safe metadata and index in vector store."""
-        vector_text = build_metadata_vector_text(metadata)
-        safe_meta = {
+    def _call_pinecone_with_retry(self, op_name: str, fn: Callable[[], Any]) -> Tuple[bool, Any]:
+        """Execute a Pinecone operation with bounded retries and safe fallback reporting."""
+        if self._pinecone_index is None:
+            return False, None
+        last_exc: Optional[Exception] = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                started = time.monotonic()
+                result = fn()
+                elapsed = time.monotonic() - started
+                if elapsed > self.timeout_seconds:
+                    raise TimeoutError(f"Pinecone {op_name} exceeded timeout ({elapsed:.2f}s > {self.timeout_seconds:.2f}s)")
+                self._last_pinecone_error = None
+                return True, result
+            except Exception as exc:
+                last_exc = exc
+                self._last_pinecone_error = f"{op_name}: {exc}"
+                if attempt < self.max_retries:
+                    self._pinecone_retry_count += 1
+                    time.sleep(0.02 * (attempt + 1))
+        logger.warning("Pinecone %s failed after %d attempts: %s", op_name, self.max_retries + 1, last_exc)
+        return False, None
+
+    @staticmethod
+    def _sanitize_metadata(file_id: str, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        """Extract strictly non-PII, non-content metadata fields for vector indexing."""
+        return {
             "file_id": file_id,
-            "name": metadata.get("name", ""),
-            "mime_type": metadata.get("mime_type", ""),
-            "sensitivity_tier": metadata.get("sensitivity_tier") or metadata.get("category") or "SAFE",
-            "sensitivity_score": metadata.get("sensitivity_score", 0),
-            "sharing_scope": metadata.get("sharing_scope", "private"),
+            "name": str(metadata.get("name", ""))[:256],
+            "mime_type": str(metadata.get("mime_type", ""))[:128],
+            "sensitivity_tier": str(metadata.get("sensitivity_tier") or metadata.get("category") or "SAFE"),
+            "sensitivity_score": int(metadata.get("sensitivity_score", 0) or 0),
+            "sharing_scope": str(metadata.get("sharing_scope", "private")),
         }
+
+    def index_file(self, file_id: str, metadata: Dict[str, Any]) -> bool:
+        """Vectorize safe metadata and index in local + Pinecone stores."""
+        vector_text = build_metadata_vector_text(metadata)
+        safe_meta = self._sanitize_metadata(file_id, metadata)
         self.local.insert(file_id, vector_text, safe_meta)
 
-        # Upsert to Pinecone if active
         if self._pinecone_index is not None:
-            try:
-                tf_vec = compute_tf(vector_text)
-                logger.debug("Indexed %s in Pinecone", file_id)
-            except Exception as exc:
-                logger.warning("Pinecone upsert failed for %s: %s", file_id, exc)
+            dense_vec = compute_dense_embedding(vector_text, dim=self.embedding_dim)
+            payload = [{"id": file_id, "values": dense_vec, "metadata": safe_meta}]
+            ok, _ = self._call_pinecone_with_retry(
+                f"upsert({file_id})",
+                lambda: self._pinecone_index.upsert(vectors=payload, namespace=self.namespace),
+            )
+            if ok:
+                logger.debug("Indexed %s in Pinecone namespace=%s", file_id, self.namespace)
 
+        return True
+
+    def update_file_metadata(self, file_id: str, updates: Dict[str, Any]) -> bool:
+        """Update sanitized metadata for an already-indexed file in local store and Pinecone."""
+        existing = dict(self.local.metadata.get(file_id, {"file_id": file_id}))
+        merged = {**existing, **updates, "file_id": file_id}
+        safe_meta = self._sanitize_metadata(file_id, merged)
+        vector_text = build_metadata_vector_text(merged)
+        self.local.insert(file_id, vector_text, safe_meta)
+
+        if self._pinecone_index is not None:
+            update_fn = getattr(self._pinecone_index, "update", None)
+            if callable(update_fn):
+                ok, _ = self._call_pinecone_with_retry(
+                    f"update({file_id})",
+                    lambda: update_fn(id=file_id, set_metadata=safe_meta, namespace=self.namespace),
+                )
+                if ok:
+                    return True
+            dense_vec = compute_dense_embedding(vector_text, dim=self.embedding_dim)
+            self._call_pinecone_with_retry(
+                f"upsert-update({file_id})",
+                lambda: self._pinecone_index.upsert(
+                    vectors=[{"id": file_id, "values": dense_vec, "metadata": safe_meta}],
+                    namespace=self.namespace,
+                ),
+            )
         return True
 
     def delete_file(self, file_id: str) -> bool:
         """Remove file from local vector store and Pinecone."""
         deleted = self.local.delete(file_id)
         if self._pinecone_index is not None:
-            try:
-                self._pinecone_index.delete(ids=[file_id])
-            except Exception as exc:
-                logger.warning("Pinecone deletion failed for %s: %s", file_id, exc)
+            self._call_pinecone_with_retry(
+                f"delete({file_id})",
+                lambda: self._pinecone_index.delete(ids=[file_id], namespace=self.namespace),
+            )
         return deleted
 
     def clear_all(self):
         """Clear all indexed vectors."""
         self.local.clear()
         if self._pinecone_index is not None:
-            try:
-                self._pinecone_index.delete(delete_all=True)
-            except Exception as exc:
-                logger.warning("Pinecone clear failed: %s", exc)
+            self._call_pinecone_with_retry(
+                "delete_all",
+                lambda: self._pinecone_index.delete(delete_all=True, namespace=self.namespace),
+            )
 
     async def hydrate_from_mongodb(self, db) -> int:
         """Hydrate in-memory vector index from persisted MongoDB records after backend restart.
@@ -302,14 +450,7 @@ class VectorMetadataService:
                 if not fid:
                     continue
                 v_text = doc.get("vector_tokens") or build_metadata_vector_text(doc)
-                safe_meta = {
-                    "file_id": fid,
-                    "name": doc.get("name", ""),
-                    "mime_type": doc.get("mime_type", ""),
-                    "sensitivity_tier": doc.get("sensitivity_tier") or doc.get("category") or "SAFE",
-                    "sensitivity_score": doc.get("sensitivity_score", 0),
-                    "sharing_scope": doc.get("sharing_scope", "private"),
-                }
+                safe_meta = self._sanitize_metadata(fid, doc)
                 self.local.insert(fid, v_text, safe_meta)
                 hydrated += 1
             if hydrated:
@@ -319,40 +460,162 @@ class VectorMetadataService:
             logger.warning("Failed to hydrate vector index from MongoDB: %s", exc)
             return 0
 
-    def search_similar(self, file_id: str, top_k: int = 5) -> List[Dict[str, Any]]:
-        """Find files with similar metadata vectors."""
-        # Use existing vector or build from stored metadata
-        if file_id in self.local.index:
-            doc_vec = self.local.index[file_id]
-            results: List[Tuple[str, float]] = []
-            for other_id, other_vec in self.local.index.items():
-                if other_id == file_id:
-                    continue
-                sim = cosine_similarity(doc_vec, other_vec)
-                if sim > 0:
-                    results.append((other_id, round(sim, 4)))
-            results.sort(key=lambda x: x[1], reverse=True)
-            top_matches = results[:top_k]
-        else:
-            top_matches = []
-
+    def _format_pinecone_matches(
+        self,
+        response: Any,
+        top_k: int,
+        exclude_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        matches = response.get("matches", []) if isinstance(response, dict) else getattr(response, "matches", []) or []
         output: List[Dict[str, Any]] = []
-        for other_id, sim in top_matches:
-            meta = self.local.metadata.get(other_id, {})
+        for match in matches:
+            other_id = match.get("id") if isinstance(match, dict) else getattr(match, "id", None)
+            if not other_id or (exclude_id and other_id == exclude_id):
+                continue
+            score = match.get("score") if isinstance(match, dict) else getattr(match, "score", 0.0)
+            meta = (match.get("metadata") if isinstance(match, dict) else getattr(match, "metadata", None)) or self.local.metadata.get(other_id, {})
             output.append({
                 "file_id": other_id,
-                "similarity": sim,
+                "similarity": round(float(score or 0.0), 4),
                 "name": meta.get("name", other_id),
                 "sensitivity_tier": meta.get("sensitivity_tier", "SAFE"),
                 "sensitivity_score": meta.get("sensitivity_score", 0),
                 "mime_type": meta.get("mime_type", ""),
+                "sharing_scope": meta.get("sharing_scope", "private"),
             })
+            if len(output) >= top_k:
+                break
         return output
 
+    def query_similar_vectors(
+        self,
+        query_text: str,
+        top_k: int = 5,
+        metadata_filter: Optional[Dict[str, Any]] = None,
+        exclude_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Query similar metadata vectors using Pinecone first, falling back cleanly to local store."""
+        if self._pinecone_index is not None:
+            dense_vec = compute_dense_embedding(query_text, dim=self.embedding_dim)
+            ok, response = self._call_pinecone_with_retry(
+                "query",
+                lambda: self._pinecone_index.query(
+                    vector=dense_vec,
+                    top_k=top_k + (1 if exclude_id else 0),
+                    include_metadata=True,
+                    filter=metadata_filter,
+                    namespace=self.namespace,
+                ),
+            )
+            if ok and response is not None:
+                return self._format_pinecone_matches(response, top_k=top_k, exclude_id=exclude_id)
+
+        query_vec = compute_tf(query_text)
+        if not query_vec:
+            return []
+        results: List[Tuple[str, float]] = []
+        for other_id, other_vec in self.local.index.items():
+            if exclude_id and other_id == exclude_id:
+                continue
+            meta = self.local.metadata.get(other_id, {})
+            if not _matches_metadata_filter(meta, metadata_filter):
+                continue
+            sim = cosine_similarity(query_vec, other_vec)
+            if sim > 0:
+                results.append((other_id, round(sim, 4)))
+        results.sort(key=lambda x: x[1], reverse=True)
+        return [
+            {
+                "file_id": other_id,
+                "similarity": sim,
+                "name": self.local.metadata.get(other_id, {}).get("name", other_id),
+                "sensitivity_tier": self.local.metadata.get(other_id, {}).get("sensitivity_tier", "SAFE"),
+                "sensitivity_score": self.local.metadata.get(other_id, {}).get("sensitivity_score", 0),
+                "mime_type": self.local.metadata.get(other_id, {}).get("mime_type", ""),
+                "sharing_scope": self.local.metadata.get(other_id, {}).get("sharing_scope", "private"),
+            }
+            for other_id, sim in results[:top_k]
+        ]
+
+    def search_similar(
+        self,
+        file_id: str,
+        top_k: int = 5,
+        metadata_filter: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Find files with similar metadata vectors."""
+        if self._pinecone_index is not None:
+            values = None
+            ok_fetch, fetched = self._call_pinecone_with_retry(
+                f"fetch({file_id})",
+                lambda: self._pinecone_index.fetch(ids=[file_id], namespace=self.namespace),
+            )
+            vectors = (
+                fetched.get("vectors", {}) if isinstance(fetched, dict) else getattr(fetched, "vectors", {})
+            ) if ok_fetch and fetched else {}
+            target = vectors.get(file_id) if isinstance(vectors, dict) else None
+            if target is not None:
+                values = target.get("values") if isinstance(target, dict) else getattr(target, "values", None)
+            if not values and file_id in self.local.metadata:
+                values = compute_dense_embedding(
+                    build_metadata_vector_text(self.local.metadata[file_id]),
+                    dim=self.embedding_dim,
+                )
+            if values:
+                ok_query, response = self._call_pinecone_with_retry(
+                    f"query-by-id({file_id})",
+                    lambda: self._pinecone_index.query(
+                        vector=list(values),
+                        top_k=top_k + 1,
+                        include_metadata=True,
+                        filter=metadata_filter,
+                        namespace=self.namespace,
+                    ),
+                )
+                if ok_query and response is not None:
+                    return self._format_pinecone_matches(response, top_k=top_k, exclude_id=file_id)
+
+        if file_id not in self.local.index:
+            return []
+
+        doc_vec = self.local.index[file_id]
+        results: List[Tuple[str, float]] = []
+        for other_id, other_vec in self.local.index.items():
+            if other_id == file_id:
+                continue
+            meta = self.local.metadata.get(other_id, {})
+            if not _matches_metadata_filter(meta, metadata_filter):
+                continue
+            sim = cosine_similarity(doc_vec, other_vec)
+            if sim > 0:
+                results.append((other_id, round(sim, 4)))
+        results.sort(key=lambda x: x[1], reverse=True)
+
+        return [
+            {
+                "file_id": other_id,
+                "similarity": sim,
+                "name": self.local.metadata.get(other_id, {}).get("name", other_id),
+                "sensitivity_tier": self.local.metadata.get(other_id, {}).get("sensitivity_tier", "SAFE"),
+                "sensitivity_score": self.local.metadata.get(other_id, {}).get("sensitivity_score", 0),
+                "mime_type": self.local.metadata.get(other_id, {}).get("mime_type", ""),
+                "sharing_scope": self.local.metadata.get(other_id, {}).get("sharing_scope", "private"),
+            }
+            for other_id, sim in results[:top_k]
+        ]
+
     def get_status(self) -> Dict[str, Any]:
+        api_key = settings.PINECONE_API_KEY.strip() if hasattr(settings, "PINECONE_API_KEY") else ""
         return {
             "provider": "pinecone" if self.is_pinecone_active else "local_vector_db",
             "total_indexed": self.local.count(),
+            "pinecone_configured": bool(api_key),
+            "pinecone_active": self.is_pinecone_active,
+            "embedding_dimension": self.embedding_dim,
+            "metric": self.metric,
+            "namespace": self.namespace,
+            "retry_count": self._pinecone_retry_count,
+            "last_error": self._last_pinecone_error,
         }
 
 

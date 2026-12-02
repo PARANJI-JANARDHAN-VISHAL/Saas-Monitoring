@@ -177,3 +177,47 @@ def test_session_identity_is_stable_and_opaque():
     assert first == second
     assert first != third
     assert "abc" not in first
+
+
+def test_selective_sni_interception_and_pfs_verification():
+    from types import SimpleNamespace
+    from app.proxy.monitor import APIMonitorProxy, is_pfs_cipher
+
+    proxy = APIMonitorProxy(allowed_hosts={"mock.saas.local"})
+
+    # Unapproved personal site -> ignored via SNI before MITM decryption
+    personal = SimpleNamespace(
+        client_hello=SimpleNamespace(sni="banking.personal.example"),
+        context=SimpleNamespace(client=SimpleNamespace(sni="banking.personal.example"), server=SimpleNamespace(address=("93.184.216.34", 443))),
+        ignore_connection=False,
+    )
+    proxy.tls_clienthello(personal)
+    assert personal.ignore_connection is True
+    assert proxy.sni_bypassed_count == 1
+
+    # Approved SaaS domains & allowlisted mock host -> intercepted
+    for saas_host in ("www.googleapis.com", "graph.microsoft.com", "mock.saas.local"):
+        saas_hello = SimpleNamespace(
+            client_hello=SimpleNamespace(sni=saas_host),
+            context=SimpleNamespace(client=SimpleNamespace(sni=saas_host), server=SimpleNamespace(address=("127.0.0.1", 443))),
+            ignore_connection=False,
+        )
+        proxy.tls_clienthello(saas_hello)
+        assert saas_hello.ignore_connection is False
+
+    # PFS cipher suite checks (TLS 1.3 + TLS 1.2 ECDHE) vs non-PFS RSA
+    assert is_pfs_cipher("TLSv1.3", "TLS_AES_256_GCM_SHA384") is True
+    assert is_pfs_cipher("TLSv1.2", "ECDHE-RSA-AES128-GCM-SHA256") is True
+    assert is_pfs_cipher("TLSv1.2", "AES128-GCM-SHA256") is False
+
+    # Capture client & server TLS leg metadata
+    c_conn = SimpleNamespace(id="conn-tls-1", tls_version="TLSv1.3", cipher="TLS_AES_256_GCM_SHA384")
+    s_conn = SimpleNamespace(id="conn-tls-srv-1", tls_version="TLSv1.2", cipher="ECDHE-RSA-AES256-GCM-SHA384")
+    ctx = SimpleNamespace(client=c_conn, server=s_conn)
+    proxy.tls_established_client(SimpleNamespace(conn=c_conn, context=ctx))
+    proxy.tls_established_server(SimpleNamespace(conn=s_conn, context=ctx))
+    rec = proxy.tls_telemetry["conn-tls-1"]
+    assert rec["client_pfs"] is True
+    assert rec["server_pfs"] is True
+    assert rec["client_tls_version"] == "TLSv1.3"
+    assert rec["server_cipher"] == "ECDHE-RSA-AES256-GCM-SHA384"

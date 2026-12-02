@@ -29,6 +29,7 @@ from app.services.google_drive import drive_service
 from app.services.onedrive import onedrive_service
 
 logger = logging.getLogger(__name__)
+_offline_run_lock = asyncio.Lock()
 
 
 async def start_offline_analysis_job(
@@ -106,25 +107,189 @@ async def get_analysis_job(job_id: str) -> Optional[Dict[str, Any]]:
     return doc
 
 
+async def _collect_file_context(db, file_doc: Dict[str, Any]) -> Dict[str, Any]:
+    """Build permission topology and historical access frequency from metadata & events."""
+    file_id = file_doc.get("file_id")
+    hist_access = 0
+    hist_download = 0
+    hist_share = 0
+    actors: List[str] = []
+    external_recipients: List[str] = list(file_doc.get("external_recipients") or [])
+    collaborators: List[Dict[str, Any]] = list(file_doc.get("collaborators") or [])
+    sharing_scope = file_doc.get("sharing_scope") or "private"
+
+    try:
+        ev_cursor = db.events.find({"resource_id": file_id})
+        events = await ev_cursor.to_list(length=500)
+    except Exception:
+        events = []
+
+    for ev in events:
+        action = str(ev.get("action") or "").upper()
+        actor = str(ev.get("user_id") or "")
+        if actor and actor not in actors:
+            actors.append(actor)
+        if action == "DOWNLOAD":
+            hist_download += 1
+        elif action in ("SHARE", "PERMISSION_CHANGE"):
+            hist_share += 1
+            meta = ev.get("metadata") or {}
+            recips = meta.get("external_recipients") or meta.get("recipients") or []
+            if isinstance(recips, str):
+                recips = [recips]
+            for r in recips:
+                r_str = str(r).strip()
+                if r_str and r_str not in external_recipients:
+                    external_recipients.append(r_str)
+                if r_str and not any(c.get("principal") == r_str for c in collaborators):
+                    collaborators.append({"principal": r_str, "roles": ["reader"], "external": True})
+            target_scope = str(meta.get("sharing_scope") or "").lower()
+            if target_scope in ("public", "external", "domain", "shared"):
+                sharing_scope = target_scope
+            elif recips and sharing_scope == "private":
+                sharing_scope = "external"
+        else:
+            hist_access += 1
+
+    if file_doc.get("source") == "onedrive" and onedrive_service.is_configured():
+        try:
+            owner_email = str(file_doc.get("owner_email") or "")
+            domain = owner_email.rsplit("@", 1)[-1] if "@" in owner_email else None
+            perm_info = await asyncio.to_thread(
+                onedrive_service.get_file_permissions,
+                file_doc.get("provider_file_id") or file_id,
+                domain,
+            )
+            if perm_info.get("collaborators"):
+                collaborators = perm_info["collaborators"]
+            for ext in perm_info.get("external_recipients") or []:
+                if ext not in external_recipients:
+                    external_recipients.append(ext)
+            if perm_info.get("sharing_scope"):
+                sharing_scope = perm_info["sharing_scope"]
+        except Exception as exc:
+            logger.debug("OneDrive permissions fetch skipped for %s: %s", file_id, exc)
+
+    return {
+        "historical_access_count": hist_access + hist_download + hist_share,
+        "historical_download_count": hist_download,
+        "historical_share_count": hist_share,
+        "recent_actors": actors[:50],
+        "sharing_scope": sharing_scope,
+        "collaborators": collaborators,
+        "external_recipients": external_recipients,
+    }
+
+
 async def run_offline_analysis(
     user_id: str,
     file_ids: Optional[List[str]] = None,
     force_reanalyze: bool = False,
     job_id: Optional[str] = None,
+    only_failed: bool = False,
 ) -> Dict[str, Any]:
     """Execute offline content analysis across synchronized cloud files.
 
     Raw document bytes and extracted text are used in memory only and
-    immediately cleared. Only derived findings, sensitivity metrics, and
-    vector representations are persisted.
+    immediately cleared. Only derived findings, sensitivity metrics,
+    permission topology, historical access frequency, and vector
+    representations are persisted.
     """
     db = get_database()
     if db is None:
         raise RuntimeError("Database connection unavailable")
 
+    async with _offline_run_lock:
+        return await _run_offline_analysis_locked(
+            db=db,
+            user_id=user_id,
+            file_ids=file_ids,
+            force_reanalyze=force_reanalyze,
+            job_id=job_id,
+            only_failed=only_failed,
+        )
+
+
+async def retry_failed_analysis_jobs(
+    user_id: str,
+    background: bool = False,
+) -> Dict[str, Any]:
+    """Retry offline content analysis only for files currently in FAILED state."""
+    db = get_database()
+    if db is None:
+        raise RuntimeError("Database connection unavailable")
+
+    failed_docs = await db.files.find(
+        {"analysis_status": "FAILED", "available": {"$ne": False}},
+        {"file_id": 1},
+    ).to_list(length=500)
+    failed_ids = [d["file_id"] for d in failed_docs if d.get("file_id")]
+    if not failed_ids:
+        return {
+            "total": 0,
+            "processed": 0,
+            "skipped": 0,
+            "failed": 0,
+            "message": "No failed offline analysis files require retry.",
+        }
+    if background:
+        return await start_offline_analysis_job(
+            user_id=user_id,
+            file_ids=failed_ids,
+            force_reanalyze=True,
+        )
+    return await run_offline_analysis(
+        user_id=user_id,
+        file_ids=failed_ids,
+        force_reanalyze=True,
+        only_failed=True,
+    )
+
+
+async def periodic_offline_scheduler(
+    interval_seconds: int = 1800,
+    stop_event: Optional[asyncio.Event] = None,
+) -> None:
+    """Periodically run incremental offline analysis outside request/proxy hot paths."""
+    while stop_event is None or not stop_event.is_set():
+        try:
+            db = get_database()
+            if db is not None:
+                pending_count = await db.files.count_documents(
+                    {
+                        "available": {"$ne": False},
+                        "analysis_status": {"$in": ["PENDING", None]},
+                    }
+                )
+                if pending_count > 0:
+                    await run_offline_analysis(user_id="system-scheduler")
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("Scheduled offline analysis pass skipped: %s", exc)
+
+        if stop_event is not None:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+            except asyncio.TimeoutError:
+                continue
+        else:
+            await asyncio.sleep(interval_seconds)
+
+
+async def _run_offline_analysis_locked(
+    db,
+    user_id: str,
+    file_ids: Optional[List[str]] = None,
+    force_reanalyze: bool = False,
+    job_id: Optional[str] = None,
+    only_failed: bool = False,
+) -> Dict[str, Any]:
     query: Dict[str, Any] = {"available": {"$ne": False}}
     if file_ids:
         query["file_id"] = {"$in": file_ids}
+    if only_failed:
+        query["analysis_status"] = "FAILED"
 
     cursor = db.files.find(query)
     files = await cursor.to_list(length=500)
@@ -270,8 +435,15 @@ async def run_offline_analysis(
                 finding_id = None
                 entities_summary = []
 
-            # 5. Persist derived findings metadata & sanitized vector tokens in db.files
-            updated_doc = {**file_doc, "sensitivity_tier": tier, "sensitivity_score": score, "name": filename}
+            # 5. Collect permission/sharing topology & historical access frequency, persist derived metadata
+            context_info = await _collect_file_context(db, file_doc)
+            updated_doc = {
+                **file_doc,
+                **context_info,
+                "sensitivity_tier": tier,
+                "sensitivity_score": score,
+                "name": filename,
+            }
             vector_tokens = build_metadata_vector_text(updated_doc)
 
             update_data = {
@@ -284,8 +456,52 @@ async def run_offline_analysis(
                 "analysis_error": None,
                 "vector_indexed": True,
                 "vector_tokens": vector_tokens,
+                "sharing_scope": context_info["sharing_scope"],
+                "collaborators": context_info["collaborators"],
+                "external_recipients": context_info["external_recipients"],
+                "historical_access_count": context_info["historical_access_count"],
+                "historical_download_count": context_info["historical_download_count"],
+                "historical_share_count": context_info["historical_share_count"],
             }
             await db.files.update_one({"file_id": file_id}, {"$set": update_data})
+
+            # 5b. Persist sanitized offline baseline & update user baseline context for live monitoring reuse
+            import inspect
+            try:
+                res_base = db.offline_baselines.update_one(
+                    {"file_id": file_id},
+                    {
+                        "$set": {
+                            "file_id": file_id,
+                            "name": filename,
+                            "source": source,
+                            "sensitivity_score": score,
+                            "sensitivity_tier": tier,
+                            "sharing_scope": context_info["sharing_scope"],
+                            "external_recipients": context_info["external_recipients"],
+                            "historical_access_count": context_info["historical_access_count"],
+                            "historical_download_count": context_info["historical_download_count"],
+                            "vector_indexed": True,
+                            "updated_at": now,
+                        }
+                    },
+                    upsert=True,
+                )
+                if inspect.isawaitable(res_base):
+                    await res_base
+                owner_email = (file_doc.get("owner_email") or "").lower()
+                if owner_email or user_id:
+                    baseline_update: Dict[str, Any] = {"$set": {"offline_baseline_updated_at": now}}
+                    if score >= 20:
+                        baseline_update["$addToSet"] = {"offline_sensitive_files": file_id}
+                    res_prof = db.behavior_profiles.update_one(
+                        {"user_id": owner_email or user_id},
+                        baseline_update,
+                    )
+                    if inspect.isawaitable(res_prof):
+                        await res_prof
+            except Exception as exc:
+                logger.debug("Auxiliary baseline metadata update skipped for %s: %s", file_id, exc)
 
             # 6. Index safe metadata in vector service
             vector_service.index_file(file_id, {**updated_doc, **update_data})

@@ -212,3 +212,34 @@ async def test_dashboard_hourly_events_across_midnight(client, db):
     assert hour_map[bucket_00] == 1
     assert sum(hour_map.values()) == 2
 
+
+@pytest.mark.asyncio
+async def test_dashboard_live_saas_action_ranking_geo_and_blocked_users(client, db):
+    """Verify IEEE Figs. 2-8 aggregates come strictly from live MongoDB records."""
+    await create_user("dash-admin", role="ADMIN")
+    await create_user("dash-blocked", role="USER")
+    await db.users.update_one(
+        {"user_id": "dash-blocked"},
+        {"$set": {"enforcement_status": "RESTRICTED", "enforcement_reason": "Burst download policy"}},
+    )
+    admin_headers = {"Authorization": f"Bearer {(await login(client, 'dash-admin'))['access_token']}"}
+    now = datetime.now(timezone.utc)
+    await db.events.insert_many([
+        _event("ev-d1", "dash-blocked", now, saas_app="google_drive", action="DOWNLOAD", device_info={"ip_address": "198.51.100.10", "geo": "us-east"}),
+        _event("ev-d2", "dash-blocked", now, saas_app="onedrive", action="SHARE", device_info={"ip_address": "198.51.100.10", "geo": "us-east"}),
+        _event("ev-d3", "dash-admin", now, saas_app="google_drive", action="ACCESS", device_info={"ip_address": "203.0.113.5"}),
+    ])
+
+    res = await client.get("/api/dashboard/overview", headers=admin_headers)
+    assert res.status_code == 200
+    data = res.json()
+    assert data["events"]["by_saas_app"]["google_drive"] == 2
+    assert data["events"]["by_saas_app"]["onedrive"] == 1
+    assert data["events"]["by_action"]["DOWNLOAD"] == 1
+    assert data["events"]["by_action"]["SHARE"] == 1
+    assert data["events"]["user_ranking"][0] == {"user_id": "dash-blocked", "count": 2}
+    assert any(g["location"] == "us-east" and g["count"] == 2 for g in data["events"]["geo_activity"])
+    assert len(data["enforcement"]["blocked_users"]) == 1
+    assert data["enforcement"]["blocked_users"][0]["user_id"] == "dash-blocked"
+    assert "slack_configured" in data["integrations"]
+

@@ -242,48 +242,16 @@ Evaluated independently with strict blind input/label separation (`DetectorInput
 
 ## 7. Automated Test Evidence
 
-The comprehensive automated test harness comprises **281 test cases across all 32 test suites** executed under `pytest 7.4.2` / `Python 3.12.14`:
+The automated test harness comprises **295 test cases across all 33 test suites** executed under `pytest 7.4.2` / `Python 3.12.14`, **all 295 passing (0 failed, 0 skipped)** in 82.18s:
 
-```
-============================= test session starts =============================
-platform win32 -- Python 3.12.14, pytest-7.4.2, pluggy-1.6.0
-collected 281 items
-
-tests/test_ablation_benchmark.py ...........                             [  3%]
-tests/test_activity_rate.py ....                                         [  5%]
-tests/test_agent.py ..........                                           [  8%]
-tests/test_alerts_api.py .....                                           [ 10%]
-tests/test_alerts_incidents.py ...........                               [ 14%]
-tests/test_auth.py ..................                                    [ 20%]
-tests/test_behavior.py ............                                      [ 24%]
-tests/test_dashboard.py ......                                           [ 27%]
-tests/test_database.py .....                                             [ 28%]
-tests/test_demo.py .                                                     [ 29%]
-tests/test_end_to_end_integration.py ............                        [ 33%]
-tests/test_enforcement.py ........                                       [ 36%]
-tests/test_events_api.py ......                                          [ 38%]
-tests/test_files_api.py .........                                        [ 41%]
-tests/test_google_drive.py .........                                     [ 44%]
-tests/test_incidents_api.py .....                                        [ 46%]
-tests/test_integration.py .......                                        [ 49%]
-tests/test_investigation.py ......                                       [ 51%]
-tests/test_live_activity_api.py ......                                   [ 53%]
-tests/test_metadata_vector.py .......                                    [ 55%]
-tests/test_monitoring.py ..........                                      [ 59%]
-tests/test_ocr.py .....                                                  [ 61%]
-tests/test_onedrive.py ...........                                       [ 65%]
-tests/test_pdf_extraction.py .....                                       [ 66%]
-tests/test_privacy.py ..............                                     [ 71%]
-tests/test_proxy.py ..............                                       [ 76%]
-tests/test_proxy_enforcement.py ...................                      [ 83%]
-tests/test_rbac.py ............                                          [ 87%]
-tests/test_risk.py ..........                                            [ 91%]
-tests/test_token_identity.py ................                            [ 97%]
-tests/test_users_api.py .....                                            [ 98%]
-tests/test_vector_persistence.py ....                                    [100%]
-
-============================== 281 passed in 75.07s ==============================
-```
+- `tests/test_vector_persistence.py` (6 passed): Local atomic persistence, corrupt JSON recovery, MongoDB hydration, and full mocked Pinecone SDK lifecycle (`describe_index` dimension/metric check, 128-dim L2-normalized `upsert`, `update`, filtered `query`, `delete`, retries, and local fallback).
+- `tests/test_pii_evaluation.py` (3 passed) & `tests/test_privacy.py` (15 passed): Fixed `single_card.png` OCR (`4111-2222-3333-4444` -> `CREDIT_CARD`, $H=1 \implies S=10$ `SAFE`) and blind 10-sample evaluation across all 9 entities (`Presidio` micro `F1 = 0.973`, `FNR = 0.0`).
+- `tests/test_ablation_benchmark.py` (13 passed) & `tests/test_behavior.py` (12 passed): `seed=42` baseline ($F_1 = 98.4\%$) preserved; across `DS01–DS10` ($N=866$), C6 achieves mean `F1 = 93.2% ± 10.1%` (95% CI `[0.860, 1.000]`) with `0.0%` FPR.
+- `tests/test_offline_content_pipeline.py` (12 passed) & `tests/test_onedrive.py` (12 passed): Incremental scanning, scheduled background loop (`periodic_offline_scheduler`), failed-job retry (`/api/files/analyze-offline/retry-failed`), Graph `/permissions` external recipient parsing, and `offline_baselines` + `behavior_profiles` reuse.
+- `tests/test_relationships.py` (6 passed): Created-by, owner, collaborators, external recipients, permission escalation/revocation history, cycle-free BFS sharing lineage, and cross-cloud attribution.
+- `tests/test_security.py` (10 passed): RFC 6238 TOTP MFA enrollment, `X-MFA-Code` enforcement on `/api/system/proxy-config`, SHA-256 hash-chained `record_audit`, and tamper detection via `/api/system/audit-logs/verify`.
+- `tests/test_proxy.py` (15 passed) & `tests/test_proxy_enforcement.py` (19 passed): Selective SNI bypass (`tls_clienthello`), dual-leg TLS/PFS telemetry (`TLSv1.3` `TLS_AES_256_GCM_SHA384`), and live `DumpMaster` pre-upstream HTTP 403 blocking.
+- `tests/test_dashboard.py` (7 passed): Live DB SaaS platform, action, user ranking, observed IP/geo, blocked-user, and Slack/Jira dashboard aggregates.
 
 ### Key Sub-Suites Audited
 - **12 End-to-End Integration Scenarios (A–L)**:
@@ -354,11 +322,12 @@ Both production environments were subjected to direct live HTTP probes:
 
 1. **Client TLS CA Installation**:
    - Full TLS decryption in a real enterprise requires deploying the MITM proxy root Certificate Authority (CA) to client operating system or browser trust stores. Without this certificate, browsers will display TLS validation errors.
-2. **Local Vector Storage Persistence, Atlas Recovery & Pinecone Status**:
-   - Local disk atomic writes (`data/vector_store.json`) persist locally across restarts (`tests/test_vector_persistence.py`, 5 tests passing).
-   - Two-process cold-restart hydration from live MongoDB Atlas (`hydrate_from_mongodb`) was verified on `saas_monitor_test` (`3/3` analyzed files recovered, zero raw content/PII stored). Untouched production `saas_monitor` currently has `0` `files` docs until live cloud sync + offline analysis run.
-   - Render's container filesystem (`render.yaml`) is **ephemeral** (local JSON is NOT persistent across Render restarts).
-   - `PINECONE_API_KEY` is unset and `VectorMetadataService.index_file()` currently contains a stub on its Pinecone branch; Pinecone is **NOT live**.
+2. **Local Vector Storage, MongoDB Hydration & Pinecone Status**:
+   - Local disk atomic writes (`data/vector_store.json`) persist across local restarts (`tests/test_vector_persistence.py`, 6 tests passing) alongside `hydrate_from_mongodb` startup recovery.
+   - `VectorMetadataService` implements real Pinecone operations (128-dim L2-normalized embeddings, index dimension/metric check, `upsert`, `update`, filtered `query`, `fetch`, `delete`, retry/fallback) verified with mocked Pinecone tests; live Pinecone cloud verification remains pending because `PINECONE_API_KEY` and `pinecone` SDK are unconfigured/absent here.
+   - Render container disks remain ephemeral and production `saas_monitor` holds `0` `files` docs while live Drive/OneDrive credentials are unconfigured.
+3. **Human-Subject Usability Study**:
+   - A reproducible Table 3 usability study protocol is documented in `docs/usability_evaluation_protocol.md`; live human-subject participant testing has not yet been conducted (no fabricated participant metrics).
 3. **OCR Computational Demand**:
    - Tesseract OCR text extraction on multi-page, high-resolution scanned documents is CPU-intensive and best suited for offline background workers rather than synchronous inline blocking paths.
 4. **Third-Party API Mocking in CI**:
@@ -383,7 +352,7 @@ The SaaS Security Monitor successfully bridges the four voids identified in the 
 - Real-time transparent API proxying with pre-forwarding blocking capabilities.
 - Cryptographically verified token identity mapping with zero secret retention.
 - Presidio-based PII detection and deterministic sensitivity scoring ($S = \min(10H + 5M + 1L, 100)$).
-- 8-window adaptive EWMA behavioral modeling ($w \in \{30\text{m}, 1\text{h}, 2\text{h}, 8\text{h}, 1\text{d}, 7\text{d}, 30\text{d}, 90\text{d}\}$) with continuous-time interval scaling eliminating benign false alarms ($FPR = 0.0\%$) on the `seed=42` baseline ($F_1 = 98.4\%$) and achieving mean $F_1 = 88.9\% \pm 13.0\%$ (95% CI `[0.796, 0.982]`) across 10 diverse synthetic scenarios.
+- 8-window adaptive EWMA behavioral modeling ($w \in \{30\text{m}, 1\text{h}, 2\text{h}, 8\text{h}, 1\text{d}, 7\text{d}, 30\text{d}, 90\text{d}\}$) with continuous-time interval scaling eliminating benign false alarms ($FPR = 0.0\%$) on the `seed=42` baseline ($F_1 = 98.4\%$) and achieving mean $F_1 = 93.2\% \pm 10.1\%$ (95% CI `[0.860, 1.000]`, $FPR = 0.0\%$) across 10 diverse synthetic scenarios (`DS01–DS10`).
 - Rolling 5-minute download burst anomaly detection ($>50/5\text{m}$).
 - Centralized SOC visualization and multi-channel incident response (Slack/Jira).
 

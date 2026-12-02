@@ -13,6 +13,7 @@ class BehaviorProfileModel(BaseModel):
     user_id: str
     last_activity_timestamp: datetime
     ewma: Dict[str, float]
+    cold_start_pending: bool = False
     access_count: int = 0
     download_count: int = 0
     delete_count: int = 0

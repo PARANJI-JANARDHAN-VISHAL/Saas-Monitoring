@@ -257,3 +257,123 @@ def test_vector_service_fallback_when_pinecone_unavailable(tmp_path: Path, monke
     assert vdb_err.count() == 1
 
 
+def test_pinecone_real_operations_and_retry_fallback(tmp_path: Path, monkeypatch):
+    """Verify full Pinecone upsert, update, filtered query, delete, dimension validation, and retries."""
+    import math
+    import sys
+    from app.core.config import settings
+    from app.metadata.vector import PINECONE_EMBEDDING_DIM, compute_dense_embedding
+
+    class _FakeIndex:
+        def __init__(self):
+            self.vectors = {}
+            self.fail_times = 0
+            self.force_query_fail = False
+
+        def upsert(self, vectors, namespace=None):
+            if self.fail_times > 0:
+                self.fail_times -= 1
+                raise TimeoutError("transient timeout")
+            for item in vectors:
+                self.vectors[item["id"]] = {
+                    "values": list(item["values"]),
+                    "metadata": dict(item.get("metadata") or {}),
+                    "namespace": namespace,
+                }
+
+        def update(self, id, set_metadata, namespace=None):
+            if id in self.vectors:
+                self.vectors[id]["metadata"].update(set_metadata)
+
+        def fetch(self, ids, namespace=None):
+            return {"vectors": {i: self.vectors[i] for i in ids if i in self.vectors}}
+
+        def query(self, vector, top_k=5, include_metadata=True, filter=None, namespace=None):
+            if self.force_query_fail:
+                raise RuntimeError("pinecone query timeout")
+            from app.metadata.vector import _matches_metadata_filter
+            scored = []
+            for vid, data in self.vectors.items():
+                if not _matches_metadata_filter(data["metadata"], filter):
+                    continue
+                sim = sum(a * b for a, b in zip(vector, data["values"]))
+                scored.append({"id": vid, "score": sim, "metadata": data["metadata"]})
+            scored.sort(key=lambda x: x["score"], reverse=True)
+            return {"matches": scored[:top_k]}
+
+        def delete(self, ids=None, delete_all=False, namespace=None):
+            if delete_all:
+                self.vectors.clear()
+            elif ids:
+                for i in ids:
+                    self.vectors.pop(i, None)
+
+    fake_index = _FakeIndex()
+    fake_pinecone = type(sys)("pinecone")
+
+    class _FakeClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        def describe_index(self, name):
+            return {"dimension": PINECONE_EMBEDDING_DIM, "metric": "cosine"}
+
+        def Index(self, name):
+            return fake_index
+
+    fake_pinecone.Pinecone = _FakeClient
+    monkeypatch.setitem(sys.modules, "pinecone", fake_pinecone)
+    monkeypatch.setattr(settings, "PINECONE_API_KEY", "pcsk_valid_mock_key")
+    monkeypatch.setattr(settings, "PINECONE_INDEX", "saas-metadata-index")
+
+    svc = VectorMetadataService(LocalVectorDatabase(persistence_path=tmp_path / "pc_local.json"))
+    assert svc.is_pinecone_active is True
+    assert svc.get_status()["provider"] == "pinecone"
+    assert svc.get_status()["embedding_dimension"] == PINECONE_EMBEDDING_DIM
+
+    # Validate L2-normalized dense embeddings
+    emb = compute_dense_embedding("payroll salary compensation")
+    assert len(emb) == PINECONE_EMBEDDING_DIM
+    assert abs(math.sqrt(sum(v * v for v in emb)) - 1.0) < 0.01
+
+    # Transient upsert retry succeeds cleanly
+    fake_index.fail_times = 1
+    assert svc.index_file("pc_1", {"name": "q4_payroll_salaries.xlsx", "sensitivity_tier": "HIGH_RISK", "sensitivity_score": 90, "sharing_scope": "external"}) is True
+    assert svc.index_file("pc_2", {"name": "q3_payroll_bonus.xlsx", "sensitivity_tier": "SENSITIVE", "sensitivity_score": 45, "sharing_scope": "internal"}) is True
+    assert svc.index_file("pc_3", {"name": "team_holiday_menu.pdf", "sensitivity_tier": "SAFE", "sensitivity_score": 0, "sharing_scope": "internal"}) is True
+    assert "pc_1" in fake_index.vectors
+    assert svc.get_status()["retry_count"] >= 1
+
+    # Query with metadata filter returns matching HIGH_RISK/SENSITIVE payroll docs
+    filtered = svc.query_similar_vectors("payroll salary", top_k=5, metadata_filter={"sensitivity_tier": "SENSITIVE"})
+    assert len(filtered) == 1
+    assert filtered[0]["file_id"] == "pc_2"
+
+    # Update metadata syncs to Pinecone
+    svc.update_file_metadata("pc_3", {"sharing_scope": "external"})
+    assert fake_index.vectors["pc_3"]["metadata"]["sharing_scope"] == "external"
+
+    # Graceful query fallback to local store if Pinecone throws
+    fake_index.force_query_fail = True
+    fallback_matches = svc.search_similar("pc_1", top_k=2)
+    assert len(fallback_matches) >= 1
+    assert svc.get_status()["last_error"] is not None
+
+    # Delete and clear
+    fake_index.force_query_fail = False
+    assert svc.delete_file("pc_3") is True
+    assert "pc_3" not in fake_index.vectors
+    svc.clear_all()
+    assert len(fake_index.vectors) == 0
+
+    # Dimension mismatch rejects Pinecone init safely
+    class _WrongDimClient(_FakeClient):
+        def describe_index(self, name):
+            return {"dimension": 1536, "metric": "cosine"}
+
+    fake_pinecone.Pinecone = _WrongDimClient
+    svc_bad_dim = VectorMetadataService(LocalVectorDatabase(persistence_path=tmp_path / "pc_bad.json"))
+    assert svc_bad_dim.is_pinecone_active is False
+    assert "1536" in (svc_bad_dim.get_status()["last_error"] or "")
+
+

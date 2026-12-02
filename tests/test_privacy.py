@@ -321,9 +321,10 @@ async def test_ocr_sensitivity_score_matches_exact_entity_weights(client, db):
     f1 = resp1.json()["finding"]
     expected_1 = min(10 * f1["high_count"] + 5 * f1["moderate_count"] + 1 * f1["low_count"], 100)
     assert f1["sensitivity_score"] == expected_1
-    assert f1["high_count"] <= 1
-    assert f1["sensitivity_score"] < 60
-    assert f1["category"] == ("SAFE" if expected_1 < 20 else "SENSITIVE")
+    assert "CREDIT_CARD" in [e["entity_type"] for e in f1["entities"]]
+    assert f1["high_count"] == 1
+    assert f1["sensitivity_score"] == 10
+    assert f1["category"] == "SAFE"
 
     # Multiple high-risk entities -> score computed strictly from actual entity counts
     img_multi = Image.new("RGB", (750, 260), color=(255, 255, 255))

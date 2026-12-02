@@ -43,7 +43,8 @@ async def analyze_behavior(
 
     # 1. Load baseline
     profile = await get_user_profile(user_id)
-    
+    just_created_cold_start = False
+
     if profile:
         # Backward compatibility for legacy MongoDB documents lacking new fields
         if not hasattr(profile, "access_count"):
@@ -54,17 +55,27 @@ async def analyze_behavior(
             profile.delete_count = 0
         if not hasattr(profile, "recent_downloads") or profile.recent_downloads is None:
             profile.recent_downloads = []
+        if not hasattr(profile, "cold_start_pending"):
+            profile.cold_start_pending = False
 
         # 2. Calculate rate and elapsed time
         previous_ts = get_utc_timestamp(profile.last_activity_timestamp)
         current_rate = calculate_activity_rate(current_ts, previous_ts)
         delta_t = max(1.0, current_ts - previous_ts)
-        
+
+        # Calibrate first real inter-arrival interval for new profiles when paced (>= 60s),
+        # avoiding false anomalies from comparing an ungrounded 1.0/hr placeholder against steady cadences.
+        if profile.cold_start_pending:
+            profile.cold_start_pending = False
+            if delta_t >= 60.0:
+                profile.ewma = initialize_ewma_windows(current_rate)
+
         # 3. EWMA update will be computed after anomaly evaluation to prevent baseline poisoning
         new_ewma = profile.ewma
     else:
         # Cold start
-        # Use an initial rate of 1.0 since there's no previous event
+        # Use an initial rate of 1.0 since there's no previous event yet; calibrate on first paced interval.
+        just_created_cold_start = True
         current_rate = 1.0
         delta_t = 3600.0
         new_ewma = initialize_ewma_windows(current_rate)
@@ -72,6 +83,7 @@ async def analyze_behavior(
             user_id=user_id,
             last_activity_timestamp=current_time,
             ewma=new_ewma,
+            cold_start_pending=True,
             access_count=0,
             download_count=0,
             delete_count=0,

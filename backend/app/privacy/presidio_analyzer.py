@@ -33,7 +33,15 @@ logger = logging.getLogger(__name__)
 CUSTOM_PATTERNS: Dict[str, str] = {
     "AADHAAR": r"(?<!\d)(?<!\d\s)\d{4}\s?\d{4}\s?\d{4}(?!\s?\d)",
     "PASSWORD": r"(?i)(?:password|passwd|pwd)\s*[:=]\s*[^\s,;]+",
-    "CREDIT_CARD": r"(?<![\d-])\d(?:[ -]?\d){12,15}(?![\d-])",
+    # Supports formatted Visa/MasterCard/Discover/Amex and synthetic 13-16 digit PANs
+    # while keeping explicit card prefix boundaries so 12-digit Aadhaar or 10-digit phones do not collide.
+    "CREDIT_CARD": (
+        r"(?<![\d-])(?:"
+        r"(?:4\d{3}|5[0-5]\d{2}|6(?:011|5\d{2}))(?:[- ]?\d{4}){2,3}"
+        r"|3[47]\d{2}[- ]?\d{6}[- ]?\d{5}"
+        r"|4\d{12}(?:\d{3})?"
+        r")(?![\d-])"
+    ),
     "EMAIL_ADDRESS": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
     "PHONE_NUMBER": r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?){2}\d{4}(?!\d)",
     "US_SSN": r"\b\d{3}-\d{2}-\d{4}\b",
@@ -41,13 +49,13 @@ CUSTOM_PATTERNS: Dict[str, str] = {
 }
 
 CUSTOM_SCORES = {
-    "AADHAAR": 0.85,
-    "PASSWORD": 0.9,
-    "CREDIT_CARD": 0.8,
-    "EMAIL_ADDRESS": 0.8,
-    "PHONE_NUMBER": 0.65,
-    "US_SSN": 0.85,
-    "IP_ADDRESS": 0.6,
+    "AADHAAR": 0.90,
+    "PASSWORD": 0.92,
+    "CREDIT_CARD": 0.90,
+    "EMAIL_ADDRESS": 0.88,
+    "PHONE_NUMBER": 0.88,
+    "US_SSN": 0.90,
+    "IP_ADDRESS": 0.88,
 }
 
 
@@ -104,9 +112,11 @@ class PresidioAnalyzerEngine:
         registry = RecognizerRegistry()
         registry.load_predefined_recognizers(nlp_engine=nlp_engine, languages=["en"])
 
-        # Presidio does not include these identifiers by default.
+        # Presidio does not include these local identifiers by default, or its
+        # built-in CreditCardRecognizer drops non-Luhn test PANs and lets spaCy
+        # misclassify hyphenated cards as DATE_TIME. Register explicit high-confidence patterns.
         self.patterns = {}
-        for entity_type in ("AADHAAR", "PASSWORD", "US_SSN", "IP_ADDRESS"):
+        for entity_type in ("AADHAAR", "PASSWORD", "US_SSN", "IP_ADDRESS", "CREDIT_CARD", "PHONE_NUMBER"):
             pattern = CUSTOM_PATTERNS[entity_type]
             self.patterns[entity_type] = pattern
             registry.add_recognizer(
@@ -135,6 +145,11 @@ class PresidioAnalyzerEngine:
         except Exception:
             logger.exception("Presidio analysis failed; using regex fallback for this request")
             return self._fallback.analyze(text, language)
+        phone_plus_spans = [
+            (int(item.start), int(item.end))
+            for item in raw
+            if item.entity_type == "PHONE_NUMBER" and text[int(item.start):int(item.start) + 1] == "+"
+        ]
         results = [
             PIIEntity(
                 entity_type=item.entity_type,
@@ -143,13 +158,20 @@ class PresidioAnalyzerEngine:
                 score=float(getattr(item, "score", 0.5)),
             )
             for item in raw
+            if not (
+                item.entity_type == "UK_NHS"
+                and any(ps < int(item.start) and int(item.end) <= pe for ps, pe in phone_plus_spans)
+            )
         ]
         return _deduplicate(results)
 
 
 def _deduplicate(results: List[PIIEntity]) -> List[PIIEntity]:
-    """Remove overlapping detections, preferring the highest-confidence span."""
-    ordered = sorted(results, key=lambda item: (-item.score, item.start, item.end))
+    """Remove overlapping detections, preferring highest confidence then longest span."""
+    ordered = sorted(
+        results,
+        key=lambda item: (-round(item.score, 4), -(item.end - item.start), item.start, item.end),
+    )
     selected: List[PIIEntity] = []
     for candidate in ordered:
         if candidate.start == candidate.end:

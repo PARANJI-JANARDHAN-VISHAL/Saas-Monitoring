@@ -42,10 +42,18 @@ def calculate_sensitivity_score(high_count: int, moderate_count: int, low_count:
     return min(score, 100)
 
 def determine_risk_category(score: int) -> str:
-    """
-    Safe: S < 20
-    Sensitive: 20 <= S < 60
-    High-Risk: S >= 60
+    """Classify document sensitivity tier strictly from S = min(10H + 5M + 1L, 100).
+
+    Paper thresholds (IEEE Access 2026):
+      - SAFE: S < 20
+      - SENSITIVE: 20 <= S < 60
+      - HIGH_RISK: S >= 60
+
+    Note: Inline enforcement policies (see app.services.inline_enforcement)
+    also treat explicit critical credential leaks (e.g. plaintext PASSWORD,
+    unencrypted SSH/API key material, or single card exports to untrusted
+    external domains) as policy-blockable triggers independently of S so a
+    single leaked secret does not artificially inflate S above 10.
     """
     if score < 20:
         return "SAFE"

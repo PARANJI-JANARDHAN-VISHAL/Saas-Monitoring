@@ -22,13 +22,25 @@ def run_proxy():
     logger.info(f"Starting API Monitoring Proxy on {proxy_host}:{proxy_port}...")
     logger.info(f"Loading mitmproxy script: {script_path}")
     
-    # Run mitmdump programmatically
+    # Enforce modern TLS (v1.2+) and ECDHE/PFS cipher suites on both proxy legs
+    pfs_ciphers = ":".join([
+        "ECDHE-ECDSA-AES128-GCM-SHA256",
+        "ECDHE-RSA-AES128-GCM-SHA256",
+        "ECDHE-ECDSA-AES256-GCM-SHA384",
+        "ECDHE-RSA-AES256-GCM-SHA384",
+        "ECDHE-ECDSA-CHACHA20-POLY1305",
+        "ECDHE-RSA-CHACHA20-POLY1305",
+    ])
+
+    # Run mitmdump programmatically (mitmproxy 12 defaults to TLS 1.2/1.3; enforce ECDHE/PFS ciphers)
     sys.argv = [
         "mitmdump",
         "-s", script_path,
         "--listen-host", proxy_host,
         "--listen-port", proxy_port,
-        "--set", "block_global=false"
+        "--set", "block_global=false",
+        "--set", f"ciphers_client={pfs_ciphers}",
+        "--set", f"ciphers_server={pfs_ciphers}",
     ]
     
     mitmdump()

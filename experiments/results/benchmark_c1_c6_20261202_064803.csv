@@ -1,0 +1,7 @@
+Config,Name,Active Modules,Total Events,TP,FP,TN,FN,Precision,Recall,F1 Score,Accuracy,FPR,FNR,Avg Latency (ms),Vectors,PII Scanned,Alerts,Slack/Jira,Blocked
+C1,C1: Baseline,Static Threshold Only,85,50,8,15,12,86.2%,80.7%,83.3%,76.5%,34.8%,19.4%,0.00,0,0,0,0/0,0
+C2,C2: +Metadata,C1 + Metadata Indexing,85,50,8,15,12,86.2%,80.7%,83.3%,76.5%,34.8%,19.4%,0.22,83,0,0,0/0,0
+C3,C3: +Presidio,C2 + PII Detection,85,52,8,15,10,86.7%,83.9%,85.2%,78.8%,34.8%,16.1%,8.34,83,193,0,0/0,0
+C4,C4: +EWMA,C3 + EWMA Anomaly Detection,85,59,0,23,3,100.0%,95.2%,97.5%,96.5%,0.0%,4.8%,6.26,83,193,0,0/0,0
+C5,C5: +Alerts,C4 + Dashboard & Slack/Jira,85,59,0,23,3,100.0%,95.2%,97.5%,96.5%,0.0%,4.8%,4.83,83,193,59,59/59,0
+C6,C6: Full System,All Modules,85,60,0,23,2,100.0%,96.8%,98.4%,97.7%,0.0%,3.2%,5.17,85,198,60,60/60,60

@@ -39,6 +39,9 @@ class UserModel(BaseModel):
     is_active: bool = True
     enforcement_status: EnforcementStatus = "ACTIVE"
     must_change_password: bool = False
+    mfa_enabled: bool = False
+    mfa_secret_enc: Optional[str] = None
+    mfa_pending_secret_enc: Optional[str] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     consent_updated_at: Optional[datetime] = None
     last_login_at: Optional[datetime] = None
@@ -56,6 +59,7 @@ class UserResponse(BaseModel):
     is_active: bool = True
     enforcement_status: EnforcementStatus = "ACTIVE"
     must_change_password: bool = False
+    mfa_enabled: bool = False
     created_at: datetime
     consent_updated_at: Optional[datetime] = None
     last_login_at: Optional[datetime] = None

@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import asyncio
     await connect_to_mongo()
     db = get_database()
     if db is not None:
@@ -44,12 +45,25 @@ async def lifespan(app: FastAPI):
             await vector_service.hydrate_from_mongodb(db)
         except Exception as exc:
             logger.warning("Could not hydrate vectors on startup: %s", exc)
+    scheduler_stop = asyncio.Event()
+    scheduler_task = None
     if settings.APP_ENV != "test":
         import threading
         from app.privacy.ocr import _resolve_tesseract_cmd
+        from app.services.offline_analysis import periodic_offline_scheduler
         threading.Thread(target=_resolve_tesseract_cmd, daemon=True, name="ocr-provisioner").start()
+        scheduler_task = asyncio.create_task(
+            periodic_offline_scheduler(interval_seconds=1800, stop_event=scheduler_stop)
+        )
     logger.info("API startup complete for environment '%s'", settings.APP_ENV)
     yield
+    scheduler_stop.set()
+    if scheduler_task is not None:
+        scheduler_task.cancel()
+        try:
+            await scheduler_task
+        except asyncio.CancelledError:
+            pass
     await close_mongo_connection()
     logger.info("API shutdown complete")
 
@@ -72,7 +86,7 @@ app.add_middleware(
     allow_origins=origins,
     allow_credentials=not allow_all,
     allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-Device-Token", "X-Ingestion-Key"],
+    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-Device-Token", "X-Ingestion-Key", "X-MFA-Code"],
 )
 
 
