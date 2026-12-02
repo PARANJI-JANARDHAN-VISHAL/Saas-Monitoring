@@ -236,6 +236,20 @@ async def ensure_initial_admin() -> None:
     admin_user_id = getattr(settings, "ADMIN_USER_ID", "admin") or "admin"
     admin_password = getattr(settings, "ADMIN_PASSWORD", "admin123") or "admin123"
 
+    # Never create or re-synchronise a production administrator with the weak
+    # development default. Operators must set a strong ADMIN_PASSWORD or run
+    # scripts/create_admin.py explicitly.
+    if (
+        (getattr(settings, "APP_ENV", "development") or "").strip().lower() == "production"
+        and (admin_password == "admin123" or len(admin_password) < 12)
+    ):
+        logger.error(
+            "Refusing to bootstrap or synchronise the production administrator with a weak "
+            "ADMIN_PASSWORD; set a strong ADMIN_PASSWORD (>=12 characters) or run "
+            "scripts/create_admin.py."
+        )
+        return
+
     try:
         existing_admin = await db_client.db.users.find_one({
             "$or": [

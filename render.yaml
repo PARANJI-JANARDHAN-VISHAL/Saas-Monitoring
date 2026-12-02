@@ -33,6 +33,13 @@ services:
         generateValue: true
       - key: ACCESS_TOKEN_EXPIRE_MINUTES
         value: 480
+      # Never overwrite an administrator's temporary password on redeploy.
+      - key: AUTO_SYNC_ADMIN_CREDENTIALS
+        value: false
+      # First-time bootstrap requires a strong password. Set this in the Render
+      # dashboard (never commit it) or run backend/scripts/create_admin.py.
+      # - key: ADMIN_PASSWORD
+      #   sync: false
       - key: INGESTION_API_KEY
         generateValue: true
       # Add the JSON key in Render Dashboard > Environment > Secret Files at

@@ -53,8 +53,60 @@ async def test_admin_credentials_not_overwritten_if_password_changed(db, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_admin_credentials_not_synced_by_default(db, monkeypatch):
+    """Auto-sync is opt-in, so a restart must not overwrite a pending temp password."""
+    monkeypatch.setattr("app.database.mongodb.is_test_database", lambda: False)
+    old_hash = bcrypt.hashpw(b"old_temp_pwd", bcrypt.gensalt(rounds=4)).decode("ascii")
+
+    await db.users.insert_one(
+        {
+            "user_id": "admin",
+            "email": "admin@admin.com",
+            "role": "ADMIN",
+            "is_active": True,
+            "hashed_password": old_hash,
+            "must_change_password": True,
+        }
+    )
+
+    await ensure_initial_admin()
+
+    admin = await db.users.find_one({"user_id": "admin"})
+    assert admin["hashed_password"] == old_hash
+    assert admin["must_change_password"] is True
+
+
+@pytest.mark.asyncio
+async def test_production_bootstrap_refuses_weak_default_password(db, monkeypatch):
+    monkeypatch.setattr("app.database.mongodb.is_test_database", lambda: False)
+    monkeypatch.setattr("app.core.config.settings.APP_ENV", "production")
+    monkeypatch.setattr("app.core.config.settings.ADMIN_PASSWORD", "admin123")
+
+    await ensure_initial_admin()
+
+    assert await db.users.count_documents({"role": "ADMIN"}) == 0
+
+
+@pytest.mark.asyncio
+async def test_production_bootstrap_accepts_strong_password(db, monkeypatch):
+    monkeypatch.setattr("app.database.mongodb.is_test_database", lambda: False)
+    monkeypatch.setattr("app.core.config.settings.APP_ENV", "production")
+    monkeypatch.setattr("app.core.config.settings.ADMIN_PASSWORD", "StrongProductionPass123")
+
+    await ensure_initial_admin()
+
+    admin = await db.users.find_one({"role": "ADMIN"})
+    assert admin is not None
+    assert admin["must_change_password"] is True
+    assert bcrypt.checkpw(
+        b"StrongProductionPass123", admin["hashed_password"].encode("utf-8")
+    )
+
+
+@pytest.mark.asyncio
 async def test_admin_credentials_synced_if_temporary_password_still_pending(db, monkeypatch):
     monkeypatch.setattr("app.database.mongodb.is_test_database", lambda: False)
+    monkeypatch.setattr("app.core.config.settings.AUTO_SYNC_ADMIN_CREDENTIALS", True)
     old_hash = bcrypt.hashpw(b"old_temp_pwd", bcrypt.gensalt(rounds=4)).decode("ascii")
 
     await db.users.insert_one(

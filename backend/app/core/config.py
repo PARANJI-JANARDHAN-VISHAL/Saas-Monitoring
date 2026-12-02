@@ -15,7 +15,9 @@ class Settings(BaseSettings):
     ADMIN_EMAIL: str = "admin@admin.com"
     ADMIN_USER_ID: str = "admin"
     ADMIN_PASSWORD: str = "admin123"
-    AUTO_SYNC_ADMIN_CREDENTIALS: bool = True
+    # Credential re-synchronisation is opt-in. Leaving this disabled prevents a
+    # restart or redeploy from overwriting an administrator's temporary password.
+    AUTO_SYNC_ADMIN_CREDENTIALS: bool = False
 
     # Comma separated list of allowed browser origins.
     FRONTEND_URL: str = "http://localhost:5173,http://127.0.0.1:5173"
