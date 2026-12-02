@@ -88,6 +88,11 @@ def main():
         help="Multiplier for the benchmark dataset size (default: 1)",
     )
     parser.add_argument(
+        "--generalize",
+        action="store_true",
+        help="Run independent C1-C6 generalization evaluation across 10 diverse synthetic datasets",
+    )
+    parser.add_argument(
         "--output-dir",
         type=str,
         default=str(BASE_DIR / "experiments" / "results"),
@@ -95,6 +100,25 @@ def main():
     )
 
     args = parser.parse_args()
+    output_dir = Path(args.output_dir)
+
+    if args.generalize:
+        print("\n[+] Running Independent C1-C6 Generalization Suite across 10 diverse datasets...")
+        runner = AblationBenchmarkRunner(seed=args.seed)
+        gen_report = runner.run_generalization_suite()
+        print(f"[+] Evaluated {gen_report.num_datasets} distinct datasets ({gen_report.total_events_across_datasets} total events):")
+        for ds in gen_report.dataset_summaries:
+            print(f"    - {ds['dataset_id']}: N={ds['events']} (pos={ds['anomalies']}, neg={ds['benign']}, cross_cloud={ds['cross_cloud']}, users={ds['unique_users']})")
+        print("\n[+] Aggregated C1-C6 Results (Confusion Matrix Totals, Mean +/- Std, 95% Student's-t CI):")
+        for row in gen_report.comparison_table:
+            print(
+                f"    {row['Config']} | CM={row['Confusion (TP/FP/TN/FN)']} | "
+                f"P={row['Precision (Mean±Std)']} | R={row['Recall (Mean±Std)']} | "
+                f"F1={row['F1 (Mean±Std)']} {row['F1 95% CI']} | FPR={row['FPR (Mean±Std)']}"
+            )
+        json_path, csv_path = runner.export_generalization_results(gen_report, output_dir)
+        print(f"\n[+] Generalization report saved:\n    - JSON: {json_path}\n    - CSV:  {csv_path}\n")
+        return 0
 
     print("\n[+] Initializing C1-C6 Ablation Benchmark Suite...")
     print(f"[+] Seed: {args.seed} | Size Multiplier: {args.size_multiplier}")
@@ -109,7 +133,6 @@ def main():
 
     print_comparison_table(report)
 
-    output_dir = Path(args.output_dir)
     json_path, csv_path = runner.export_results(report, output_dir)
     print(f"[+] Benchmark report saved successfully:")
     print(f"    - JSON: {json_path}")

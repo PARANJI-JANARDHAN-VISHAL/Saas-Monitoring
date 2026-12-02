@@ -11,8 +11,37 @@ rates, and operational latencies as specified by the IEEE Access 2026 base paper
   - Average and Total Latency (ms)
 """
 
-from typing import List
+from math import sqrt
+from typing import List, Tuple
 from app.experiments.schemas import BenchmarkMetrics
+
+# Exact two-tailed 95% Student's t critical values (alpha = 0.05) for df = 1..30
+_T_CRITICAL_95 = {
+    1: 12.7062, 2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706,
+    6: 2.4469, 7: 2.3646, 8: 2.3060, 9: 2.2622, 10: 2.2281,
+    11: 2.2010, 12: 2.1788, 13: 2.1604, 14: 2.1448, 15: 2.1314,
+    16: 2.1199, 17: 2.1098, 18: 2.1009, 19: 2.0930, 20: 2.0860,
+    21: 2.0796, 22: 2.0739, 23: 2.0687, 24: 2.0639, 25: 2.0595,
+    26: 2.0555, 27: 2.0518, 28: 2.0484, 29: 2.0452, 30: 2.0423,
+}
+
+
+def summarize_metric_distribution(values: List[float]) -> Tuple[float, float, float, float]:
+    """Return (mean, sample_std, ci95_low, ci95_high) clamped to [0.0, 1.0]."""
+    n = len(values)
+    if n == 0:
+        return 0.0, 0.0, 0.0, 0.0
+    mean = sum(values) / n
+    if n == 1:
+        return round(mean, 4), 0.0, round(mean, 4), round(mean, 4)
+
+    variance = sum((x - mean) ** 2 for x in values) / (n - 1)
+    std = sqrt(variance)
+    t_crit = _T_CRITICAL_95.get(n - 1, 1.96)
+    margin = t_crit * (std / sqrt(n))
+    ci_low = max(0.0, mean - margin)
+    ci_high = min(1.0, mean + margin)
+    return round(mean, 4), round(std, 4), round(ci_low, 4), round(ci_high, 4)
 
 
 def compute_metrics(

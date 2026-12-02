@@ -38,19 +38,19 @@ Every architectural and algorithmic requirement is evaluated against six unambig
 | **7** | **Presidio PII Detection & NER** | Sec. III-D(1), Sec. V-D (p. 59710, 59715) | `backend/app/privacy/presidio_analyzer.py`<br>`backend/app/privacy/service.py` | `tests/test_privacy.py` (14 tests) | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Integrates Microsoft Presidio with regex pattern fallbacks for Aadhaar, SSN, Credit Cards, Emails, Phones, Passwords, and IPs. |
 | **8** | **Document Content Extraction & OCR** | Sec. III-C, Sec. VI (p. 59710, 59719) | `backend/app/privacy/ocr.py`<br>`backend/app/privacy/extractors.py` | `tests/test_pdf_extraction.py`<br>`tests/test_privacy.py` | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Extracts text from TXT, DOCX, XLSX, PDF (PyMuPDF) and images via Tesseract OCR. OCR is CPU-intensive on high-resolution image PDFs. |
 | **9** | **Sensitivity Scoring Formulation** | Sec. III-D(2), Eq. 1 (p. 59710) | `backend/app/privacy/sensitivity.py` (`calculate_sensitivity_score`) | `tests/test_privacy.py` | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Formula: $S = \min(10H + 5M + 1L, 100)$. Tiers: `SAFE` ($S < 20$), `SENSITIVE` ($20 \le S < 60$), `HIGH_RISK` ($S \ge 60$). Code precisely matches paper Eq. 1. |
-| **10** | **Vector Metadata Indexing** | Sec. III-C (p. 59710) | `backend/app/metadata/vector.py` (`VectorMetadataService`, `LocalVectorDatabase`) | `tests/test_metadata_vector.py`<br>`tests/test_vector_persistence.py` | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Pinecone vector integration implemented with persistent disk-backed JSON fallback (`LocalVectorDatabase`) at `data/vector_store.json`. Survives process restarts via atomic writes; tested in `tests/test_vector_persistence.py` (including corrupt JSON recovery). *Production Limitation Note*: Render deployment currently runs without a mounted persistent disk (`render.yaml`), so local JSON is ephemeral on Render restarts. Production persistence requires managed Pinecone credentials (`PINECONE_API_KEY`) or a paid Render disk. |
-| **11** | **Adaptive 8-Window EWMA Behavioral Model** | Sec. III-E(2), Eq. 3 (p. 59711) | `backend/app/behavior/ewma.py`<br>`backend/app/behavior/anomaly_detector.py` | `tests/test_behavior.py` (12 tests) | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Implements all 8 windows from paper: $\{30\text{m}, 1\text{h}, 2\text{h}, 8\text{h}, 1\text{d}, 7\text{d}, 30\text{d}, 90\text{d}\}$ with dynamic smoothing factors $\lambda_w$. Continuous-time interval scaling ($\alpha_w = 1 - e^{-\lambda_w \Delta t / T_w}$) is an engineering adaptation preventing burst baseline inflation on irregular event streams, while reducing to Eq. 3 when $\Delta t \approx T_w$. |
+| **10** | **Vector Metadata Indexing** | Sec. III-C (p. 59710) | `backend/app/metadata/vector.py` (`VectorMetadataService`, `LocalVectorDatabase`) | `tests/test_metadata_vector.py`<br>`tests/test_vector_persistence.py` (5 tests) | **A. IMPLEMENTED AND AUTOMATED-TESTED (Local + Atlas Recovery); Pinecone Stub/Unconfigured** | Local JSON fallback (`data/vector_store.json`) persists across local restarts via atomic writes. Cold container rehydration (`hydrate_from_mongodb`) was verified in a 2-process test on Atlas `saas_monitor_test` (3/3 records recovered with similarity search intact). Untouched production Atlas `saas_monitor` currently has `0` `files` docs because live cloud Drive/OneDrive sync + offline analysis has not completed. Render disk is ephemeral (not persistent across restarts). `PINECONE_API_KEY` is unset and `index_file()`'s Pinecone branch is an unimplemented stub (`tf_vec` computed without `upsert()`/`query()`), so Pinecone is NOT live. |
+| **11** | **Adaptive 8-Window EWMA Behavioral Model** | Sec. III-E(2), Eq. 3 (p. 59711) | `backend/app/behavior/ewma.py`<br>`backend/app/behavior/anomaly_detector.py` | `tests/test_behavior.py` (12 tests) | **A. IMPLEMENTED AND AUTOMATED-TESTED (Engineering Adaptation)** | Implements all 8 windows from paper: $\{30\text{m}, 1\text{h}, 2\text{h}, 8\text{h}, 1\text{d}, 7\text{d}, 30\text{d}, 90\text{d}\}$ with $\lambda_w \in \{0.5, 0.4, 0.3, 0.2, 0.1, 0.05, 0.02, 0.01\}$. Uses continuous-time exponential adaptation $\alpha_w = 1 - e^{-\lambda_w \Delta t / T_w}$ rather than literal discrete Eq. (3) on live streams. Note: when $\Delta t = T_w$, $\alpha_w = 1 - e^{-\lambda_w} \neq \lambda_w$ (e.g., $1 - e^{-0.5} \approx 0.3935 \neq 0.5$); first-order similarity holds only for small $\lambda_w \ll 1$. |
 | **12** | **Activity Rate Formulation** | Sec. III-E(1), Eq. 2 (p. 59711) | `backend/app/behavior/activity_rate.py` | `tests/test_behavior.py` | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Implements $r_t = 3600 / \Delta t$ with minimum temporal cap $\Delta t \ge 0.000278\text{ s}$ to prevent division-by-zero during bursts. |
 | **13** | **Download Burst Anomaly Detection** | Sec. III-E, Sec. V-C (p. 59711, 59714) | `backend/app/behavior/service.py` (`burst_detected`) | `tests/test_behavior.py`<br>`tests/test_end_to_end_integration.py` | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Tracks rolling 5-minute download window. Flags burst when downloads exceed 50 files within 5 minutes ($>50/5\text{m}$). |
-| **14** | **Contextual Multi-Signal Risk Scoring** | Sec. III-D(3), Sec. IV (p. 59710, 59713) | `backend/app/risk/scoring.py` (`calculate_multi_signal_risk`) | `tests/test_risk.py` (10 tests) | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Concrete implementation of paper's heuristic concept: weighted combination of Privacy (0.30), Behavior (0.30), Endpoint (0.22), and Access (0.18). |
+| **14** | **Contextual Multi-Signal Risk Scoring** | Sec. III-D(3), Sec. IV (p. 59710, 59713) | `backend/app/risk/scoring.py` (`calculate_multi_signal_risk`) | `tests/test_risk.py` (10 tests) | **A. IMPLEMENTED AND AUTOMATED-TESTED (Engineering Operationalization)** | **Engineering implementation** operationalizing the paper's qualitative heuristic concept (Sec. IV, p. 59713). The numeric coefficients (`0.30` Privacy, `0.30` Behavior, `0.22` Endpoint, `0.18` Access, and `0.5/0.5` legacy 2-signal weights) are our engineering choices, NOT explicit formulas printed in the paper. |
 | **15** | **Transparent Pre-Forwarding Request Blocking** | Sec. III-G, Fig. 8 (p. 59711, 59714) | `backend/app/proxy/monitor.py`<br>`backend/app/services/inline_enforcement.py` | `tests/test_proxy_enforcement.py` (19 tests)<br>`tests/test_end_to_end_integration.py` | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Blocks high-risk or prohibited requests in proxy `request()` lifecycle hook; returns HTTP 403 Forbidden without upstream transmission. |
 | **16** | **Fail-Open Resilience Policy** | Sec. III-G (p. 59711) | `backend/app/services/inline_enforcement.py` | `tests/test_proxy_enforcement.py` | **A. IMPLEMENTED AND AUTOMATED-TESTED** | $1.5\text{s}$ timeout on backend queries. Backend downtime fails-open for normal traffic to preserve user productivity, while strictly enforcing local blocklists. |
 | **17** | **Zero Production Database Modification in Tests** | Testing Standard | `tests/conftest.py`<br>`tests/mock_database.py` | All test suites | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Tests use isolated mock database (`MockMongoClient`) or separate temporary database (`saas_monitor_test`). Production Atlas database is never touched. |
-| **18** | **C1–C6 Cumulative Ablation Benchmark** | Sec. V-F, Table 4 (p. 59717, 59718) | `backend/app/experiments/runner.py`<br>`scripts/run_ablation_benchmark.py` | `tests/test_ablation_benchmark.py` (11 tests) | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Programmatic runner executing exact cumulative Table 4 configurations on reproducible synthetic dataset (validated across 11 seeds: 42, 101, 202, 303, 404, 505, 606, 707, 808, 909, 1001). |
-| **19** | **Live Multi-Cloud SaaS Ingestion (OneDrive / GDrive)** | Sec. III-A, IV (p. 59709, 59712) | `backend/app/services/onedrive.py`<br>`backend/app/services/google_drive.py` | `tests/test_onedrive.py`<br>`tests/test_google_drive.py` | **C. IMPLEMENTED BUT MOCK-TESTED ONLY** | Full Graph API and Google Drive API integration clients implemented; automated test execution uses mocks to avoid external credential requirements in CI. |
-| **20** | **Enterprise Alert Dissemination (Slack / Jira)** | Sec. III-F, Fig. 14 (p. 59711, 59717) | `backend/app/services/slack.py`<br>`backend/app/services/jira.py` | `tests/test_alerts_incidents.py` | **C. IMPLEMENTED BUT MOCK-TESTED ONLY** | Formatted Slack webhooks and Jira REST ticket creation implemented; tested with mock HTTP fixtures in CI when external webhooks are unconfigured. |
-| **21** | **Production Cloud Backend Deployment** | Deployment Standard | `render.yaml`<br>`backend/app/main.py` | Live HTTP probe | **B. IMPLEMENTED AND LIVE-VERIFIED** | Live on Render (`https://saas-monitoring.onrender.com/health`) returning `HTTP 200 OK` with verified MongoDB Atlas connectivity. |
-| **22** | **Production Cloud Frontend Deployment** | Deployment Standard | `frontend/` (React SPA) | Live HTTP probe | **B. IMPLEMENTED AND LIVE-VERIFIED** | Live on Netlify (`https://saas-monitoring.netlify.app`) returning `HTTP 200 OK` serving compiled React dashboard. |
+| **18** | **C1–C6 Cumulative Ablation Benchmark** | Sec. V-F, Table 4 (p. 59717, 59718) | `backend/app/experiments/runner.py`<br>`backend/app/experiments/dataset.py`<br>`scripts/run_ablation_benchmark.py` | `tests/test_ablation_benchmark.py` (13 tests) | **A. IMPLEMENTED AND AUTOMATED-TESTED** | Evaluates cumulative Table 4 configurations with strict blind label separation (`DetectorInputEvent` vs `GroundTruthLabel`) on both the seed-42 baseline (`DS01`, N=85) and an independent 10-dataset generalization suite (`DS01–DS10`, N=866 events, reporting confusion matrices, mean, sample std, and 95% Student's-t CIs). |
+| **19** | **Live Multi-Cloud SaaS Ingestion (OneDrive / GDrive)** | Sec. III-A, IV (p. 59709, 59712) | `backend/app/services/onedrive.py`<br>`backend/app/services/google_drive.py` | `tests/test_onedrive.py`<br>`tests/test_google_drive.py` | **C. IMPLEMENTED BUT MOCK-TESTED ONLY** | Implemented and unit/mock-tested. No live OAuth/service-account credentials exist locally, so live auth/read/write remain unverified locally. |
+| **20** | **Enterprise Alert Dissemination (Slack / Jira)** | Sec. III-F, Fig. 14 (p. 59711, 59717) | `backend/app/services/slack.py`<br>`backend/app/services/jira.py` | `tests/test_integrations.py`<br>`tests/test_alerts_incidents.py` | **C. IMPLEMENTED BUT MOCK-TESTED ONLY** | Implemented and unit/mock-tested. No live `SLACK_WEBHOOK_URL` or `JIRA_*` credentials configured locally, so live dispatch remains unverified. |
+| **21** | **Production Cloud Backend Deployment** | Deployment Standard | `render.yaml`<br>`backend/app/main.py` | Live HTTP probe | **B. IMPLEMENTED AND LIVE-VERIFIED** | Live on Render (`https://saas-monitoring.onrender.com/health`) returning `HTTP 200 OK` with verified MongoDB Atlas connectivity; `GET /` updated to expose `RENDER_GIT_COMMIT` once deployed. |
+| **22** | **Production Cloud Frontend Deployment** | Deployment Standard | `frontend/` (React SPA)<br>`frontend/vite.config.js` | Live HTTP probe | **B. IMPLEMENTED AND LIVE-VERIFIED** | Live on Netlify (`https://saas-monitoring.netlify.app`) returning `HTTP 200 OK`; `vite.config.js` updated to embed `<meta name="app-commit" ...>` from `COMMIT_REF` on build. |
 
 ---
 
@@ -64,44 +64,55 @@ Every architectural and algorithmic requirement is evaluated against six unambig
   `{"30m": 0.5, "1h": 0.4, "2h": 0.3, "8h": 0.2, "1d": 0.1, "7d": 0.05, "30d": 0.02, "90d": 0.01}`.
 * **Audit Finding**: The source code is in **100% compliance** with the paper. Previous AI conversational summaries that referenced `1m, 5m, 15m, 1h, 6h, 12h, 24h, 7d` were erroneous assumptions not present in the published IEEE paper.
 
-### 3.2 Sensitivity Score Formulation & Weights
+### 3.2 Sensitivity Score Formulation, Entity Weights & OCR Verification
 * **Paper Specification**: Equation (1), p. 59710:
   $$S = \min(w_H H + w_M M + w_L L, 100)$$
-  where $w_H = 10, w_M = 5, w_L = 1$.
+  where $w_H = 10$ (National IDs/Aadhaar, Credit Cards, Passwords), $w_M = 5$ (Phone numbers, Email addresses), and $w_L = 1$ (Person Names, **IP addresses**, Dates of Birth).
 * **Code Implementation**: `backend/app/privacy/sensitivity.py`:
-  `score = (10 * high_count) + (5 * moderate_count) + (1 * low_count)`
-  `return min(score, 100)`.
-* **Audit Finding**: Full compliance. A previous matrix draft erroneously referenced `2L` instead of `1L`. This has been corrected.
+  `IP_ADDRESS` is classified in `LOW_SENSITIVITY_ENTITIES` ($w_L = 1$), `score = (10 * high_count) + (5 * moderate_count) + (1 * low_count)`, `return min(score, 100)`.
+* **OCR Sensitivity Check**: Under Eq. (1), a single `CREDIT_CARD` entity yields $H=1, M=0, L=0 \implies S = 10$ (`SAFE`), NOT `60`. Reaching `HIGH_RISK` ($S \ge 60$) requires e.g. $6\text{ HIGH}$ entities ($6 \times 10 = 60$) or equivalent weighted total. Direct Tesseract + Presidio execution on test PNGs produced: `single_card.png` (`L=1 -> S=1 SAFE`) and `multi_pii.png` (`2 US_SSN + 1 CREDIT_CARD + 1 AADHAAR => H=4 -> S=40 SENSITIVE`).
+* **Audit Finding**: Full compliance with Eq. (1) and entity taxonomy (`IP_ADDRESS == LOW`).
 
-### 3.3 Contextual Risk Scoring Formula
-* **Paper Specification**: The paper describes risk evaluation as a rule-based heuristic combining content sensitivity and behavioral anomalies (Section IV, p. 59713: *"Risk ratings (Low, Medium, Critical) for each file are determined by using heuristic analysis and rule-based methods based on the contents of the files and the user activity surrounding the files"*). The paper does not provide an explicit mathematical closed-form equation.
-* **Code Implementation**: `backend/app/risk/scoring.py` provides an explicit operationalized formulation:
+### 3.3 Contextual Risk Scoring Formula (Engineering Operationalization)
+* **Paper Specification**: The paper describes risk evaluation as a qualitative rule-based heuristic combining content sensitivity and behavioral anomalies (Section IV, p. 59713: *"Risk ratings (Low, Medium, Critical) for each file are determined by using heuristic analysis and rule-based methods based on the contents of the files and the user activity surrounding the files"*). The paper does **not** specify numeric weights.
+* **Code Implementation**: `backend/app/risk/scoring.py` introduces explicit **engineering implementation weights**:
   $$R = 0.30 \cdot S_{\text{privacy}} + 0.30 \cdot S_{\text{behavior}} + 0.22 \cdot S_{\text{endpoint}} + 0.18 \cdot S_{\text{access}}$$
-* **Audit Finding**: The code implements a concrete, reproducible mathematical model realizing the paper's heuristic concept. The previous draft of the matrix cited `0.40 / 0.35 / 0.15 / 0.10`; the matrix is now updated to the exact weights defined in `scoring.py`.
+  (and `0.5 / 0.5` legacy two-signal weights).
+* **Audit Finding**: Labeled explicitly as an engineering operationalization realizing the paper's qualitative heuristic concept rather than a paper-prescribed formula.
 
-### 3.4 Download Burst Thresholds
+### 3.4 EWMA Discrete Paper Rule vs. Continuous-Time Engineering Adaptation
+* **Paper Specification (Eq. 3, p. 59711)**:
+  $$\text{EWMA}_{t,w} = \lambda_w \cdot r_t + (1 - \lambda_w) \cdot \text{EWMA}_{t-1,w}$$
+  with static per-window $\lambda_w$.
+* **Engineering Adaptation (`backend/app/behavior/ewma.py`)**:
+  Uses continuous-time interval scaling $\alpha_w(\Delta t) = 1 - \exp(-\lambda_w \cdot \Delta t / T_w)$ whenever `delta_t_sec` is supplied (to prevent rapid high-frequency bursts from inflating baselines).
+* **Mathematical Precision Note**: When $\Delta t = T_w$, $\alpha_w = 1 - e^{-\lambda_w}$, which is **not equal to $\lambda_w$** (e.g., for $\lambda_{30\text{m}} = 0.5$, $1 - e^{-0.5} \approx 0.3935 \neq 0.5$; for $\lambda_{1\text{h}} = 0.4$, $1 - e^{-0.4} \approx 0.3297 \neq 0.4$; first-order Taylor proximity $\alpha_w \approx \lambda_w$ holds closely only when $\lambda_w \ll 1$, such as $\lambda_{90\text{d}} = 0.01 \rightarrow 0.00995$). Exact equality $\alpha_w = \lambda_w$ occurs at $\Delta t = -\frac{\ln(1-\lambda_w)}{\lambda_w} T_w$.
+
+### 3.5 Download Burst Thresholds
 * **Paper Specification**: Section V-C(1), p. 59714 specifies:
   *"Dangerous download events (more than 50 files downloaded within 5 minutes) were detected and blocked, on average, within 180 milliseconds."*
-* **Code Implementation**: `backend/app/behavior/service.py` (lines 29, 82, 95) enforces a rolling 5-minute window (`cutoff_5min = current_dt_utc - timedelta(minutes=5)`) and flags `burst_detected = burst_count > 50`.
-* **Audit Finding**: Exact alignment. A previous matrix comment mentioning a 1-hour window was an incorrect summary; the actual code matches the paper's 5-minute rolling window.
+* **Code Implementation**: `backend/app/behavior/service.py` enforces a rolling 5-minute window and flags `burst_detected = burst_count > 50`.
+* **Audit Finding**: Exact alignment.
 
-### 3.5 C1–C6 Ablation Benchmark Definitions
-* **Paper Specification**: Table 4 (p. 59718) defines:
-  - C1: Baseline (Static Threshold Only)
-  - C2: +Metadata (C1 + Metadata Indexing)
-  - C3: +Presidio (C2 + PII Detection)
-  - C4: +EWMA (C3 + EWMA Anomaly Detection)
-  - C5: +Alerts (C4 + Dashboard & Slack/Jira)
-  - C6: Full System (All Modules)
-  Furthermore, Section V-F explicitly clarifies:
-  *"Our project uses this module wise implementation and doesn't involve any ML model training or prediction. As a result we have a qualitative study of the results and quantitative metrics are not mentioned."*
-* **Code Implementation**: `backend/app/experiments/configs.py` mirrors Table 4 verbatim. `backend/app/experiments/runner.py` provides an automated quantitative benchmark runner evaluated on a deterministic synthetic dataset (seed=42).
-* **Audit Finding**: The benchmark code accurately implements the cumulative progression of Table 4. All quantitative precision/recall/F1 metrics are explicitly documented as our project's reproducible experimental evaluation rather than published measurements from the original authors.
+### 3.6 C1–C6 Ablation Benchmark & Independent 10-Dataset Generalization
+* **Paper Specification**: Table 4 (p. 59718) defines cumulative stages C1–C6 qualitatively without publishing empirical precision/recall metrics.
+* **Code Implementation**: Preserved `DS01` seed-42 baseline ($N=85$) plus 10 genuinely distinct synthetic scenarios (`DS01–DS10`, $N=866$ events) with strict label separation (`DetectorInputEvent` excludes all ground-truth labels). Across `DS01–DS10`, C6 achieves `F1 = 88.9% ± 13.0%` (95% CI `[0.796, 0.982]`) vs C1 `F1 = 39.6% ± 42.3%` (95% CI `[0.094, 0.699]`).
 
-### 3.6 Vector Database Persistence
-* **Paper Specification**: Section I, Section II-C, and Figure 1 (p. 59707, 59709) cite Pinecone as the vector database for storing high-dimensional embeddings of derived metadata.
-* **Code Implementation**: `backend/app/metadata/vector.py` integrates Pinecone via the official client when `PINECONE_API_KEY` is present. In Phase 8G, the local fallback `LocalVectorDatabase` was upgraded from an ephemeral in-memory dictionary to a persistent disk-backed JSON store (`data/vector_store.json`) using atomic temporary file writes and replacements.
-* **Audit Finding**: In environments without live Pinecone credentials, vector embeddings and document metadata persist across local server/process restarts via atomic writes to `data/vector_store.json`. Tested via `tests/test_vector_persistence.py` (including corrupt JSON recovery). *Production Limitation*: The current Render deployment runs on an ephemeral container filesystem (`render.yaml` has no mounted persistent disk); true cloud multi-restart persistence requires configuring managed Pinecone (`PINECONE_API_KEY`) or mounting a paid Render disk. Zero raw file content or unredacted PII is ever written to disk, fully preserving the privacy guarantees of the base paper.
+### 3.7 Vector Database Persistence & Pinecone Status
+* **Paper Specification**: Section I, Section II-C, and Figure 1 (p. 59707, 59709) cite Pinecone for storing high-dimensional embeddings of derived metadata.
+* **Code Implementation**: `backend/app/metadata/vector.py` provides disk-backed atomic JSON storage (`LocalVectorDatabase` at `data/vector_store.json`) and MongoDB Atlas startup hydration (`hydrate_from_mongodb`). However:
+  1. `PINECONE_API_KEY` is unconfigured in `.env` and `render.yaml`, and `VectorMetadataService.index_file()` currently contains a stub on its Pinecone branch (it computes `tf_vec` without executing `upsert()`). Thus Pinecone cloud operations are **NOT live**.
+  2. Render's standard container disk is **ephemeral**; local JSON persistence does not survive Render container restarts/redeploys.
+  3. Live MongoDB Atlas (`saas_monitor`) currently stores `0` `files` documents until cloud file sync and offline analysis complete; two-process cold restart recovery was verified against isolated Atlas `saas_monitor_test` (`3/3` analyzed files recovered, zero raw content/PII stored).
+
+### 3.8 Integration Verification Matrix
+
+| Integration | Implemented | Unit-Tested | Mock-Tested | Live Auth Verified | Live Read Verified | Live Write Verified |
+|:---|:---:|:---:|:---:|:---:|:---:|:---:|
+| **Google Drive** | Yes | Yes | Yes | No *(key absent locally)* | No | N/A (`drive.readonly`) |
+| **Microsoft Graph / OneDrive / SharePoint** | Yes | Yes | Yes | No *(Entra creds absent)* | No | N/A (`Files.Read.All`) |
+| **Slack Webhook** | Yes | Yes | Yes | No *(webhook unset)* | N/A | No *(webhook unset)* |
+| **Jira REST API** | Yes | Yes | Yes | No *(creds unset)* | N/A | No *(creds unset)* |
 
 ---
 

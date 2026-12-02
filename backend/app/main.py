@@ -1,4 +1,5 @@
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -110,4 +111,8 @@ app.include_router(system.router, prefix=settings.API_V1_STR, tags=["system"])
 
 @app.get("/")
 async def root():
-    return {"message": f"Welcome to {settings.PROJECT_NAME}", "version": "2.0.0"}
+    payload = {"message": f"Welcome to {settings.PROJECT_NAME}", "version": "2.0.0"}
+    commit = (os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT") or "").strip()
+    if commit:
+        payload["commit"] = commit
+    return payload

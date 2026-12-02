@@ -1,11 +1,14 @@
 # Configuration defaults for the combined risk engine.
-# Privacy and behavioural weights preserve the original two-signal prototype
-# behaviour when contextual signals are unavailable.
+# Engineering implementation weights operationalizing the qualitative heuristic
+# risk-rating concept described in IEEE Access 2026 Sec. IV (p. 59713). The
+# paper does not specify these numeric coefficients explicitly.
+# Privacy and behavioural weights (0.5 / 0.5) preserve two-signal behaviour
+# when contextual endpoint/SaaS signals are unavailable.
 
 PRIVACY_WEIGHT = 0.5
 BEHAVIORAL_WEIGHT = 0.5
 
-# Documented four-signal weights used when endpoint/SaaS context is present.
+# Engineering implementation four-signal weights when endpoint/SaaS context is present.
 MULTI_SIGNAL_WEIGHTS = {
     "privacy": 0.30,
     "behavior": 0.30,

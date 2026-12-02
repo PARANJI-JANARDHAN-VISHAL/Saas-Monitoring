@@ -28,7 +28,10 @@ async def test_health_reports_unhealthy_when_database_unreachable(client, monkey
 
 
 @pytest.mark.asyncio
-async def test_root_endpoint(client):
+async def test_root_endpoint(client, monkeypatch):
+    monkeypatch.setenv("RENDER_GIT_COMMIT", "abc1234def5678")
     response = await client.get("/")
     assert response.status_code == 200
-    assert "version" in response.json()
+    body = response.json()
+    assert "version" in body
+    assert body["commit"] == "abc1234def5678"

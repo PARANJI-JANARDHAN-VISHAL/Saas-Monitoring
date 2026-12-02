@@ -24,9 +24,12 @@ import pytest
 from app.experiments.configs import ABLATION_CONFIGURATIONS, get_all_configs, get_config
 from app.experiments.dataset import (
     BenchmarkEvent,
+    DetectorInputEvent,
     generate_benchmark_dataset,
+    generate_generalization_datasets,
+    split_dataset_for_evaluation,
 )
-from app.experiments.metrics import compute_metrics
+from app.experiments.metrics import compute_metrics, summarize_metric_distribution
 from app.experiments.runner import AblationBenchmarkRunner
 from app.experiments.schemas import ConfigurationId
 
@@ -331,4 +334,63 @@ def test_multi_seed_deterministic_validation():
             if result.config_id == ConfigurationId.C6:
                 assert m.recall >= 0.95
                 assert m.f1_score >= 0.97
+
+
+# -----------------------------------------------------------------------------
+# 12. Independent 10-Dataset Generalization & Label Separation
+# -----------------------------------------------------------------------------
+def test_blind_input_separation_strips_ground_truth_labels():
+    """Verify DetectorInputEvent carries zero ground-truth label fields."""
+    events = generate_benchmark_dataset(seed=42)
+    inputs, labels = split_dataset_for_evaluation(events)
+    assert len(inputs) == len(events) == len(labels)
+    for inp in inputs:
+        assert isinstance(inp, DetectorInputEvent)
+        assert not hasattr(inp, "is_ground_truth_anomaly")
+        assert not hasattr(inp, "ground_truth_category")
+        assert not hasattr(inp, "notes")
+
+
+def test_ten_distinct_generalization_datasets_and_statistics():
+    """Verify 10 distinct datasets evaluate independently with proper confusion matrices & CIs."""
+    datasets = generate_generalization_datasets()
+    assert len(datasets) >= 10
+
+    # Datasets must be genuinely distinct (varying sizes, users, cloud ratios, anomaly fractions)
+    signatures = {
+        (
+            d.dataset_id,
+            len(d.events),
+            len({e.user_id for e in d.events}),
+            sum(1 for e in d.events if e.is_ground_truth_anomaly),
+            sum(1 for e in d.events if e.saas_app != "google_drive"),
+        )
+        for d in datasets
+    }
+    assert len(signatures) == len(datasets)
+
+    runner = AblationBenchmarkRunner(seed=42)
+    gen_report = runner.run_generalization_suite(scenarios=datasets)
+    assert gen_report.num_datasets == len(datasets)
+    assert len(gen_report.per_dataset_reports) == len(datasets)
+    assert len(gen_report.aggregated_stats) == 6
+
+    # Seed-42 DS01 baseline must remain preserved
+    ds01_c6 = next(r for r in gen_report.per_dataset_reports[0].results if r.config_id == ConfigurationId.C6)
+    assert ds01_c6.metrics.precision == 1.0
+    assert ds01_c6.metrics.recall >= 0.95
+
+    # Verify statistical summary math and confusion matrix conservation across all configs
+    for stat in gen_report.aggregated_stats:
+        assert stat.datasets_evaluated == len(datasets)
+        assert stat.total_tp + stat.total_fp + stat.total_tn + stat.total_fn == stat.total_events
+        assert 0.0 <= stat.f1_ci95_low <= stat.f1_mean <= stat.f1_ci95_high <= 1.0
+        assert stat.precision_std >= 0.0
+        assert stat.f1_std >= 0.0
+
+    # Verify mean/std/CI helper against explicit formula
+    mean, std, lo, hi = summarize_metric_distribution([0.8, 0.9, 1.0])
+    assert mean == pytest.approx(0.9, abs=1e-4)
+    assert std == pytest.approx(0.1, abs=1e-4)
+    assert lo < mean < hi
 

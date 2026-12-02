@@ -99,7 +99,7 @@ flowchart TD
 | **Sec. III-E(1), Eq. 2** | $r_t = \frac{3600}{t_{\text{current}} - t_{\text{last}}}$ with $\Delta t \ge 0.000278\text{ s}$ | `calculate_activity_rate()` | [backend/app/behavior/activity_rate.py](file:///d:/8(final project)/project demo/saas-security-monitor/backend/app/behavior/activity_rate.py) | Verified |
 | **Sec. III-E(2), Eq. 3** | $\text{EWMA}_{t,w} = \lambda_w \cdot r_t + (1 - \lambda_w) \cdot \text{EWMA}_{t-1,w}$ across 8 horizons | `update_all_ewma_windows()` | [backend/app/behavior/ewma.py](file:///d:/8(final project)/project demo/saas-security-monitor/backend/app/behavior/ewma.py) | Verified |
 | **Sec. V-C(1) (p. 59714)** | Download burst detection: $>50$ downloads in rolling 5-minute window | `analyze_behavior()` | [backend/app/behavior/service.py](file:///d:/8(final project)/project demo/saas-security-monitor/backend/app/behavior/service.py) | Verified |
-| **Sec. IV (p. 59713)** | Contextual multi-factor risk scoring: Privacy, Behavior, Endpoint, Access | `calculate_multi_signal_risk()` | [backend/app/risk/scoring.py](file:///d:/8(final project)/project demo/saas-security-monitor/backend/app/risk/scoring.py) | Verified |
+| **Sec. IV (p. 59713)** | Qualitative multi-factor risk heuristic; numeric weights (`0.30/0.30/0.22/0.18` and `0.5/0.5`) are an **engineering implementation** | `calculate_multi_signal_risk()` | [backend/app/risk/scoring.py](file:///d:/8(final project)/project demo/saas-security-monitor/backend/app/risk/scoring.py) | Verified |
 | **Sec. III-G (p. 59711)** | Pre-forwarding inline request blocking with HTTP 403 Forbidden | `evaluate_inline_request()` | [backend/app/services/inline_enforcement.py](file:///d:/8(final project)/project demo/saas-security-monitor/backend/app/services/inline_enforcement.py) | Verified |
 | **Sec. III-G (p. 59711)** | Fail-open availability with local blocklist preservation | `evaluate_inline_request()` | [backend/app/services/inline_enforcement.py](file:///d:/8(final project)/project demo/saas-security-monitor/backend/app/services/inline_enforcement.py) | Verified |
 | **Sec. V-F, Table 4** | C1–C6 cumulative ablation configurations | `AblationBenchmarkRunner` | [backend/app/experiments/runner.py](file:///d:/8(final project)/project demo/saas-security-monitor/backend/app/experiments/runner.py) | Verified |
@@ -223,7 +223,20 @@ To verify that the reported performance is robust and not an artifact of random 
 4. **Continuous-Time EWMA as an Engineering Adaptation**:
    - *Paper Equation (3)*: $\text{EWMA}_{t,w} = \lambda_w \cdot r_t + (1 - \lambda_w) \cdot \text{EWMA}_{t-1,w}$ with constant $\lambda_w$.
    - *Discrepancy on Irregular Streams*: In real SaaS traffic where $\Delta t$ fluctuates between 2 seconds (bursts) and hours, applying a static constant $\lambda_w$ on every event inflates the baseline during bursts, blinding the detector.
-   - *Engineering Adaptation*: The system implements continuous-time interval scaling $\alpha_w = 1 - \exp\left(-\lambda_w \cdot \frac{\Delta t}{T_w}\right)$. When $\Delta t \approx T_w$, $\alpha_w \approx 1 - e^{-\lambda_w} \approx \lambda_w$, reducing smoothly to the paper's discrete formulation while preserving baseline integrity during high-frequency bursts.
+   - *Engineering Adaptation*: The system implements continuous-time interval scaling $\alpha_w = 1 - \exp\left(-\lambda_w \cdot \frac{\Delta t}{T_w}\right)$. Note that when $\Delta t = T_w$, $\alpha_w = 1 - e^{-\lambda_w}$, which is **not** equal to $\lambda_w$ (e.g., for $\lambda_{30\text{m}} = 0.5$, $1 - e^{-0.5} \approx 0.3935 \neq 0.5$; first-order similarity $\alpha_w \approx \lambda_w$ holds only for small $\lambda_w \ll 1$, while exact equality requires $\Delta t = -\frac{\ln(1-\lambda_w)}{\lambda_w} T_w$).
+
+### 10-Dataset Generalization Benchmark ($N = 866$ Events Across 10 Scenarios)
+
+Evaluated independently with strict blind input/label separation (`DetectorInputEvent` strips all ground-truth labels before detection) via `scripts/run_ablation_benchmark.py --generalize`:
+
+| Config | Confusion Totals (TP/FP/TN/FN) | Precision (Mean $\pm$ Std) | Recall (Mean $\pm$ Std) | F1 Score (Mean $\pm$ Std) | FPR (Mean $\pm$ Std) | 95% Student-t CI ($F_1$) |
+|:---|:---:|:---:|:---:|:---:|:---:|:---:|
+| **C1** | 254/181/315/116 | $37.2\% \pm 40.8\%$ | $43.8\% \pm 46.5\%$ | $39.6\% \pm 42.3\%$ | $35.2\% \pm 22.3\%$ | $[0.094, 0.699]$ |
+| **C2** | 254/181/315/116 | $37.2\% \pm 40.8\%$ | $43.8\% \pm 46.5\%$ | $39.6\% \pm 42.3\%$ | $35.2\% \pm 22.3\%$ | $[0.094, 0.699]$ |
+| **C3** | 262/181/315/108 | $40.3\% \pm 38.0\%$ | $50.7\% \pm 41.9\%$ | $43.3\% \pm 39.5\%$ | $35.2\% \pm 22.3\%$ | $[0.150, 0.716]$ |
+| **C4** | 290/71/425/80 | $93.5\% \pm 16.7\%$ | $67.7\% \pm 34.1\%$ | $70.9\% \pm 30.1\%$ | $11.2\% \pm 30.5\%$ | $[0.494, 0.925]$ |
+| **C5** | 290/71/425/80 | $93.5\% \pm 16.7\%$ | $67.7\% \pm 34.1\%$ | $70.9\% \pm 30.1\%$ | $11.2\% \pm 30.5\%$ | $[0.494, 0.925]$ |
+| **C6** | 356/73/423/14 | $93.2\% \pm 16.6\%$ | $88.5\% \pm 15.1\%$ | $88.9\% \pm 13.0\%$ | $11.5\% \pm 30.4\%$ | $[0.796, 0.982]$ |
 
 ---
 
@@ -341,9 +354,11 @@ Both production environments were subjected to direct live HTTP probes:
 
 1. **Client TLS CA Installation**:
    - Full TLS decryption in a real enterprise requires deploying the MITM proxy root Certificate Authority (CA) to client operating system or browser trust stores. Without this certificate, browsers will display TLS validation errors.
-2. **Local Vector Storage Persistence vs. Ephemeral Cloud Filesystem**:
-   - In environments without active Pinecone credentials, the system uses a persistent disk-backed JSON vector database (`LocalVectorDatabase`) located at `data/vector_store.json`. Embeddings and document metadata survive local process restarts via atomic writes (verified in `tests/test_vector_persistence.py`).
-   - *Production Limitation*: The current Render deployment runs on an ephemeral container filesystem (`render.yaml` has no mounted persistent disk); true cloud multi-restart persistence requires configuring managed Pinecone (`PINECONE_API_KEY`) or mounting a paid Render disk. Zero raw file content or unredacted PII is ever written to disk, fully preserving privacy guarantees.
+2. **Local Vector Storage Persistence, Atlas Recovery & Pinecone Status**:
+   - Local disk atomic writes (`data/vector_store.json`) persist locally across restarts (`tests/test_vector_persistence.py`, 5 tests passing).
+   - Two-process cold-restart hydration from live MongoDB Atlas (`hydrate_from_mongodb`) was verified on `saas_monitor_test` (`3/3` analyzed files recovered, zero raw content/PII stored). Untouched production `saas_monitor` currently has `0` `files` docs until live cloud sync + offline analysis run.
+   - Render's container filesystem (`render.yaml`) is **ephemeral** (local JSON is NOT persistent across Render restarts).
+   - `PINECONE_API_KEY` is unset and `VectorMetadataService.index_file()` currently contains a stub on its Pinecone branch; Pinecone is **NOT live**.
 3. **OCR Computational Demand**:
    - Tesseract OCR text extraction on multi-page, high-resolution scanned documents is CPU-intensive and best suited for offline background workers rather than synchronous inline blocking paths.
 4. **Third-Party API Mocking in CI**:
@@ -368,8 +383,8 @@ The SaaS Security Monitor successfully bridges the four voids identified in the 
 - Real-time transparent API proxying with pre-forwarding blocking capabilities.
 - Cryptographically verified token identity mapping with zero secret retention.
 - Presidio-based PII detection and deterministic sensitivity scoring ($S = \min(10H + 5M + 1L, 100)$).
-- 8-window adaptive EWMA behavioral modeling ($\tau \in \{30\text{m}, 1\text{h}, 2\text{h}, 8\text{h}, 1\text{d}, 7\text{d}, 30\text{d}, 90\text{d}\}$) with continuous-time interval scaling eliminating benign false alarms ($FPR = 0.0\%$) and achieving $96.8\%$ recall ($F_1 = 98.4\%$).
+- 8-window adaptive EWMA behavioral modeling ($w \in \{30\text{m}, 1\text{h}, 2\text{h}, 8\text{h}, 1\text{d}, 7\text{d}, 30\text{d}, 90\text{d}\}$) with continuous-time interval scaling eliminating benign false alarms ($FPR = 0.0\%$) on the `seed=42` baseline ($F_1 = 98.4\%$) and achieving mean $F_1 = 88.9\% \pm 13.0\%$ (95% CI `[0.796, 0.982]`) across 10 diverse synthetic scenarios.
 - Rolling 5-minute download burst anomaly detection ($>50/5\text{m}$).
 - Centralized SOC visualization and multi-channel incident response (Slack/Jira).
 
-All core requirements are fully implemented, verified across 165 automated regression and integration tests, and validated on live production cloud infrastructure.
+All implemented modules are verified across the full automated pytest suite, standalone `mitmdump` runtime tests, isolated Atlas persistence recovery checks, frontend Vite production build, and live Render/Netlify cloud probes.

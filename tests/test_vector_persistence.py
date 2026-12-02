@@ -226,3 +226,34 @@ async def test_vector_service_hydrate_from_mongodb():
     assert isinstance(similar, list)
 
 
+def test_vector_service_fallback_when_pinecone_unavailable(tmp_path: Path, monkeypatch):
+    """Verify graceful local fallback when PINECONE_API_KEY is unset or Pinecone client fails."""
+    from app.core.config import settings
+
+    # Case 1: Empty / unconfigured API key
+    monkeypatch.setattr(settings, "PINECONE_API_KEY", "")
+    vdb_no_key = LocalVectorDatabase(persistence_path=tmp_path / "no_key.json")
+    svc_no_key = VectorMetadataService(vdb_no_key)
+    assert svc_no_key.is_pinecone_active is False
+    assert svc_no_key.get_status()["provider"] == "local_vector_db"
+    assert svc_no_key.index_file("f1", {"name": "payroll_secret.xlsx", "sensitivity_tier": "HIGH_RISK"}) is True
+    assert svc_no_key.index_file("f2", {"name": "payroll_summary.xlsx", "sensitivity_tier": "SENSITIVE"}) is True
+    assert len(svc_no_key.search_similar("f1")) == 1
+
+    # Case 2: Invalid / unreachable Pinecone API key raises error during init
+    monkeypatch.setattr(settings, "PINECONE_API_KEY", "pcsk_invalid_test_key")
+    import sys
+    fake_pinecone = type(sys)("pinecone")
+    def _broken_client(**kwargs):
+        raise ConnectionError("Pinecone API unreachable")
+    fake_pinecone.Pinecone = _broken_client
+    monkeypatch.setitem(sys.modules, "pinecone", fake_pinecone)
+
+    vdb_err = LocalVectorDatabase(persistence_path=tmp_path / "err_key.json")
+    svc_err = VectorMetadataService(vdb_err)
+    assert svc_err.is_pinecone_active is False
+    assert svc_err.get_status()["provider"] == "local_vector_db"
+    assert svc_err.index_file("f3", {"name": "holiday.pdf", "sensitivity_tier": "SAFE"}) is True
+    assert vdb_err.count() == 1
+
+

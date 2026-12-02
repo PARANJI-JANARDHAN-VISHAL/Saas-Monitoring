@@ -126,7 +126,22 @@ To verify that the reported performance is robust and not an artifact of random 
 4. **Continuous-Time EWMA as an Engineering Adaptation**:
    - *Paper Equation (3)*: $\text{EWMA}_{t,w} = \lambda_w \cdot r_t + (1 - \lambda_w) \cdot \text{EWMA}_{t-1,w}$ with constant $\lambda_w$.
    - *Discrepancy on Irregular Streams*: In real SaaS traffic where $\Delta t$ fluctuates between 2 seconds (bursts) and hours, applying a static constant $\lambda_w$ on every event inflates the baseline during bursts, blinding the detector.
-   - *Engineering Adaptation*: The system implements continuous-time interval scaling $\alpha_w = 1 - \exp\left(-\lambda_w \cdot \frac{\Delta t}{T_w}\right)$. When $\Delta t \approx T_w$, $\alpha_w \approx 1 - e^{-\lambda_w} \approx \lambda_w$, reducing smoothly to the paper's discrete formulation while preserving baseline integrity during high-frequency bursts.
+   - *Engineering Adaptation*: The system implements continuous-time interval scaling $\alpha_w = 1 - \exp\left(-\lambda_w \cdot \frac{\Delta t}{T_w}\right)$. When $\Delta t = T_w$, $\alpha_w = 1 - e^{-\lambda_w}$, which is strictly **less than** $\lambda_w$ (e.g., for $\lambda_{30\text{m}} = 0.5$, $1 - e^{-0.5} \approx 0.3935 \neq 0.5$; first-order similarity $\approx \lambda_w$ holds closely only for small $\lambda_w \ll 1$, such as $\lambda_{90\text{d}} = 0.01 \rightarrow 0.00995$). Exact equality $\alpha_w = \lambda_w$ occurs at $\Delta t = -\frac{\ln(1-\lambda_w)}{\lambda_w} T_w$.
+
+### Independent 10-Dataset Generalization Study (866 Events Across 10 Scenarios)
+
+To go beyond single-dataset jitter, `python scripts/run_ablation_benchmark.py --generalize` evaluates C1–C6 independently across **10 genuinely different deterministic synthetic datasets** (`DS01–DS10`, total $N = 866$ events) with strict blind input/label separation (`DetectorInputEvent` excludes all ground-truth labels):
+
+| Config | Confusion Totals (TP / FP / TN / FN) | Precision (Mean $\pm$ Std) | Recall (Mean $\pm$ Std) | F1 Score (Mean $\pm$ Std) | Accuracy (Mean $\pm$ Std) | FPR (Mean $\pm$ Std) | 95% Student-t CI ($F_1$) |
+|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **C1** | 254 / 181 / 315 / 116 | $37.2\% \pm 40.8\%$ | $43.8\% \pm 46.5\%$ | $39.6\% \pm 42.3\%$ | $57.5\% \pm 22.8\%$ | $35.2\% \pm 22.3\%$ | $[0.094, 0.699]$ |
+| **C2** | 254 / 181 / 315 / 116 | $37.2\% \pm 40.8\%$ | $43.8\% \pm 46.5\%$ | $39.6\% \pm 42.3\%$ | $57.5\% \pm 22.8\%$ | $35.2\% \pm 22.3\%$ | $[0.094, 0.699]$ |
+| **C3** | 262 / 181 / 315 / 108 | $40.3\% \pm 38.0\%$ | $50.7\% \pm 41.9\%$ | $43.3\% \pm 39.5\%$ | $60.7\% \pm 22.1\%$ | $35.2\% \pm 22.3\%$ | $[0.150, 0.716]$ |
+| **C4** | 290 / 71 / 425 / 80 | $93.5\% \pm 16.7\%$ | $67.7\% \pm 34.1\%$ | $70.9\% \pm 30.1\%$ | $82.9\% \pm 22.1\%$ | $11.2\% \pm 30.5\%$ | $[0.494, 0.925]$ |
+| **C5** | 290 / 71 / 425 / 80 | $93.5\% \pm 16.7\%$ | $67.7\% \pm 34.1\%$ | $70.9\% \pm 30.1\%$ | $82.9\% \pm 22.1\%$ | $11.2\% \pm 30.5\%$ | $[0.494, 0.925]$ |
+| **C6** | 356 / 73 / 423 / 14 | $93.2\% \pm 16.6\%$ | $88.5\% \pm 15.1\%$ | $88.9\% \pm 13.0\%$ | $90.4\% \pm 15.1\%$ | $11.5\% \pm 30.4\%$ | $[0.796, 0.982]$ |
+
+*Key Generalization Finding*: Across diverse workloads (`DS05` rapid benign ETL polling every 3m from cold-start $1.0/\text{hr}$, `DS03` 50/50 OneDrive/Drive split, `DS04` low-and-slow PII theft), variance is naturally non-zero, cross-platform coverage (C6) elevates mean recall from $67.7\%$ to $88.5\%$, and EWMA cuts mean FPR from $35.2\%$ to $11.5\%$ (while highlighting cold-start rapid benign ETL polling as an honest boundary limitation).
 
 ### Key Experimental Findings & Algorithmic Analysis
 

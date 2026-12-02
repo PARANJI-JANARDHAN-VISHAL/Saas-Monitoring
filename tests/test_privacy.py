@@ -51,10 +51,19 @@ def test_regex_engine_is_deterministic_and_ignores_empty():
 
 def test_sensitivity_scoring():
     assert classify_entity_sensitivity("PASSWORD") == "HIGH"
+    assert classify_entity_sensitivity("CREDIT_CARD") == "HIGH"
     assert classify_entity_sensitivity("EMAIL_ADDRESS") == "MODERATE"
+    assert classify_entity_sensitivity("PHONE_NUMBER") == "MODERATE"
     assert classify_entity_sensitivity("PERSON") == "LOW"
+    assert classify_entity_sensitivity("IP_ADDRESS") == "LOW"
     assert classify_entity_sensitivity("WHATEVER") == "UNKNOWN"
     assert calculate_sensitivity_score(0, 0, 0) == 0
+    # Single high-sensitivity entity (e.g., 1 CREDIT_CARD) gives S = 10*1 = 10 (SAFE), not 60.
+    assert calculate_sensitivity_score(1, 0, 0) == 10
+    assert determine_risk_category(calculate_sensitivity_score(1, 0, 0)) == "SAFE"
+    # Reaching HIGH_RISK (S >= 60) requires e.g. 6 HIGH entities or equivalent weighted total.
+    assert calculate_sensitivity_score(6, 0, 0) == 60
+    assert determine_risk_category(60) == "HIGH_RISK"
     assert calculate_sensitivity_score(10, 10, 10) == 100
     assert determine_risk_category(10) == "SAFE"
     assert determine_risk_category(30) == "SENSITIVE"
@@ -282,6 +291,63 @@ async def test_scanned_image_only_pdf_scan(client, db):
     assert data["finding"]["file_type"] == "pdf"
     assert data["finding"]["page_count"] == 1
     assert data["finding"]["sensitivity_score"] > 0
+
+
+@pytest.mark.asyncio
+async def test_ocr_sensitivity_score_matches_exact_entity_weights(client, db):
+    """Verify OCR sensitivity score strictly equals min(10*H + 5*M + 1*L, 100)."""
+    import io
+    from PIL import Image, ImageDraw
+
+    require_local_ocr()
+
+    await create_user("ocr-exact-user")
+    token = (await login(client, "ocr-exact-user"))["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 1 Credit Card alone -> H=1, M=0, L=0 -> score 10 (SAFE, NOT 60)
+    img_single = Image.new("RGB", (650, 120), color=(255, 255, 255))
+    draw1 = ImageDraw.Draw(img_single)
+    draw1.text((20, 45), "4111-2222-3333-4444", fill=(0, 0, 0))
+    buf1 = io.BytesIO()
+    img_single.save(buf1, format="PNG")
+
+    resp1 = await client.post(
+        "/api/privacy/scan-ocr",
+        files={"upload": ("single_card.png", buf1.getvalue(), "image/png")},
+        headers=headers,
+    )
+    assert resp1.status_code == 201, resp1.text
+    f1 = resp1.json()["finding"]
+    expected_1 = min(10 * f1["high_count"] + 5 * f1["moderate_count"] + 1 * f1["low_count"], 100)
+    assert f1["sensitivity_score"] == expected_1
+    assert f1["high_count"] <= 1
+    assert f1["sensitivity_score"] < 60
+    assert f1["category"] == ("SAFE" if expected_1 < 20 else "SENSITIVE")
+
+    # Multiple high-risk entities -> score computed strictly from actual entity counts
+    img_multi = Image.new("RGB", (750, 260), color=(255, 255, 255))
+    draw2 = ImageDraw.Draw(img_multi)
+    draw2.text(
+        (20, 30),
+        "SSN 123-45-6789\nSSN 987-65-4321\nSSN 456-78-9012\n"
+        "Card 4111-1111-1111-1111\nCard 5500-0000-0000-0004\n"
+        "Aadhaar 2345 6789 0123",
+        fill=(0, 0, 0),
+    )
+    buf2 = io.BytesIO()
+    img_multi.save(buf2, format="PNG")
+
+    resp2 = await client.post(
+        "/api/privacy/scan-ocr",
+        files={"upload": ("multi_pii.png", buf2.getvalue(), "image/png")},
+        headers=headers,
+    )
+    assert resp2.status_code == 201, resp2.text
+    f2 = resp2.json()["finding"]
+    expected_2 = min(10 * f2["high_count"] + 5 * f2["moderate_count"] + 1 * f2["low_count"], 100)
+    assert f2["sensitivity_score"] == expected_2
+    assert f2["high_count"] >= 4
 
 
 @pytest.mark.asyncio

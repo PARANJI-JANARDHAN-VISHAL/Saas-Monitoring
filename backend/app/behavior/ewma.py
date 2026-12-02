@@ -28,7 +28,16 @@ WINDOW_SECONDS = {
 
 
 def get_effective_lambda(window: str, delta_t_sec: float) -> float:
-    """Computes time-interval-adjusted smoothing factor alpha = 1 - exp(-lambda * delta_t / T_w)."""
+    """Computes continuous-time interval-adjusted smoothing factor:
+
+        alpha_w = 1 - exp(-lambda_w * delta_t / T_w)
+
+    This is an engineering adaptation of the paper's discrete update rule
+    (Eq. 3: EWMA_t = lambda_w * r_t + (1 - lambda_w) * EWMA_{t-1}) so irregular
+    high-frequency bursts (delta_t << T_w) do not prematurely overwrite historical
+    baselines. Note: when delta_t == T_w, alpha_w = 1 - exp(-lambda_w), which
+    is strictly less than lambda_w (approximating lambda_w only for small lambda_w).
+    """
     nominal_lambda = LAMBDA_CONFIG.get(window, 0.4)
     win_sec = WINDOW_SECONDS.get(window, 3600.0)
     ratio = max(0.0, float(delta_t_sec)) / win_sec

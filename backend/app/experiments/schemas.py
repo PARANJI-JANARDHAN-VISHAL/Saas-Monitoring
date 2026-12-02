@@ -92,3 +92,53 @@ class BenchmarkReport(BaseModel):
     random_seed: int
     results: List[ExperimentResult]
     comparison_table: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class AggregateConfigStats(BaseModel):
+    """Cross-dataset aggregated confusion matrix and summary statistics (mean, std, 95% CI)."""
+    config_id: ConfigurationId
+    config_name: str
+    modules_active: str
+    datasets_evaluated: int
+    total_events: int
+    total_tp: int
+    total_fp: int
+    total_tn: int
+    total_fn: int
+
+    precision_mean: float
+    precision_std: float
+    precision_ci95_low: float
+    precision_ci95_high: float
+
+    recall_mean: float
+    recall_std: float
+    recall_ci95_low: float
+    recall_ci95_high: float
+
+    f1_mean: float
+    f1_std: float
+    f1_ci95_low: float
+    f1_ci95_high: float
+
+    accuracy_mean: float
+    accuracy_std: float
+    accuracy_ci95_low: float
+    accuracy_ci95_high: float
+
+    fpr_mean: float
+    fpr_std: float
+    fpr_ci95_low: float
+    fpr_ci95_high: float
+
+
+class GeneralizationBenchmarkReport(BaseModel):
+    """Independent C1-C6 benchmark evaluation across N genuinely distinct datasets."""
+    benchmark_id: str
+    timestamp: str
+    num_datasets: int
+    total_events_across_datasets: int
+    dataset_summaries: List[Dict[str, Any]] = Field(default_factory=list)
+    per_dataset_reports: List[BenchmarkReport] = Field(default_factory=list)
+    aggregated_stats: List[AggregateConfigStats] = Field(default_factory=list)
+    comparison_table: List[Dict[str, Any]] = Field(default_factory=list)
