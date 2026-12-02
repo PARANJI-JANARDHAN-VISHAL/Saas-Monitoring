@@ -522,19 +522,21 @@ and a local OAuth flow; no credentials are committed.
 
 ## Optional integrations
 
-Configured entirely through environment variables:
+Configured exclusively through runtime environment variables (`.env` locally or Render Environment / Secret Files in production — **never commit real credentials or key files to Git**):
 
-| Variable | Purpose |
-| --- | --- |
-| `SLACK_WEBHOOK_URL` | HTTPS Slack incoming webhook |
-| `JIRA_API_URL` | HTTPS Jira REST endpoint |
-| `JIRA_AUTH_TOKEN` | Jira bearer token |
-| `JIRA_PROJECT_KEY` | Jira project key (default `SEC`) |
-| `JIRA_ISSUE_TYPE` | Jira issue type (default `Incident`) |
+| Integration | Required / Optional Variables | Missing-Credential Status |
+| --- | --- | --- |
+| **Pinecone** | `PINECONE_API_KEY`, `PINECONE_INDEX` (default `saas-metadata-index`), `LOCAL_VECTOR_STORE_PATH` | `pinecone_configured: false`, falls back to local TF/dense index + MongoDB hydration |
+| **Google Drive** | `GOOGLE_APPLICATION_CREDENTIALS` (path to service-account JSON mounted at `/etc/secrets/...` on Render or `credentials/` locally), `GOOGLE_DRIVE_FOLDER_ID` | `configured: false` / `status: "not_configured"` |
+| **Microsoft Graph / OneDrive / SharePoint** | `ONEDRIVE_TENANT_ID`, `ONEDRIVE_CLIENT_ID`, `ONEDRIVE_CLIENT_SECRET`, `ONEDRIVE_DRIVE_ID` | `state: "NOT CONFIGURED"` / `status: "not_configured"` |
+| **Slack Webhook** | `SLACK_WEBHOOK_URL` (must be `https://...`) | `state: "NOT CONFIGURED"` / `skipped_not_configured` |
+| **Jira REST API** | `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` (or `JIRA_API_URL` / `JIRA_AUTH_TOKEN`), `JIRA_PROJECT_KEY`, `JIRA_ISSUE_TYPE` | `state: "NOT CONFIGURED"` / `skipped_not_configured` |
 
-If they are unset, the result is `skipped_not_configured`. Non-HTTPS URLs are
-rejected as `skipped_insecure_url`. HTTP failures are reported as `failed`.
-Nothing is claimed as delivered unless the remote endpoint accepted it.
+Non-HTTPS webhook/Jira URLs are rejected (`skipped_insecure_url`), and failed HTTP deliveries report `failed` rather than faking delivery.
+
+See also:
+- [docs/paper_compliance_matrix.md](docs/paper_compliance_matrix.md) — requirement traceability and external prerequisite matrix
+- [docs/usability_evaluation_protocol.md](docs/usability_evaluation_protocol.md) — reproducible IEEE Table 3 operator usability study protocol (human-subject testing externally pending)
 
 ---
 

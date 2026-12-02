@@ -57,9 +57,28 @@ services:
         value: 90
       - key: AUDIT_RETENTION_DAYS
         value: 365
-      # Optional integrations. Leave unset to keep them disabled; the system
-      # reports skipped_not_configured instead of pretending to deliver.
+      # Optional external integrations. Leave unset to keep them disabled; the system
+      # reports not_configured / skipped_not_configured instead of pretending to deliver.
+      # Never commit real API keys, webhooks, or client secrets to this file.
+      # - key: PINECONE_API_KEY
+      #   sync: false
+      # - key: PINECONE_INDEX
+      #   value: saas-metadata-index
+      # - key: ONEDRIVE_TENANT_ID
+      #   sync: false
+      # - key: ONEDRIVE_CLIENT_ID
+      #   sync: false
+      # - key: ONEDRIVE_CLIENT_SECRET
+      #   sync: false
+      # - key: ONEDRIVE_DRIVE_ID
+      #   sync: false
       # - key: SLACK_WEBHOOK_URL
+      #   sync: false
+      # - key: JIRA_BASE_URL
+      #   sync: false
+      # - key: JIRA_EMAIL
+      #   sync: false
+      # - key: JIRA_API_TOKEN
       #   sync: false
       # - key: JIRA_API_URL
       #   sync: false
