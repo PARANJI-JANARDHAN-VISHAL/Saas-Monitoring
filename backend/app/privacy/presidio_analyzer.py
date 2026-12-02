@@ -150,19 +150,22 @@ class PresidioAnalyzerEngine:
             for item in raw
             if item.entity_type == "PHONE_NUMBER" and text[int(item.start):int(item.start) + 1] == "+"
         ]
-        results = [
-            PIIEntity(
-                entity_type=item.entity_type,
-                start=int(item.start),
-                end=int(item.end),
-                score=float(getattr(item, "score", 0.5)),
+        results = []
+        for item in raw:
+            start, end = int(item.start), int(item.end)
+            if item.entity_type == "UK_NHS" and any(ps < start and end <= pe for ps, pe in phone_plus_spans):
+                continue
+            # ISO/IEC 7812 payment cards are 13-19 digits; 12-digit strings (e.g., Aadhaar) must not be hijacked as CREDIT_CARD
+            if item.entity_type == "CREDIT_CARD" and sum(ch.isdigit() for ch in text[start:end]) < 13:
+                continue
+            results.append(
+                PIIEntity(
+                    entity_type=item.entity_type,
+                    start=start,
+                    end=end,
+                    score=float(getattr(item, "score", 0.5)),
+                )
             )
-            for item in raw
-            if not (
-                item.entity_type == "UK_NHS"
-                and any(ps < int(item.start) and int(item.end) <= pe for ps, pe in phone_plus_spans)
-            )
-        ]
         return _deduplicate(results)
 
 

@@ -32,6 +32,8 @@ class PrivacyFindingModel(BaseModel):
 
     sensitivity_score: int = 0
     category: str = "SAFE"
+    critical_credentials_detected: bool = False
+    policy_action: str = "ALLOW"
     engine: str = "regex"
     source: str = "manual_text"
     ocr_engine: Optional[str] = None

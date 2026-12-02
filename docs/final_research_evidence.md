@@ -242,14 +242,14 @@ Evaluated independently with strict blind input/label separation (`DetectorInput
 
 ## 7. Automated Test Evidence
 
-The automated test harness comprises **295 test cases across all 33 test suites** executed under `pytest 7.4.2` / `Python 3.12.14`, **all 295 passing (0 failed, 0 skipped)** in 82.18s:
+The automated test harness comprises **298 test cases across all 33 test suites** executed under `pytest 7.4.2` / `Python 3.12.14`, **all 298 passing (0 failed, 0 skipped)** in 81.35s:
 
-- `tests/test_vector_persistence.py` (6 passed): Local atomic persistence, corrupt JSON recovery, MongoDB hydration, and full mocked Pinecone SDK lifecycle (`describe_index` dimension/metric check, 128-dim L2-normalized `upsert`, `update`, filtered `query`, `delete`, retries, and local fallback).
-- `tests/test_pii_evaluation.py` (3 passed) & `tests/test_privacy.py` (15 passed): Fixed `single_card.png` OCR (`4111-2222-3333-4444` -> `CREDIT_CARD`, $H=1 \implies S=10$ `SAFE`) and blind 10-sample evaluation across all 9 entities (`Presidio` micro `F1 = 0.973`, `FNR = 0.0`).
+- `tests/test_vector_persistence.py` (7 passed): Local atomic persistence, corrupt JSON recovery, MongoDB hydration after container restart, installed `pinecone 10.3.0` SDK verification, and full mocked Pinecone lifecycle (`describe_index` dimension/metric check, 128-dim L2-normalized `upsert`, `update`, filtered `query`, `delete`, retries, fallback).
+- `tests/test_pii_evaluation.py` (4 passed) & `tests/test_privacy.py` (15 passed): Fixed `single_card.png` OCR (`4111-2222-3333-4444` -> `CREDIT_CARD`, $H=1 \implies S=10$ `SAFE` with `BLOCK_CRITICAL_CREDENTIAL` policy override) and expanded 50-document blind corpus across all 9 entities (`Presidio` micro `Precision = 0.9512`, `Recall = 0.9630`, `F1 = 0.9571`, `Accuracy = 0.9844`, `FNR = 0.0370`; `PERSON` NER `F1 = 0.7586`).
 - `tests/test_ablation_benchmark.py` (13 passed) & `tests/test_behavior.py` (12 passed): `seed=42` baseline ($F_1 = 98.4\%$) preserved; across `DS01–DS10` ($N=866$), C6 achieves mean `F1 = 93.2% ± 10.1%` (95% CI `[0.860, 1.000]`) with `0.0%` FPR.
 - `tests/test_offline_content_pipeline.py` (12 passed) & `tests/test_onedrive.py` (12 passed): Incremental scanning, scheduled background loop (`periodic_offline_scheduler`), failed-job retry (`/api/files/analyze-offline/retry-failed`), Graph `/permissions` external recipient parsing, and `offline_baselines` + `behavior_profiles` reuse.
 - `tests/test_relationships.py` (6 passed): Created-by, owner, collaborators, external recipients, permission escalation/revocation history, cycle-free BFS sharing lineage, and cross-cloud attribution.
-- `tests/test_security.py` (10 passed): RFC 6238 TOTP MFA enrollment, `X-MFA-Code` enforcement on `/api/system/proxy-config`, SHA-256 hash-chained `record_audit`, and tamper detection via `/api/system/audit-logs/verify`.
+- `tests/test_security.py` (11 passed): RFC 6238 TOTP MFA enrollment, `X-MFA-Code` enforcement on `/api/system/proxy-config`, concurrency-safe SHA-256 hash-chained `record_audit`, and tamper/deletion/reordering/restart verification via `/api/system/audit-logs/verify`.
 - `tests/test_proxy.py` (15 passed) & `tests/test_proxy_enforcement.py` (19 passed): Selective SNI bypass (`tls_clienthello`), dual-leg TLS/PFS telemetry (`TLSv1.3` `TLS_AES_256_GCM_SHA384`), and live `DumpMaster` pre-upstream HTTP 403 blocking.
 - `tests/test_dashboard.py` (7 passed): Live DB SaaS platform, action, user ranking, observed IP/geo, blocked-user, and Slack/Jira dashboard aggregates.
 
@@ -323,8 +323,8 @@ Both production environments were subjected to direct live HTTP probes:
 1. **Client TLS CA Installation**:
    - Full TLS decryption in a real enterprise requires deploying the MITM proxy root Certificate Authority (CA) to client operating system or browser trust stores. Without this certificate, browsers will display TLS validation errors.
 2. **Local Vector Storage, MongoDB Hydration & Pinecone Status**:
-   - Local disk atomic writes (`data/vector_store.json`) persist across local restarts (`tests/test_vector_persistence.py`, 6 tests passing) alongside `hydrate_from_mongodb` startup recovery.
-   - `VectorMetadataService` implements real Pinecone operations (128-dim L2-normalized embeddings, index dimension/metric check, `upsert`, `update`, filtered `query`, `fetch`, `delete`, retry/fallback) verified with mocked Pinecone tests; live Pinecone cloud verification remains pending because `PINECONE_API_KEY` and `pinecone` SDK are unconfigured/absent here.
+   - Local disk atomic writes (`data/vector_store.json`) persist across local restarts (`tests/test_vector_persistence.py`, 7 tests passing) alongside `hydrate_from_mongodb` startup recovery.
+   - `pinecone 10.3.0` SDK is installed and listed in `backend/requirements.txt`; `VectorMetadataService` implements real Pinecone operations (128-dim L2-normalized embeddings, index dimension/metric check, `upsert`, `update`, filtered `query`, `fetch`, `delete`, retry/fallback) verified with real SDK signatures and mocked index clients, while live Pinecone API execution awaits an authorized `PINECONE_API_KEY`.
    - Render container disks remain ephemeral and production `saas_monitor` holds `0` `files` docs while live Drive/OneDrive credentials are unconfigured.
 3. **Human-Subject Usability Study**:
    - A reproducible Table 3 usability study protocol is documented in `docs/usability_evaluation_protocol.md`; live human-subject participant testing has not yet been conducted (no fabricated participant metrics).

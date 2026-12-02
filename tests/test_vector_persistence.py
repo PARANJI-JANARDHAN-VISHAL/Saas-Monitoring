@@ -377,3 +377,52 @@ def test_pinecone_real_operations_and_retry_fallback(tmp_path: Path, monkeypatch
     assert "1536" in (svc_bad_dim.get_status()["last_error"] or "")
 
 
+@pytest.mark.asyncio
+async def test_pinecone_installed_sdk_and_mongodb_recovery_after_outage(db, tmp_path: Path, monkeypatch):
+    """Verify real installed pinecone package API shape and MongoDB hydration recovery after container restart."""
+    import pinecone
+    from app.core.config import settings
+
+    # Verify real installed Pinecone SDK constructs Index without external credentials
+    client_cls = getattr(pinecone, "Pinecone", None)
+    assert callable(client_cls)
+    real_pc = client_cls(api_key="dummy-local-validation")
+    real_idx = real_pc.Index(host="https://example.pinecone.io")
+    for op in ("upsert", "query", "update", "fetch", "delete"):
+        assert callable(getattr(real_idx, op))
+
+    # Populate MongoDB files collection as durable source of truth
+    await db.files.insert_many([
+        {
+            "file_id": "rec_m1",
+            "name": "executive_payroll_q4.xlsx",
+            "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "sensitivity_tier": "HIGH_RISK",
+            "sensitivity_score": 85,
+            "sharing_scope": "external",
+            "analysis_status": "COMPLETED",
+            "available": True,
+        },
+        {
+            "file_id": "rec_m2",
+            "name": "payroll_bonuses_q3.xlsx",
+            "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "sensitivity_tier": "SENSITIVE",
+            "sensitivity_score": 45,
+            "sharing_scope": "internal",
+            "analysis_status": "COMPLETED",
+            "available": True,
+        },
+    ])
+
+    # Simulate cold container restart with Pinecone unavailable -> MongoDB fallback restores similarity search
+    monkeypatch.setattr(settings, "PINECONE_API_KEY", "")
+    recovered_svc = VectorMetadataService(LocalVectorDatabase(persistence_path=tmp_path / "ephemeral_empty.json"))
+    assert recovered_svc.local.count() == 0
+    hydrated = await recovered_svc.hydrate_from_mongodb(db)
+    assert hydrated == 2
+    matches = recovered_svc.search_similar("rec_m1", top_k=2)
+    assert len(matches) == 1
+    assert matches[0]["file_id"] == "rec_m2"
+
+

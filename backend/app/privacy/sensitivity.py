@@ -61,3 +61,34 @@ def determine_risk_category(score: int) -> str:
         return "SENSITIVE"
     else:
         return "HIGH_RISK"
+
+
+CRITICAL_CREDENTIAL_ENTITIES = frozenset(HIGH_SENSITIVITY_ENTITIES)
+
+
+def has_critical_credentials(entity_types: list[str] | set[str] | tuple[str, ...]) -> bool:
+    """Return True if any critical credential identifier (HIGH sensitivity) is present."""
+    return any(str(ent).upper() in CRITICAL_CREDENTIAL_ENTITIES for ent in entity_types)
+
+
+def evaluate_sensitivity_policy(score: int, entity_types: list[str] | set[str] | tuple[str, ...]) -> dict[str, object]:
+    """Combine numeric IEEE Eq. (1) tiering with Section III-D(3) critical-credential blocking.
+
+    Preserves ``S = min(10H + 5M + 1L, 100)`` and strict numeric category thresholds
+    while ensuring even a single leaked critical credential (e.g. 1 CREDIT_CARD with S=10)
+    surfaces ``critical_credentials_detected=True`` and ``policy_action="BLOCK_CRITICAL_CREDENTIAL"``.
+    """
+    category = determine_risk_category(score)
+    critical = has_critical_credentials(entity_types)
+    if score >= 60 or critical:
+        policy_action = "BLOCK_CRITICAL_CREDENTIAL" if (critical and score < 60) else "BLOCK_HIGH_RISK"
+    elif score >= 20:
+        policy_action = "ALERT"
+    else:
+        policy_action = "ALLOW"
+    return {
+        "sensitivity_score": score,
+        "category": category,
+        "critical_credentials_detected": critical,
+        "policy_action": policy_action,
+    }

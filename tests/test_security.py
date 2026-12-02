@@ -149,3 +149,49 @@ async def test_totp_mfa_enrollment_proxy_config_enforcement_and_audit_hash_chain
     assert verify_bad.status_code == 200
     assert verify_bad.json()["verified"] is False
     assert len(verify_bad.json()["tampered_entries"]) >= 1
+
+
+@pytest.mark.asyncio
+async def test_audit_chain_concurrent_writes_deletion_reordering_and_restart_continuity(db):
+    """Verify hash chain concurrency lock, middle/genesis deletion, timestamp reordering, and restart continuity."""
+    import asyncio
+    from datetime import timedelta
+    from app.services.audit import record_audit, verify_audit_chain
+
+    # 1. Concurrent writes preserve strict sequential seq=1..12 with zero hash breaks
+    await asyncio.gather(*[
+        record_audit(db, f"actor-{i}", "ADMIN", f"concurrent.action.{i}", "policy", f"p-{i}", "success")
+        for i in range(12)
+    ])
+    docs = await db.audit_logs.find({"seq": {"$exists": True}}).sort("seq", 1).to_list(length=50)
+    assert [d["seq"] for d in docs] == list(range(1, 13))
+    clean = await verify_audit_chain(db)
+    assert clean["verified"] is True
+    assert clean["checked_entries"] == 12
+
+    # 2. Simulated restart (re-check against fresh verify call on persisted DB) continues cleanly
+    await record_audit(db, "actor-after-restart", "ADMIN", "post_restart.action", "policy", "p-13", "success")
+    post_restart = await verify_audit_chain(db)
+    assert post_restart["verified"] is True
+    assert post_restart["checked_entries"] == 13
+
+    # 3. Reordering detection (swap timestamp of seq=4 behind seq=3)
+    d3 = await db.audit_logs.find_one({"seq": 3})
+    d4 = await db.audit_logs.find_one({"seq": 4})
+    await db.audit_logs.update_one({"seq": 4}, {"$set": {"timestamp": d3["timestamp"] - timedelta(seconds=5)}})
+    reordered = await verify_audit_chain(db)
+    assert reordered["verified"] is False
+    # Restore timestamp & hash state cleanly via re-check after middle deletion test
+    await db.audit_logs.update_one({"seq": 4}, {"$set": {"timestamp": d4["timestamp"]}})
+
+    # 4. Middle deletion detection (delete seq=6)
+    await db.audit_logs.delete_one({"seq": 6})
+    mid_deleted = await verify_audit_chain(db)
+    assert mid_deleted["verified"] is False
+    assert any(t["reason"] in ("missing_sequence_entry_deleted", "prev_hash_mismatch") for t in mid_deleted["tampered_entries"])
+
+    # 5. Genesis deletion detection (delete seq=1)
+    await db.audit_logs.delete_one({"seq": 1})
+    gen_deleted = await verify_audit_chain(db)
+    assert gen_deleted["verified"] is False
+    assert any(t["reason"] == "genesis_deleted_or_invalid_prefix" for t in gen_deleted["tampered_entries"])

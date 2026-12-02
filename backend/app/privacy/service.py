@@ -8,6 +8,7 @@ from app.privacy.sensitivity import (
     calculate_sensitivity_score,
     classify_entity_sensitivity,
     determine_risk_category,
+    evaluate_sensitivity_policy,
 )
 
 
@@ -58,6 +59,7 @@ async def analyze_text(
         )
 
     score = calculate_sensitivity_score(high_count, moderate_count, low_count)
+    policy = evaluate_sensitivity_policy(score, list(entity_counts.keys()))
     finding = PrivacyFindingModel(
         file_id=request.file_id,
         event_id=request.event_id,
@@ -67,7 +69,9 @@ async def analyze_text(
         moderate_count=moderate_count,
         low_count=low_count,
         sensitivity_score=score,
-        category=determine_risk_category(score),
+        category=str(policy["category"]),
+        critical_credentials_detected=bool(policy["critical_credentials_detected"]),
+        policy_action=str(policy["policy_action"]),
         engine=get_engine_name(),
         source=source,
         ocr_engine=ocr_engine,
