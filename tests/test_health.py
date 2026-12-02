@@ -16,6 +16,10 @@ async def test_health_is_public_and_does_not_leak_configuration(client):
     assert body["privacy"]["engine"] in {"presidio", "regex", "unavailable"}
     assert body["privacy"]["status"] in {"presidio", "regex", "regex_fallback", "unavailable"}
     assert isinstance(body["privacy"]["available"], bool)
+    assert isinstance(body["privacy"]["presidio_installed"], bool)
+    assert isinstance(body["privacy"]["spacy_installed"], bool)
+    assert isinstance(body["privacy"]["spacy_model_installed"], bool)
+    assert body["privacy"]["configured"] in {"auto", "presidio", "regex"}
     assert body["ocr"]["engine"] == "tesseract"
     assert isinstance(body["ocr"]["available"], bool)
     text = response.text.lower()

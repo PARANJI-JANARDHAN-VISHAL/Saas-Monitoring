@@ -34,6 +34,17 @@ async def health_check():
             "engine": pii_status.get("active") or "unavailable",
             "status": pii_status.get("status"),
             "available": bool(pii_status.get("available")),
+            "configured": pii_status.get("configured"),
+            # Dependency-presence flags help distinguish a missing install from a
+            # runtime model-load failure without exposing paths or exception text.
+            "presidio_installed": bool(pii_status.get("presidio_installed")),
+            "spacy_installed": bool(pii_status.get("spacy_installed")),
+            "spacy_model_installed": bool(pii_status.get("spacy_model_installed")),
+            "fallback_reason_type": (
+                str(pii_status.get("fallback_reason")).split(":", 1)[0]
+                if pii_status.get("fallback_reason")
+                else None
+            ),
         },
         "ocr": {
             "engine": ocr_status.get("engine", "tesseract"),
