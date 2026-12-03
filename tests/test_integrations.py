@@ -448,3 +448,60 @@ async def test_manual_alert_and_incident_api_dispatch(client, db, monkeypatch):
     assert inc_data["jira_issue_key"] == "SEC-900"
     assert inc_data["jira_issue_url"] == "https://jira.example/browse/SEC-900"
 
+
+def test_jira_test_isolation_clears_settings():
+    from app.core.config import settings
+
+    assert settings.JIRA_BASE_URL == ""
+    assert settings.JIRA_EMAIL == ""
+    assert settings.JIRA_API_TOKEN == ""
+    assert settings.JIRA_API_URL == ""
+    assert settings.JIRA_AUTH_TOKEN == ""
+
+
+@pytest.mark.asyncio
+async def test_jira_probe_endpoint_enforces_admin_and_mfa(client, db, monkeypatch):
+    from app.core.mfa import compute_totp
+    from conftest import create_user, login
+
+    await create_user("jira-admin", role="ADMIN")
+    await create_user("jira-user", role="USER")
+    admin_headers = {"Authorization": f"Bearer {(await login(client, 'jira-admin'))['access_token']}"}
+    user_headers = {"Authorization": f"Bearer {(await login(client, 'jira-user'))['access_token']}"}
+
+    # Non-admin denied
+    r_user = await client.post("/api/system/integrations/jira/test", headers=user_headers)
+    assert r_user.status_code == 403
+
+    # Enroll admin MFA
+    setup_resp = await client.post("/api/auth/mfa/setup", headers=admin_headers)
+    assert setup_resp.status_code == 200
+    secret = setup_resp.json()["secret"]
+    enable_resp = await client.post(
+        "/api/auth/mfa/enable",
+        json={"code": compute_totp(secret)},
+        headers=admin_headers,
+    )
+    assert enable_resp.status_code == 200
+
+    # Admin with MFA enabled is challenged when X-MFA-Code is omitted
+    r_no_mfa = await client.post("/api/system/integrations/jira/test", headers=admin_headers)
+    assert r_no_mfa.status_code == 403
+
+    # Admin with valid X-MFA-Code succeeds (mocked Jira probe)
+    monkeypatch.setenv("JIRA_BASE_URL", "https://jira.example")
+    monkeypatch.setenv("JIRA_EMAIL", "admin@example.com")
+    monkeypatch.setenv("JIRA_API_TOKEN", "token")
+    response = Mock()
+    response.raise_for_status = Mock()
+    get = Mock(return_value=response)
+    monkeypatch.setattr(jira_service.requests, "get", get)
+
+    r_ok = await client.post(
+        "/api/system/integrations/jira/test",
+        headers={**admin_headers, "X-MFA-Code": compute_totp(secret)},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["status"] == "connected"
+    assert r_ok.json()["verified"] is True
+

@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     ONEDRIVE_CLIENT_ID: str = ""
     ONEDRIVE_CLIENT_SECRET: str = ""
     ONEDRIVE_DRIVE_ID: str = ""
+    ONEDRIVE_SITE_ID: str = ""
 
     # PII engine selection: auto | presidio | regex
     PII_ENGINE: str = "auto"
@@ -50,6 +51,10 @@ class Settings(BaseSettings):
     # Vector metadata database (Pinecone integration with persistent local fallback)
     PINECONE_API_KEY: str = ""
     PINECONE_INDEX: str = "saas-metadata-index"
+    PINECONE_CLOUD: str = "aws"
+    PINECONE_REGION: str = "us-east-1"
+    PINECONE_NAMESPACE: str = "saas-metadata"
+    PINECONE_AUTO_CREATE_INDEX: bool = True
     LOCAL_VECTOR_STORE_PATH: str = "data/vector_store.json"
 
     # Local OCR upload limits. Tesseract and Python OCR packages are optional.

@@ -426,3 +426,223 @@ async def test_pinecone_installed_sdk_and_mongodb_recovery_after_outage(db, tmp_
     assert matches[0]["file_id"] == "rec_m2"
 
 
+def test_pinecone_auto_create_metadata_preservation_and_reconnection(tmp_path: Path, monkeypatch):
+    """Verify serverless auto-create, source/relationship metadata preservation, filtering, secret scrubbing, and reconnection."""
+    import sys
+    from app.core.config import settings
+    from app.metadata.vector import PINECONE_EMBEDDING_DIM
+
+    created_indexes = []
+    vectors_store = {}
+    state = {"has_index": False, "init_fail": False, "query_fail": False}
+
+    class _ServerlessSpec:
+        def __init__(self, cloud, region):
+            self.cloud = cloud
+            self.region = region
+
+    class _ManagedIndex:
+        def upsert(self, vectors, namespace=None):
+            for item in vectors:
+                vectors_store[item["id"]] = {
+                    "values": list(item["values"]),
+                    "metadata": dict(item.get("metadata") or {}),
+                    "namespace": namespace,
+                }
+
+        def fetch(self, ids, namespace=None):
+            return {"vectors": {i: vectors_store[i] for i in ids if i in vectors_store}}
+
+        def query(self, vector, top_k=5, include_metadata=True, filter=None, namespace=None):
+            if state["query_fail"]:
+                raise RuntimeError("transient connection drop pcsk_secret_token_leaked")
+            from app.metadata.vector import _matches_metadata_filter
+            scored = []
+            for vid, data in vectors_store.items():
+                if not _matches_metadata_filter(data["metadata"], filter):
+                    continue
+                sim = sum(a * b for a, b in zip(vector, data["values"]))
+                scored.append({"id": vid, "score": sim, "metadata": data["metadata"]})
+            scored.sort(key=lambda x: x["score"], reverse=True)
+            return {"matches": scored[:top_k]}
+
+        def describe_index_stats(self):
+            if state["query_fail"]:
+                raise RuntimeError("stats unreachable pcsk_secret_token_leaked")
+            return {
+                "total_vector_count": len(vectors_store),
+                "namespaces": {"saas-metadata": {"vector_count": len(vectors_store)}},
+            }
+
+    class _AutoProvisionClient:
+        def __init__(self, api_key):
+            if state["init_fail"]:
+                raise ConnectionError(f"Upstream unavailable for {api_key}")
+
+        def has_index(self, name):
+            return state["has_index"]
+
+        def create_index(self, name, dimension, metric, spec):
+            created_indexes.append((name, dimension, metric, spec.cloud, spec.region))
+            state["has_index"] = True
+
+        def describe_index(self, name):
+            return {"dimension": PINECONE_EMBEDDING_DIM, "metric": "cosine"}
+
+        def Index(self, name):
+            return _ManagedIndex()
+
+    fake_pinecone = type(sys)("pinecone")
+    fake_pinecone.Pinecone = _AutoProvisionClient
+    fake_pinecone.ServerlessSpec = _ServerlessSpec
+    monkeypatch.setitem(sys.modules, "pinecone", fake_pinecone)
+    monkeypatch.setattr(settings, "PINECONE_API_KEY", "pcsk_secret_token_leaked")
+    monkeypatch.setattr(settings, "PINECONE_INDEX", "saas-metadata-index")
+    monkeypatch.setattr(settings, "PINECONE_CLOUD", "aws")
+    monkeypatch.setattr(settings, "PINECONE_REGION", "us-east-1")
+    monkeypatch.setattr(settings, "PINECONE_AUTO_CREATE_INDEX", True)
+
+    # 1. Transient init failure -> graceful fallback & secret scrubbing
+    state["init_fail"] = True
+    svc = VectorMetadataService(
+        LocalVectorDatabase(persistence_path=tmp_path / "reconnect.json"),
+        reconnect_interval_seconds=0.0,
+    )
+    assert svc.get_status()["provider"] == "local_vector_db"
+    assert svc.get_status()["fallback_active"] is True
+    assert svc.get_status()["status"] == "error"
+    assert "pcsk_secret_token_leaked" not in str(svc.get_status())
+
+    # 2. Upstream recovers -> automatic reconnection auto-creates serverless index
+    state["init_fail"] = False
+    items = [
+        (
+            "gd_1",
+            {
+                "name": "q4_payroll_master.xlsx",
+                "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "source": "google_drive",
+                "folder_id": "folder_fin_01",
+                "sensitivity_tier": "HIGH_RISK",
+                "sensitivity_score": 90,
+                "sharing_scope": "external",
+                "analysis_status": "COMPLETED",
+                "entities_summary": [{"entity_type": "US_SSN", "count": 5}],
+                "historical_access_count": 12,
+                "historical_download_count": 4,
+            },
+        ),
+        (
+            "od_1",
+            {
+                "name": "q4_payroll_sharepoint.xlsx",
+                "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "source": "onedrive",
+                "drive_id": "drive_hr_02",
+                "sensitivity_tier": "SENSITIVE",
+                "sensitivity_score": 45,
+                "sharing_scope": "internal",
+                "analysis_status": "COMPLETED",
+                "entities_summary": [{"entity_type": "EMAIL_ADDRESS", "count": 8}],
+                "historical_access_count": 3,
+                "historical_download_count": 1,
+            },
+        ),
+    ]
+    assert svc.index_files_batch(items) == 2
+    assert len(created_indexes) == 1
+    assert created_indexes[0] == ("saas-metadata-index", PINECONE_EMBEDDING_DIM, "cosine", "aws", "us-east-1")
+    assert svc.get_status()["provider"] == "pinecone"
+    assert svc.get_status()["fallback_active"] is False
+
+    # Preserve multi-cloud source, container lineage, and entity types (never raw PII values)
+    gd_meta = vectors_store["gd_1"]["metadata"]
+    assert gd_meta["source"] == "google_drive"
+    assert gd_meta["container_id"] == "folder_fin_01"
+    assert gd_meta["entity_types"] == ["US_SSN"]
+    assert "raw_text" not in gd_meta
+
+    # Metadata filtering by source & entity_types
+    od_matches = svc.query_similar_vectors("payroll xlsx", top_k=5, metadata_filter={"source": "onedrive"})
+    assert len(od_matches) == 1
+    assert od_matches[0]["file_id"] == "od_1"
+    assert od_matches[0]["source"] == "onedrive"
+    assert od_matches[0]["container_id"] == "drive_hr_02"
+
+    # 3. Runtime outage degrades provider truthfully to local_vector_db while keeping search alive
+    state["query_fail"] = True
+    degraded_matches = svc.search_similar("gd_1", top_k=2, metadata_filter={"source": "onedrive"})
+    assert len(degraded_matches) == 1
+    assert degraded_matches[0]["file_id"] == "od_1"
+    degraded_status = svc.get_status()
+    assert degraded_status["provider"] == "local_vector_db"
+    assert degraded_status["fallback_active"] is True
+    assert degraded_status["status"] == "error"
+    assert "pcsk_secret_token_leaked" not in str(degraded_status)
+
+    # 4. Probe recovery restores active provider cleanly with vector count
+    state["query_fail"] = False
+    recovered_status = svc.probe_connection()
+    assert recovered_status["provider"] == "pinecone"
+    assert recovered_status["status"] == "connected"
+    assert recovered_status["verified"] is True
+    assert recovered_status["pinecone_vector_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_similar_files_api_source_filtering(client, db):
+    """Verify /api/files/{file_id}/similar preserves source metadata and filters by source."""
+    from conftest import create_user, login
+
+    await create_user("sim-admin", role="ADMIN")
+    token = (await login(client, "sim-admin"))["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    await db.files.insert_many([
+        {
+            "file_id": "sim_target",
+            "name": "budget_2026_payroll.xlsx",
+            "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "source": "google_drive",
+            "folder_id": "fld-1",
+            "sensitivity_tier": "HIGH_RISK",
+            "sensitivity_score": 80,
+            "sharing_scope": "external",
+            "analysis_status": "COMPLETED",
+            "available": True,
+        },
+        {
+            "file_id": "sim_od",
+            "name": "budget_2026_bonus.xlsx",
+            "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "source": "onedrive",
+            "drive_id": "drv-1",
+            "sensitivity_tier": "SENSITIVE",
+            "sensitivity_score": 40,
+            "sharing_scope": "internal",
+            "analysis_status": "COMPLETED",
+            "available": True,
+        },
+        {
+            "file_id": "sim_gd",
+            "name": "budget_2026_summary.xlsx",
+            "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "source": "google_drive",
+            "folder_id": "fld-1",
+            "sensitivity_tier": "SENSITIVE",
+            "sensitivity_score": 35,
+            "sharing_scope": "internal",
+            "analysis_status": "COMPLETED",
+            "available": True,
+        },
+    ])
+
+    resp = await client.get("/api/files/sim_target/similar?source=onedrive", headers=headers)
+    assert resp.status_code == 200, resp.text
+    rows = resp.json()
+    assert len(rows) == 1
+    assert rows[0]["file_id"] == "sim_od"
+    assert rows[0]["source"] == "onedrive"
+    assert rows[0]["container_id"] == "drv-1"
+
+

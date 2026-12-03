@@ -132,6 +132,24 @@ async def get_onedrive_status(
     return onedrive_service.get_status()
 
 
+@router.get("/files/onedrive/drives")
+async def get_onedrive_site_drives(
+    site_id: Optional[str] = Query(default=None, max_length=128),
+    current_user: UserModel = Depends(get_current_active_user),
+):
+    """List SharePoint document libraries (drives) for the configured SharePoint site (ADMIN only)."""
+    if current_user.role != "ADMIN":
+        raise HTTPException(status_code=403, detail="Administrator privileges required")
+    try:
+        drives = await asyncio.to_thread(onedrive_service.list_site_drives, site_id)
+        return {"drives": drives}
+    except RuntimeError as rerr:
+        raise HTTPException(status_code=503, detail=str(rerr)) from rerr
+    except Exception as exc:
+        logger.exception("SharePoint drive discovery failed")
+        raise HTTPException(status_code=502, detail="SharePoint drive discovery failed") from exc
+
+
 @router.post("/files/onedrive/sync")
 async def sync_onedrive_files(
     request: Request,
@@ -144,7 +162,7 @@ async def sync_onedrive_files(
     if db is None:
         raise HTTPException(status_code=503, detail="Database not connected")
     try:
-        records = await asyncio.to_thread(onedrive_service.list_files)
+        records = await asyncio.to_thread(onedrive_service.list_files, 500, True)
         count = await persist_files(records)
         synced_ids = [item["id"] for item in records]
         # Scope availability update to onedrive source and this drive_id
@@ -158,6 +176,19 @@ async def sync_onedrive_files(
              "file_id": {"$in": synced_ids}},
             {"$set": {"available": True, "drive_id": onedrive_service.drive_id}},
         )
+        vector_items = [
+            (
+                item["id"],
+                {
+                    **item,
+                    "mime_type": item.get("mimeType") or item.get("mime_type") or "",
+                },
+            )
+            for item in records
+            if item.get("id")
+        ]
+        if vector_items:
+            await asyncio.to_thread(vector_service.index_files_batch, vector_items)
         await record_audit(db, current_user.user_id, current_user.role, "onedrive.files.synced",
                            "onedrive_drive", onedrive_service.drive_id, "success",
                            metadata={"file_count": count},
@@ -177,6 +208,155 @@ async def sync_onedrive_files(
                            reason="Provider synchronization failed",
                            client_ip=request.client.host if request.client else None)
         raise HTTPException(status_code=502, detail="OneDrive synchronization failed") from exc
+
+
+@router.post("/files/onedrive/ingest-events")
+async def ingest_onedrive_delta_events(
+    request: Request,
+    run_analysis: bool = Query(default=False),
+    current_user: UserModel = Depends(get_current_active_user),
+):
+    """Ingest incremental Microsoft Graph delta changes into files, vectors, events, and risk analytics (ADMIN only)."""
+    if current_user.role != "ADMIN":
+        raise HTTPException(status_code=403, detail="Administrator privileges required")
+    db = get_database()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not connected")
+
+    config_key = f"onedrive_delta_{onedrive_service.drive_id or 'default'}"
+    stored_cursor = await db.system_config.find_one({"key": config_key})
+    delta_link = stored_cursor.get("delta_link") if isinstance(stored_cursor, dict) else None
+
+    try:
+        changes, next_delta_link = await asyncio.to_thread(
+            onedrive_service.get_delta_events, delta_link
+        )
+        active_records = [c["file_record"] for c in changes if not c.get("deleted")]
+        deleted_ids = [c["file_id"] for c in changes if c.get("deleted")]
+
+        if active_records:
+            await persist_files(active_records)
+            vector_items = [
+                (rec["id"], {**rec, "mime_type": rec.get("mimeType") or ""})
+                for rec in active_records
+                if rec.get("id")
+            ]
+            await asyncio.to_thread(vector_service.index_files_batch, vector_items)
+
+        for del_id in deleted_ids:
+            await db.files.update_one(
+                {"file_id": del_id, "source": "onedrive"},
+                {"$set": {"available": False}},
+            )
+            await asyncio.to_thread(vector_service.delete_file, del_id)
+
+        from app.services.risk_pipeline import evaluate_persisted_endpoint_event
+
+        ingested_events = 0
+        risk_evaluated = 0
+        for change in changes:
+            rec = change["file_record"]
+            raw_action = str(change.get("action") or "MODIFY").upper()
+            try:
+                action_enum = ActionEnum(raw_action)
+            except ValueError:
+                action_enum = ActionEnum.MODIFY
+
+            actor_email = (change.get("actor_email") or "").strip().lower()
+            resolved_user_id = None
+            if actor_email:
+                user_doc = await db.users.find_one({"email": actor_email})
+                resolved_user_id = user_doc.get("user_id") if user_doc else actor_email
+
+            ts = change.get("timestamp") or datetime.now(timezone.utc)
+            if isinstance(ts, datetime) and ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+
+            event_id = f"msgraph_{change['provider_file_id']}_{raw_action.lower()}_{int(ts.timestamp())}"
+            event = EventModel(
+                event_id=event_id,
+                event_type=f"microsoft_graph.{raw_action.lower()}",
+                user_id=resolved_user_id,
+                source="microsoft_graph",
+                saas_app="onedrive",
+                action=action_enum,
+                resource_id=change["file_id"],
+                resource_name=str(rec.get("name") or "")[:256],
+                timestamp=ts,
+                metadata={
+                    "tenant_id": rec.get("tenant_id"),
+                    "site_id": rec.get("site_id"),
+                    "drive_id": rec.get("drive_id"),
+                    "container_id": rec.get("container_id"),
+                    "parent_id": rec.get("parent_id"),
+                    "parent_path": rec.get("parent_path"),
+                    "shared": bool(change.get("shared")),
+                    "deleted": bool(change.get("deleted")),
+                },
+            )
+            inserted = await log_event(event)
+            if inserted:
+                ingested_events += 1
+                if resolved_user_id:
+                    ev_doc = await db.events.find_one({"event_id": event_id})
+                    if ev_doc:
+                        await evaluate_persisted_endpoint_event(db, ev_doc)
+                        risk_evaluated += 1
+
+        if next_delta_link:
+            await db.system_config.update_one(
+                {"key": config_key},
+                {"$set": {"key": config_key, "delta_link": next_delta_link, "updated_at": datetime.now(timezone.utc)}},
+                upsert=True,
+            )
+
+        analysis_summary = None
+        if run_analysis and active_records:
+            analysis_summary = await run_offline_analysis(
+                user_id=current_user.user_id,
+                file_ids=[r["id"] for r in active_records],
+            )
+
+        await record_audit(
+            db,
+            current_user.user_id,
+            current_user.role,
+            "onedrive.events.ingested",
+            "onedrive_drive",
+            onedrive_service.drive_id or None,
+            "success",
+            metadata={
+                "changes_count": len(changes),
+                "events_ingested": ingested_events,
+                "risk_evaluated": risk_evaluated,
+            },
+            client_ip=request.client.host if request.client else None,
+        )
+        return {
+            "changes": len(changes),
+            "events_ingested": ingested_events,
+            "risk_evaluated": risk_evaluated,
+            "deleted": len(deleted_ids),
+            "delta_cursor_saved": bool(next_delta_link),
+            "analysis": analysis_summary,
+        }
+    except RuntimeError as rerr:
+        logger.warning("Microsoft Graph event ingestion failed: %s", rerr)
+        await record_audit(
+            db,
+            current_user.user_id,
+            current_user.role,
+            "onedrive.events.ingested",
+            "onedrive_drive",
+            onedrive_service.drive_id or None,
+            "failure",
+            reason=str(rerr),
+            client_ip=request.client.host if request.client else None,
+        )
+        raise HTTPException(status_code=503, detail=str(rerr)) from rerr
+    except Exception as exc:
+        logger.exception("Microsoft Graph event ingestion failed")
+        raise HTTPException(status_code=502, detail="OneDrive event ingestion failed") from exc
 
 
 class OfflineAnalysisRequest(BaseModel):
@@ -409,6 +589,7 @@ async def get_file_pii_findings(
 async def get_similar_files(
     file_id: str,
     limit: int = Query(5, ge=1, le=20),
+    source: Optional[str] = Query(default=None, max_length=64),
     current_user: UserModel = Depends(get_current_active_user),
 ):
     """Search for similar cloud files based on vectorized safe metadata."""
@@ -426,13 +607,25 @@ async def get_similar_files(
     ):
         raise HTTPException(status_code=404, detail="File not found")
 
-    # Index target file if not already in vector index
-    vector_service.index_file(file_id, file)
+    missing_items = []
+    if file_id not in vector_service.local.index:
+        missing_items.append((file_id, file))
 
-    # Also index other available files so similarity search has full context
+    # Index any other available files not yet in the vector store so similarity search has context
     cursor = db.files.find({"available": {"$ne": False}}).limit(100)
     async for item in cursor:
-        vector_service.index_file(item["file_id"], item)
+        fid = item.get("file_id")
+        if fid and fid != file_id and fid not in vector_service.local.index:
+            missing_items.append((fid, item))
 
-    matches = vector_service.search_similar(file_id, top_k=limit)
+    if missing_items:
+        await asyncio.to_thread(vector_service.index_files_batch, missing_items)
+
+    metadata_filter = {"source": source} if source else None
+    matches = await asyncio.to_thread(
+        vector_service.search_similar,
+        file_id,
+        limit,
+        metadata_filter,
+    )
     return matches

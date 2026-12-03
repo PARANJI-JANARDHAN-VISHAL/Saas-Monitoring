@@ -82,8 +82,8 @@ class EventMapper:
         return ActionEnum.ACCESS
 
     @classmethod
-    def extract_resource_info(cls, path: str, saas: str) -> Optional[str]:
-        """Extract resource ID from path if available."""
+    def extract_resource_info(cls, path: str, saas: str, query: str = "") -> Optional[str]:
+        """Extract resource ID from path or query if available."""
         if saas == "google_drive":
             # Typical Drive API path: /drive/v3/files/1A2B3C...
             match = re.search(r'/files/([a-zA-Z0-9_-]+)', path)
@@ -94,6 +94,15 @@ class EventMapper:
             match = re.search(r'/items/([a-zA-Z0-9!_-]+)', path)
             if match:
                 return match.group(1)
+            # SharePoint REST / query identifier (e.g. sourcedoc={uuid}, UniqueId={uuid})
+            if query:
+                sp_match = re.search(r'(?:sourcedoc|uniqueid)=(?:\{|%7B)?([a-zA-Z0-9_-]{8,64})(?:\}|%7D)?', query, re.IGNORECASE)
+                if sp_match:
+                    return sp_match.group(1)
+            # SharePoint / Graph path-addressed file (/root:/Folder/File.xlsx:/content)
+            path_match = re.search(r'/root:/([^:]+?)(?::/|$)', path)
+            if path_match:
+                return path_match.group(1).strip("/")
         return None
 
     @classmethod
@@ -125,7 +134,7 @@ class EventMapper:
         
         saas = cls.identify_saas(host)
         action = cls.map_action(method, path, parsed_url.query, saas)
-        resource_id = cls.extract_resource_info(path, saas)
+        resource_id = cls.extract_resource_info(path, saas, parsed_url.query)
         
         event_id = str(uuid.uuid4())
         session_id = cls.get_identity_from_headers(headers)

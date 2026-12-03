@@ -16,6 +16,11 @@ class FileModel(BaseModel):
     retrieved_timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     folder_id: Optional[str] = None
     drive_id: Optional[str] = None
+    site_id: Optional[str] = None
+    tenant_id: Optional[str] = None
+    parent_id: Optional[str] = None
+    parent_path: Optional[str] = None
+    container_id: Optional[str] = None
     provider_file_id: Optional[str] = None
     web_url: Optional[str] = None
     available: Optional[bool] = True

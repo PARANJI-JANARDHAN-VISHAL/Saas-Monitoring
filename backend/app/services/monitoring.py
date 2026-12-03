@@ -99,6 +99,11 @@ async def persist_files(files_data: List[Dict[str, Any]]) -> int:
             source=item.get("source", "google_drive"),
             provider_file_id=item.get("provider_file_id"),
             drive_id=item.get("drive_id"),
+            site_id=item.get("site_id"),
+            tenant_id=item.get("tenant_id"),
+            parent_id=item.get("parent_id"),
+            parent_path=item.get("parent_path"),
+            container_id=item.get("container_id") or item.get("_folder_id") or item.get("folder_id") or item.get("drive_id"),
             web_url=item.get("webUrl"),
         )
         document = file_model.model_dump()

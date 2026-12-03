@@ -50,7 +50,10 @@ async def analyze_risk(
     # If privacy finding was not provided directly, check whether the event
     # operates on a cloud file that already has completed offline analysis.
     if not privacy_finding and event and event.get("resource_id"):
-        file_doc = await db.files.find_one({"file_id": event["resource_id"]})
+        rid = str(event["resource_id"])
+        file_doc = await db.files.find_one(
+            {"$or": [{"file_id": rid}, {"provider_file_id": rid}, {"file_id": f"onedrive_{rid}"}]}
+        )
         if file_doc:
             if file_doc.get("finding_id"):
                 privacy_finding = await db.pii_findings.find_one({"finding_id": file_doc["finding_id"]})

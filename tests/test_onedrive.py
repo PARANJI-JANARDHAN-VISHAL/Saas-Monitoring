@@ -543,3 +543,212 @@ def test_onedrive_get_file_permissions_extracts_external_recipients():
         assert perms["external_recipients"] == ["ext.contractor@vendor.org"]
         assert len(perms["collaborators"]) == 2
 
+
+def test_onedrive_recursive_folders_lineage_throttling_and_token_refresh():
+    """Verify 401 token refresh, 429 Retry-After backoff, 403 permissions, recursive folders, and SharePoint lineage."""
+    service = OneDriveService(
+        tenant_id="tenant-org-1",
+        client_id="client-app-1",
+        client_secret="super-secret-value-99",
+        drive_id="drv-sp-01",
+        site_id="site-corp-01",
+    )
+    service._token = "expired-token"
+    service._token_expires_at = datetime.now(timezone.utc).timestamp() + 3600
+
+    # Mock OAuth token refresh on 401
+    token_resp = MagicMock()
+    token_resp.status_code = 200
+    token_resp.raise_for_status = MagicMock()
+    token_resp.json.return_value = {"access_token": "fresh-token-abc", "expires_in": 3600}
+
+    # Simulate: 401 (expired) -> 429 (throttled) -> 200 root -> 200 subfolder
+    resp_401 = MagicMock(status_code=401)
+    resp_429 = MagicMock(status_code=429, headers={"Retry-After": "0.01"})
+
+    resp_root = MagicMock(status_code=200)
+    resp_root.raise_for_status = MagicMock()
+    resp_root.json.return_value = {
+        "value": [
+            {"id": "subfld-1", "name": "Finance", "folder": {"childCount": 1}},
+            {
+                "id": "root-doc-1",
+                "name": "Company_Overview.docx",
+                "file": {"mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+                "size": 1024,
+                "parentReference": {
+                    "driveId": "drv-sp-01",
+                    "siteId": "site-corp-01",
+                    "id": "root-id",
+                    "path": "/drive/root:",
+                },
+            },
+        ]
+    }
+
+    resp_sub = MagicMock(status_code=200)
+    resp_sub.raise_for_status = MagicMock()
+    resp_sub.json.return_value = {
+        "value": [
+            {
+                "id": "nested-doc-2",
+                "name": "Q4_Payroll.xlsx",
+                "file": {"mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+                "size": 2048,
+                "parentReference": {
+                    "driveId": "drv-sp-01",
+                    "siteId": "site-corp-01",
+                    "id": "subfld-1",
+                    "path": "/drive/root:/Finance",
+                },
+                "createdBy": {"user": {"email": "cfo@corp.com", "displayName": "CFO"}},
+            }
+        ]
+    }
+
+    with patch("app.services.onedrive.requests.post", return_value=token_resp), \
+         patch("app.services.onedrive.requests.get", side_effect=[resp_401, resp_429, resp_root, resp_sub]), \
+         patch("app.services.onedrive.time.sleep"):
+        records = service.list_files(recursive=True)
+
+    assert len(records) == 2
+    nested = next(r for r in records if r["provider_file_id"] == "nested-doc-2")
+    assert nested["id"] == "onedrive_nested-doc-2"
+    assert nested["tenant_id"] == "tenant-org-1"
+    assert nested["site_id"] == "site-corp-01"
+    assert nested["drive_id"] == "drv-sp-01"
+    assert nested["parent_id"] == "subfld-1"
+    assert nested["parent_path"] == "/drive/root:/Finance"
+    assert nested["container_id"] == "subfld-1"
+    assert service.get_status()["state"] == "CONNECTED"
+    assert "super-secret-value-99" not in str(service.get_status())
+    assert "fresh-token-abc" not in str(service.get_status())
+
+    # Verify explicit 403 permission failure handling
+    resp_403 = MagicMock(status_code=403)
+    with patch("app.services.onedrive.requests.get", return_value=resp_403):
+        with pytest.raises(RuntimeError, match="Files.Read.All"):
+            service.get_file_permissions("nested-doc-2")
+    assert service.get_status()["state"] == "ERROR"
+
+
+def test_sharepoint_site_drives_and_proxy_url_extraction():
+    from app.proxy.event_mapper import EventMapper
+
+    service = OneDriveService(
+        tenant_id="t1",
+        client_id="c1",
+        client_secret="s1",
+        drive_id="d1",
+        site_id="contoso.sharepoint.com,site-guid-1,web-guid-1",
+    )
+    service._token = "tok"
+    service._token_expires_at = datetime.now(timezone.utc).timestamp() + 3600
+
+    drives_resp = MagicMock(status_code=200)
+    drives_resp.raise_for_status = MagicMock()
+    drives_resp.json.return_value = {
+        "value": [
+            {"id": "d1", "name": "Documents", "driveType": "documentLibrary"},
+            {"id": "d2", "name": "HR Confidential", "driveType": "documentLibrary"},
+        ]
+    }
+    with patch("app.services.onedrive.requests.get", return_value=drives_resp):
+        drives = service.list_site_drives()
+    assert len(drives) == 2
+    assert drives[1]["site_id"] == "contoso.sharepoint.com,site-guid-1,web-guid-1"
+    assert drives[1]["tenant_id"] == "t1"
+
+    # SharePoint sourcedoc/UniqueId and path extraction
+    ev_sp = EventMapper.create_event_from_request(
+        method="GET",
+        url="https://contoso.sharepoint.com/_layouts/15/Doc.aspx?sourcedoc=%7B12345678-ABCD-1234-ABCD-1234567890AB%7D&action=download",
+        headers={},
+    )
+    assert ev_sp.saas_app == "onedrive"
+    assert ev_sp.resource_id == "12345678-ABCD-1234-ABCD-1234567890AB"
+
+
+@pytest.mark.asyncio
+async def test_onedrive_delta_ingestion_vector_and_risk_pipeline(client, db, monkeypatch):
+    """Verify Graph delta ingestion updates files, vectors, events, delta cursor, and risk assessments."""
+    from conftest import create_user, login
+    from app.metadata.vector import vector_service
+    from app.risk.schemas import RiskAssessmentRequest
+    from app.risk.service import analyze_risk
+
+    await create_user("od-admin", role="ADMIN")
+    await create_user("alice-ms", email="alice@corp.com", role="USER")
+    token = (await login(client, "od-admin"))["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    now = datetime.now(timezone.utc)
+    delta_changes = [
+        {
+            "file_id": "onedrive_delta_item_1",
+            "provider_file_id": "delta_item_1",
+            "action": "PERMISSION_CHANGE",
+            "actor_email": "alice@corp.com",
+            "timestamp": now,
+            "deleted": False,
+            "shared": True,
+            "file_record": {
+                "id": "onedrive_delta_item_1",
+                "provider_file_id": "delta_item_1",
+                "name": "Board_Payroll_Secrets.xlsx",
+                "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "size": 8192,
+                "createdTime": now,
+                "modifiedTime": now,
+                "source": "onedrive",
+                "tenant_id": "t-1",
+                "site_id": "site-1",
+                "drive_id": "drv-1",
+                "parent_id": "folder-exec",
+                "parent_path": "/drive/root:/Exec",
+                "container_id": "folder-exec",
+                "webUrl": "https://corp.sharepoint.com/Exec/Board_Payroll_Secrets.xlsx",
+                "owners": [{"emailAddress": "alice@corp.com", "displayName": "Alice"}],
+            },
+        }
+    ]
+
+    monkeypatch.setattr(
+        "app.api.files.onedrive_service.get_delta_events",
+        lambda delta_link=None: (delta_changes, "https://graph.microsoft.com/v1.0/drives/drv-1/root/delta?token=next123"),
+    )
+
+    resp = await client.post("/api/files/onedrive/ingest-events", headers=headers)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["changes"] == 1
+    assert body["events_ingested"] == 1
+    assert body["delta_cursor_saved"] is True
+
+    stored_file = await db.files.find_one({"file_id": "onedrive_delta_item_1"})
+    assert stored_file is not None
+    assert stored_file["tenant_id"] == "t-1"
+    assert stored_file["site_id"] == "site-1"
+    assert stored_file["container_id"] == "folder-exec"
+    assert "onedrive_delta_item_1" in vector_service.local.index
+    assert vector_service.local.metadata["onedrive_delta_item_1"]["site_id"] == "site-1"
+
+    # Simulate offline PII score already completed on onedrive_delta_item_1, then proxy event using raw provider ID
+    await db.files.update_one(
+        {"file_id": "onedrive_delta_item_1"},
+        {"$set": {"sensitivity_score": 85, "sensitivity_tier": "HIGH_RISK", "analysis_status": "COMPLETED"}},
+    )
+    proxy_ev_id = "proxy-od-raw-id-test"
+    await db.events.insert_one({
+        "event_id": proxy_ev_id,
+        "user_id": "alice-ms",
+        "saas_app": "onedrive",
+        "action": "DOWNLOAD",
+        "resource_id": "delta_item_1",  # Raw Graph ID extracted by EventMapper
+        "source": "saas_proxy",
+        "timestamp": now,
+    })
+    assessment = await analyze_risk(RiskAssessmentRequest(user_id="alice-ms", event_id=proxy_ev_id))
+    assert assessment.privacy_score == 85.0
+    assert "privacy" in assessment.signals_used
+

@@ -138,7 +138,7 @@ async def test_slack_integration(
 
 @router.post("/system/integrations/jira/test")
 async def test_jira_integration(
-    current_user: UserModel = Depends(get_current_admin_user),
+    current_user: UserModel = Depends(require_admin_mfa_if_enabled),
 ):
     """Verify Jira credentials with a read-only ``/myself`` API call.
 
