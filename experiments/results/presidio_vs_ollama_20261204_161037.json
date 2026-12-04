@@ -1,0 +1,466 @@
+{
+  "benchmark": "ieee_table2_figure11_presidio_vs_ollama",
+  "timestamp_utc": "2026-12-04T16:10:36.716215+00:00",
+  "dataset": {
+    "source": "scripts/run_pii_eval.py::build_blind_pii_dataset",
+    "sample_count": 50,
+    "target_entities": [
+      "AADHAAR",
+      "US_SSN",
+      "CREDIT_CARD",
+      "PASSWORD",
+      "EMAIL_ADDRESS",
+      "PHONE_NUMBER",
+      "PERSON",
+      "IP_ADDRESS",
+      "DATE_TIME"
+    ]
+  },
+  "environment": {
+    "python": "3.12.14",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 186 Stepping 2, GenuineIntel",
+    "cpu_count": 16,
+    "presidio_model": "en_core_web_sm",
+    "ollama_requested_model": "llama3.2",
+    "ollama_base_url": "http://127.0.0.1:11434"
+  },
+  "presidio": {
+    "status": "evaluated",
+    "sample_count": 50,
+    "errors": 0,
+    "entity_count_accuracy": 0.86,
+    "micro": {
+      "tp": 78,
+      "fp": 4,
+      "fn": 3,
+      "tn": 365,
+      "precision": 0.9512,
+      "recall": 0.963,
+      "f1": 0.9571,
+      "accuracy": 0.9844
+    },
+    "runtime_ms": {
+      "mean": 4.144,
+      "median": 3.762,
+      "p95": 6.662,
+      "max": 15.911,
+      "avg_seconds_per_file": 0.00414
+    },
+    "per_entity": {
+      "AADHAAR": {
+        "tp": 7,
+        "fp": 0,
+        "fn": 0,
+        "tn": 43,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "US_SSN": {
+        "tp": 7,
+        "fp": 0,
+        "fn": 0,
+        "tn": 43,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "CREDIT_CARD": {
+        "tp": 9,
+        "fp": 0,
+        "fn": 0,
+        "tn": 41,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "PASSWORD": {
+        "tp": 8,
+        "fp": 0,
+        "fn": 0,
+        "tn": 42,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "EMAIL_ADDRESS": {
+        "tp": 9,
+        "fp": 0,
+        "fn": 0,
+        "tn": 41,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "PHONE_NUMBER": {
+        "tp": 8,
+        "fp": 0,
+        "fn": 0,
+        "tn": 42,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "PERSON": {
+        "tp": 11,
+        "fp": 4,
+        "fn": 3,
+        "tn": 32,
+        "precision": 0.7333,
+        "recall": 0.7857,
+        "f1": 0.7586,
+        "accuracy": 0.86
+      },
+      "IP_ADDRESS": {
+        "tp": 9,
+        "fp": 0,
+        "fn": 0,
+        "tn": 41,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "DATE_TIME": {
+        "tp": 10,
+        "fp": 0,
+        "fn": 0,
+        "tn": 40,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      }
+    },
+    "per_file": [
+      {
+        "sample_id": "PII_01",
+        "runtime_ms": 3.374,
+        "true_entity_count": 1,
+        "detected_entity_count": 1
+      },
+      {
+        "sample_id": "PII_02",
+        "runtime_ms": 3.574,
+        "true_entity_count": 1,
+        "detected_entity_count": 1
+      },
+      {
+        "sample_id": "PII_03",
+        "runtime_ms": 4.216,
+        "true_entity_count": 1,
+        "detected_entity_count": 1
+      },
+      {
+        "sample_id": "PII_04",
+        "runtime_ms": 3.548,
+        "true_entity_count": 1,
+        "detected_entity_count": 1
+      },
+      {
+        "sample_id": "PII_05",
+        "runtime_ms": 4.111,
+        "true_entity_count": 1,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_06",
+        "runtime_ms": 3.516,
+        "true_entity_count": 1,
+        "detected_entity_count": 1
+      },
+      {
+        "sample_id": "PII_07",
+        "runtime_ms": 4.558,
+        "true_entity_count": 2,
+        "detected_entity_count": 3
+      },
+      {
+        "sample_id": "PII_08",
+        "runtime_ms": 7.316,
+        "true_entity_count": 2,
+        "detected_entity_count": 3
+      },
+      {
+        "sample_id": "PII_09",
+        "runtime_ms": 4.991,
+        "true_entity_count": 1,
+        "detected_entity_count": 1
+      },
+      {
+        "sample_id": "PII_10",
+        "runtime_ms": 3.597,
+        "true_entity_count": 1,
+        "detected_entity_count": 1
+      },
+      {
+        "sample_id": "PII_11",
+        "runtime_ms": 15.911,
+        "true_entity_count": 2,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_12",
+        "runtime_ms": 6.662,
+        "true_entity_count": 2,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_13",
+        "runtime_ms": 2.896,
+        "true_entity_count": 1,
+        "detected_entity_count": 1
+      },
+      {
+        "sample_id": "PII_14",
+        "runtime_ms": 4.082,
+        "true_entity_count": 2,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_15",
+        "runtime_ms": 3.585,
+        "true_entity_count": 2,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_16",
+        "runtime_ms": 4.482,
+        "true_entity_count": 2,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_17",
+        "runtime_ms": 2.612,
+        "true_entity_count": 1,
+        "detected_entity_count": 1
+      },
+      {
+        "sample_id": "PII_18",
+        "runtime_ms": 2.855,
+        "true_entity_count": 1,
+        "detected_entity_count": 1
+      },
+      {
+        "sample_id": "PII_19",
+        "runtime_ms": 3.826,
+        "true_entity_count": 1,
+        "detected_entity_count": 1
+      },
+      {
+        "sample_id": "PII_20",
+        "runtime_ms": 3.705,
+        "true_entity_count": 2,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_21",
+        "runtime_ms": 3.28,
+        "true_entity_count": 2,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_22",
+        "runtime_ms": 3.214,
+        "true_entity_count": 2,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_23",
+        "runtime_ms": 4.0,
+        "true_entity_count": 2,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_24",
+        "runtime_ms": 4.109,
+        "true_entity_count": 2,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_25",
+        "runtime_ms": 5.038,
+        "true_entity_count": 3,
+        "detected_entity_count": 3
+      },
+      {
+        "sample_id": "PII_26",
+        "runtime_ms": 4.291,
+        "true_entity_count": 3,
+        "detected_entity_count": 3
+      },
+      {
+        "sample_id": "PII_27",
+        "runtime_ms": 4.358,
+        "true_entity_count": 3,
+        "detected_entity_count": 3
+      },
+      {
+        "sample_id": "PII_28",
+        "runtime_ms": 3.89,
+        "true_entity_count": 3,
+        "detected_entity_count": 3
+      },
+      {
+        "sample_id": "PII_29",
+        "runtime_ms": 3.819,
+        "true_entity_count": 3,
+        "detected_entity_count": 3
+      },
+      {
+        "sample_id": "PII_30",
+        "runtime_ms": 4.668,
+        "true_entity_count": 3,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_31",
+        "runtime_ms": 4.715,
+        "true_entity_count": 3,
+        "detected_entity_count": 3
+      },
+      {
+        "sample_id": "PII_32",
+        "runtime_ms": 4.474,
+        "true_entity_count": 3,
+        "detected_entity_count": 3
+      },
+      {
+        "sample_id": "PII_33",
+        "runtime_ms": 3.46,
+        "true_entity_count": 2,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_34",
+        "runtime_ms": 4.512,
+        "true_entity_count": 3,
+        "detected_entity_count": 3
+      },
+      {
+        "sample_id": "PII_35",
+        "runtime_ms": 4.137,
+        "true_entity_count": 3,
+        "detected_entity_count": 3
+      },
+      {
+        "sample_id": "PII_36",
+        "runtime_ms": 3.901,
+        "true_entity_count": 3,
+        "detected_entity_count": 3
+      },
+      {
+        "sample_id": "PII_37",
+        "runtime_ms": 4.963,
+        "true_entity_count": 3,
+        "detected_entity_count": 3
+      },
+      {
+        "sample_id": "PII_38",
+        "runtime_ms": 3.634,
+        "true_entity_count": 3,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_39",
+        "runtime_ms": 4.18,
+        "true_entity_count": 2,
+        "detected_entity_count": 2
+      },
+      {
+        "sample_id": "PII_40",
+        "runtime_ms": 2.979,
+        "true_entity_count": 2,
+        "detected_entity_count": 1
+      },
+      {
+        "sample_id": "NEG_01",
+        "runtime_ms": 3.523,
+        "true_entity_count": 0,
+        "detected_entity_count": 0
+      },
+      {
+        "sample_id": "NEG_02",
+        "runtime_ms": 3.201,
+        "true_entity_count": 0,
+        "detected_entity_count": 0
+      },
+      {
+        "sample_id": "NEG_03",
+        "runtime_ms": 2.894,
+        "true_entity_count": 0,
+        "detected_entity_count": 0
+      },
+      {
+        "sample_id": "NEG_04",
+        "runtime_ms": 2.896,
+        "true_entity_count": 0,
+        "detected_entity_count": 0
+      },
+      {
+        "sample_id": "NEG_05",
+        "runtime_ms": 3.045,
+        "true_entity_count": 0,
+        "detected_entity_count": 0
+      },
+      {
+        "sample_id": "NEG_06",
+        "runtime_ms": 3.669,
+        "true_entity_count": 0,
+        "detected_entity_count": 0
+      },
+      {
+        "sample_id": "NEG_07",
+        "runtime_ms": 2.797,
+        "true_entity_count": 0,
+        "detected_entity_count": 0
+      },
+      {
+        "sample_id": "NEG_08",
+        "runtime_ms": 3.647,
+        "true_entity_count": 0,
+        "detected_entity_count": 0
+      },
+      {
+        "sample_id": "NEG_09",
+        "runtime_ms": 3.423,
+        "true_entity_count": 0,
+        "detected_entity_count": 1
+      },
+      {
+        "sample_id": "NEG_10",
+        "runtime_ms": 3.055,
+        "true_entity_count": 0,
+        "detected_entity_count": 0
+      }
+    ]
+  },
+  "ollama": {
+    "status": "unavailable",
+    "model": "llama3.2",
+    "base_url": "http://127.0.0.1:11434",
+    "reason": "Ollama daemon not reachable at http://127.0.0.1:11434 (ConnectionError)",
+    "installed_models": [],
+    "note": "Ollama was not reachable in this environment; no results were fabricated."
+  },
+  "ieee_table2_reference": {
+    "presidio_entity_count_accuracy": 0.96,
+    "presidio_avg_f1": 0.85,
+    "presidio_avg_time_sec": 0.112,
+    "ollama_entity_count_accuracy": 0.77,
+    "ollama_avg_f1": 0.05,
+    "ollama_avg_time_sec": 105.0
+  },
+  "limitations": [
+    "50-document corpus is synthetic (40 positive PII samples + 10 enterprise negative controls).",
+    "Local Ollama evaluation requires an active Ollama daemon (`ollama serve`) and pulled model (`ollama pull llama3.2`)."
+  ]
+}

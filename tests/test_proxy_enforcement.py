@@ -629,3 +629,80 @@ def test_hmac_proof_replay_attack_prevention():
     )
     # The signature does not match because event_id is cryptographically bound
     assert is_valid_replayed is False
+
+
+@pytest.mark.asyncio
+async def test_proxy_block_returns_branded_html_for_browser_accept_header():
+    """IEEE Figure 8: Browser requests accepting text/html receive a branded HTML 403 block page."""
+    flow = _create_mock_flow(
+        method="DELETE",
+        url="https://www.googleapis.com/drive/v3/files/sensitive_doc_1?access_token=secret_query_tok",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Authorization": "Bearer invalid.jwt.token",
+        },
+    )
+
+    proxy = APIMonitorProxy()
+    proxy.send_event = AsyncMock()
+
+    await proxy.request(flow)
+
+    assert flow.response is not None
+    assert flow.response.status_code == 403
+    assert "text/html" in flow.response.headers["Content-Type"]
+    assert flow.response.headers["X-Frame-Options"] == "DENY"
+    assert flow.response.headers["X-Content-Type-Options"] == "nosniff"
+    assert flow.response.headers["X-Enforcement-Action"] == "BLOCK"
+    body_html = flow.response.text
+    assert "<!DOCTYPE html>" in body_html
+    assert "Google Drive Access Blocked" in body_html
+    assert "POL-INLINE-DESTRUCTIVE-INVALID-TOKEN" in body_html
+    assert "secret_query_tok" not in body_html
+    assert "invalid.jwt.token" not in body_html
+
+
+@pytest.mark.asyncio
+async def test_proxy_block_preserves_json_for_api_clients():
+    """API clients accepting application/json continue to receive the structured JSON 403 response."""
+    flow = _create_mock_flow(
+        method="DELETE",
+        url="https://graph.microsoft.com/v1.0/me/drive/items/file_api_1",
+        headers={
+            "Accept": "application/json",
+            "Authorization": "Bearer invalid.jwt.token",
+        },
+    )
+
+    proxy = APIMonitorProxy()
+    proxy.send_event = AsyncMock()
+
+    await proxy.request(flow)
+
+    assert flow.response is not None
+    assert flow.response.status_code == 403
+    assert flow.response.headers["Content-Type"] == "application/json"
+    payload = json.loads(flow.response.text)
+    assert payload["status"] == "BLOCKED"
+    assert payload["policy_action"] == "BLOCK"
+
+
+def test_blocked_html_page_escapes_xss_and_strips_query_tokens():
+    """Verify HTML block page escapes untrusted strings and strips query secrets."""
+    rendered = InlineEnforcementEngine.make_blocked_html_page(
+        reason='<script>alert("xss")</script>',
+        saas_app="onedrive",
+        action="DELETE",
+        policy_id="POL-XSS-TEST",
+        risk_score=91.5,
+        request_url="https://graph.microsoft.com/v1.0/me/drive/items/doc1?code=supersecret",
+        user_label="<b>admin@corp.com</b>",
+    )
+    assert "<script>" not in rendered
+    assert "&lt;script&gt;" in rendered
+    assert "<b>admin" not in rendered
+    assert "&lt;b&gt;admin@corp.com&lt;/b&gt;" in rendered
+    assert "supersecret" not in rendered
+    assert "Microsoft OneDrive Access Blocked" in rendered
+    assert "91.5 / 100" in rendered
+

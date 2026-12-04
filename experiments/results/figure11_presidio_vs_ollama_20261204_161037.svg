@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 400" width="920" height="400">
+<rect width="100%" height="100%" fill="#0f172a"/>
+<text x="64" y="26" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">Figure 11 — Per-Entity-Type F1 Score</text>
+<text x="64" y="44" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11">Presidio Measured on 50-Doc Blind Corpus (Ollama Unavailable Locally — Not Fabricated)</text>
+<line x1="64" y1="308.0" x2="888" y2="308.0" stroke="#1e293b" stroke-width="1"/>
+<text x="56" y="312.0" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10">0.0</text>
+<line x1="64" y1="257.2" x2="888" y2="257.2" stroke="#1e293b" stroke-width="1"/>
+<text x="56" y="261.2" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10">0.2</text>
+<line x1="64" y1="206.4" x2="888" y2="206.4" stroke="#1e293b" stroke-width="1"/>
+<text x="56" y="210.4" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10">0.4</text>
+<line x1="64" y1="155.6" x2="888" y2="155.6" stroke="#1e293b" stroke-width="1"/>
+<text x="56" y="159.6" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10">0.6</text>
+<line x1="64" y1="104.8" x2="888" y2="104.8" stroke="#1e293b" stroke-width="1"/>
+<text x="56" y="108.8" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10">0.8</text>
+<line x1="64" y1="54.0" x2="888" y2="54.0" stroke="#1e293b" stroke-width="1"/>
+<text x="56" y="58.0" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10">1.0</text>
+<line x1="64" y1="79.4" x2="888" y2="79.4" stroke="#38bdf8" stroke-dasharray="5,4" stroke-width="1.2"/>
+<rect x="95.8" y="54.0" width="28.0" height="254.0" rx="3" fill="#10b981"/>
+<text x="109.8" y="50.0" text-anchor="middle" fill="#a7f3d0" font-family="Segoe UI, Arial, sans-serif" font-size="9">1.00</text>
+<text x="109.8" y="326" text-anchor="middle" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">AADHAAR</text>
+<rect x="187.3" y="54.0" width="28.0" height="254.0" rx="3" fill="#10b981"/>
+<text x="201.3" y="50.0" text-anchor="middle" fill="#a7f3d0" font-family="Segoe UI, Arial, sans-serif" font-size="9">1.00</text>
+<text x="201.3" y="326" text-anchor="middle" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">US_SSN</text>
+<rect x="278.9" y="54.0" width="28.0" height="254.0" rx="3" fill="#10b981"/>
+<text x="292.9" y="50.0" text-anchor="middle" fill="#a7f3d0" font-family="Segoe UI, Arial, sans-serif" font-size="9">1.00</text>
+<text x="292.9" y="326" text-anchor="middle" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">CREDIT_CARD</text>
+<rect x="370.4" y="54.0" width="28.0" height="254.0" rx="3" fill="#10b981"/>
+<text x="384.4" y="50.0" text-anchor="middle" fill="#a7f3d0" font-family="Segoe UI, Arial, sans-serif" font-size="9">1.00</text>
+<text x="384.4" y="326" text-anchor="middle" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">PASSWORD</text>
+<rect x="462.0" y="54.0" width="28.0" height="254.0" rx="3" fill="#10b981"/>
+<text x="476.0" y="50.0" text-anchor="middle" fill="#a7f3d0" font-family="Segoe UI, Arial, sans-serif" font-size="9">1.00</text>
+<text x="476.0" y="326" text-anchor="middle" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">EMAIL_ADDRESS</text>
+<rect x="553.6" y="54.0" width="28.0" height="254.0" rx="3" fill="#10b981"/>
+<text x="567.6" y="50.0" text-anchor="middle" fill="#a7f3d0" font-family="Segoe UI, Arial, sans-serif" font-size="9">1.00</text>
+<text x="567.6" y="326" text-anchor="middle" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">PHONE_NUMBER</text>
+<rect x="645.1" y="115.3" width="28.0" height="192.7" rx="3" fill="#10b981"/>
+<text x="659.1" y="111.3" text-anchor="middle" fill="#a7f3d0" font-family="Segoe UI, Arial, sans-serif" font-size="9">0.76</text>
+<text x="659.1" y="326" text-anchor="middle" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">PERSON</text>
+<rect x="736.7" y="54.0" width="28.0" height="254.0" rx="3" fill="#10b981"/>
+<text x="750.7" y="50.0" text-anchor="middle" fill="#a7f3d0" font-family="Segoe UI, Arial, sans-serif" font-size="9">1.00</text>
+<text x="750.7" y="326" text-anchor="middle" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">IP_ADDRESS</text>
+<rect x="828.2" y="54.0" width="28.0" height="254.0" rx="3" fill="#10b981"/>
+<text x="842.2" y="50.0" text-anchor="middle" fill="#a7f3d0" font-family="Segoe UI, Arial, sans-serif" font-size="9">1.00</text>
+<text x="842.2" y="326" text-anchor="middle" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">DATE_TIME</text>
+<rect x="64" y="365" width="12" height="10" rx="2" fill="#10b981"/>
+<text x="82" y="374" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11">Presidio F1 (Micro=0.957)</text>
+<text x="304" y="374" fill="#f59e0b" font-family="Segoe UI, Arial, sans-serif" font-size="11">Ollama: Not Run (daemon unavailable)</text>
+<line x1="710" y1="370" x2="735" y2="370" stroke="#38bdf8" stroke-dasharray="5,4" stroke-width="1.5"/>
+<text x="742" y="374" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10">0.90 Target Threshold</text>
+</svg>

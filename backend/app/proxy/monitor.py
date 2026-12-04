@@ -234,19 +234,41 @@ class APIMonitorProxy:
                 enforcement_result.reason,
                 enforcement_result.policy_id,
             )
-            safe_body = enforcement_result.safe_response_body or InlineEnforcementEngine.make_safe_response_body(
-                reason=enforcement_result.reason,
-                saas_app=saas_platform,
-                action=action_name,
-                policy_id=enforcement_result.policy_id,
-                risk_score=enforcement_result.risk_score,
-            )
-            body_bytes = json.dumps(safe_body).encode("utf-8")
-            response_headers = {
-                "Content-Type": "application/json",
-                "X-Enforcement-Action": "BLOCK",
-                "X-Enforcement-Reason": enforcement_result.reason,
-            }
+            user_id = validation.user_id if validation.status == IdentityValidationStatus.VERIFIED else None
+            if InlineEnforcementEngine.wants_html_response(headers):
+                html_page = InlineEnforcementEngine.make_blocked_html_page(
+                    reason=enforcement_result.reason,
+                    saas_app=saas_platform,
+                    action=action_name,
+                    policy_id=enforcement_result.policy_id,
+                    risk_score=enforcement_result.risk_score,
+                    request_url=url,
+                    user_label=user_id,
+                )
+                body_bytes = html_page.encode("utf-8")
+                response_content_type = "text/html; charset=utf-8"
+                response_headers = {
+                    "Content-Type": response_content_type,
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                    "X-Enforcement-Action": "BLOCK",
+                    "X-Enforcement-Reason": enforcement_result.reason,
+                }
+            else:
+                safe_body = enforcement_result.safe_response_body or InlineEnforcementEngine.make_safe_response_body(
+                    reason=enforcement_result.reason,
+                    saas_app=saas_platform,
+                    action=action_name,
+                    policy_id=enforcement_result.policy_id,
+                    risk_score=enforcement_result.risk_score,
+                )
+                body_bytes = json.dumps(safe_body).encode("utf-8")
+                response_content_type = "application/json"
+                response_headers = {
+                    "Content-Type": response_content_type,
+                    "X-Enforcement-Action": "BLOCK",
+                    "X-Enforcement-Reason": enforcement_result.reason,
+                }
 
             # Halts flow and returns HTTP 403 Forbidden directly to client.
             # Upstream SaaS destination is NEVER contacted.
@@ -258,7 +280,6 @@ class APIMonitorProxy:
             flow.metadata["enforcement_blocked"] = True
 
             # Emit blocked event telemetry to backend
-            user_id = validation.user_id if validation.status == IdentityValidationStatus.VERIFIED else None
             session_id = validation.session_id or EventMapper.get_identity_from_headers(headers)
             blocked_event = EventModel(
                 event_id=event_id,
@@ -274,7 +295,7 @@ class APIMonitorProxy:
                     "path": path,
                     "query": query_str,
                     "status_code": 403,
-                    "content_type": "application/json",
+                    "content_type": response_content_type,
                     "request_size": len(flow.request.content) if flow.request.content else 0,
                     "response_size": len(body_bytes),
                     "headers": EventMapper.sanitize_headers(headers),

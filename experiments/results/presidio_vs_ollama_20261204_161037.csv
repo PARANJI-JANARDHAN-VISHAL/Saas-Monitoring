@@ -1,0 +1,10 @@
+entity,presidio_precision,presidio_recall,presidio_f1,presidio_accuracy,ollama_status,ollama_precision,ollama_recall,ollama_f1,ollama_accuracy
+AADHAAR,1.0,1.0,1.0,1.0,unavailable,,,,
+US_SSN,1.0,1.0,1.0,1.0,unavailable,,,,
+CREDIT_CARD,1.0,1.0,1.0,1.0,unavailable,,,,
+PASSWORD,1.0,1.0,1.0,1.0,unavailable,,,,
+EMAIL_ADDRESS,1.0,1.0,1.0,1.0,unavailable,,,,
+PHONE_NUMBER,1.0,1.0,1.0,1.0,unavailable,,,,
+PERSON,0.7333,0.7857,0.7586,0.86,unavailable,,,,
+IP_ADDRESS,1.0,1.0,1.0,1.0,unavailable,,,,
+DATE_TIME,1.0,1.0,1.0,1.0,unavailable,,,,

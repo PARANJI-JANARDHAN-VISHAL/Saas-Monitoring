@@ -15,8 +15,10 @@ Adheres strictly to the IEEE Access 2026 base research paper:
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+import html
 import logging
 from typing import Any, Dict, Optional, Set
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -123,6 +125,114 @@ class InlineEnforcementEngine:
         if risk_score is not None:
             body["risk_score"] = float(risk_score)
         return body
+
+    @classmethod
+    def wants_html_response(cls, headers: Optional[Dict[str, str]]) -> bool:
+        """Return True when the client Accept header requests an HTML browser page."""
+        if not headers or not isinstance(headers, dict):
+            return False
+        accept = ""
+        for k, v in headers.items():
+            if str(k).lower() == "accept" and isinstance(v, str):
+                accept = v.lower()
+                break
+        if "text/html" not in accept:
+            return False
+        # Respect explicit JSON-first API clients that also list text/html later
+        if "application/json" in accept and accept.find("application/json") < accept.find("text/html"):
+            return False
+        return True
+
+    @classmethod
+    def make_blocked_html_page(
+        cls,
+        reason: str,
+        saas_app: str,
+        action: str,
+        policy_id: Optional[str] = None,
+        risk_score: Optional[float] = None,
+        request_url: Optional[str] = None,
+        user_label: Optional[str] = None,
+        timestamp: Optional[str] = None,
+    ) -> str:
+        """Render an XSS-safe branded HTML Access Blocked interstitial (IEEE Figure 8)."""
+        service_labels = {
+            "google_drive": "Google Drive",
+            "onedrive": "Microsoft OneDrive",
+            "sharepoint": "Microsoft SharePoint",
+            "slack": "Slack",
+            "jira": "Jira",
+        }
+        service_name = service_labels.get(str(saas_app or "").lower(), str(saas_app or "Cloud SaaS"))
+        ts = timestamp or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+        # Strip query parameters / tokens from displayed URL
+        safe_url = ""
+        if request_url:
+            parts = urlsplit(str(request_url))
+            safe_url = f"{parts.scheme}://{parts.netloc}{parts.path}" if parts.scheme and parts.netloc else parts.path
+
+        esc_service = html.escape(service_name, quote=True)
+        esc_reason = html.escape(str(reason or "Security policy violation"), quote=True)
+        esc_action = html.escape(str(action or "ACCESS"), quote=True)
+        esc_policy = html.escape(str(policy_id or "POL-INLINE-BLOCK"), quote=True)
+        esc_ts = html.escape(str(ts), quote=True)
+        esc_url = html.escape(safe_url, quote=True)
+        esc_user = html.escape(str(user_label), quote=True) if user_label else ""
+        risk_html = (
+            f'<div class="meta-row"><span>Risk Score</span><strong>{float(risk_score):.1f} / 100</strong></div>'
+            if risk_score is not None
+            else ""
+        )
+        user_html = (
+            f'<div class="meta-row"><span>Identity</span><strong>{esc_user}</strong></div>'
+            if esc_user
+            else ""
+        )
+        url_html = (
+            f'<div class="url-box">URL: {esc_url}</div>'
+            if esc_url
+            else ""
+        )
+
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{esc_service} Access Blocked — Sentinel SaaS Monitor</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 48px 16px; }}
+    .card {{ max-width: 640px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-top: 4px solid #dc2626; border-radius: 12px; padding: 32px; box-shadow: 0 10px 25px rgba(15, 23, 42, 0.08); text-align: center; }}
+    .icon {{ display: inline-flex; align-items: center; justify-content: center; width: 48px; height: 48px; border-radius: 999px; background: #fef2f2; color: #dc2626; font-size: 24px; font-weight: 700; margin-bottom: 12px; }}
+    h1 {{ margin: 0 0 8px; font-size: 22px; color: #b91c1c; }}
+    .subtitle {{ margin: 0 0 20px; font-size: 14px; color: #475569; }}
+    .meta {{ text-align: left; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px 16px; margin-bottom: 16px; font-size: 13px; }}
+    .meta-row {{ display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid #e2e8f0; }}
+    .meta-row:last-child {{ border-bottom: none; }}
+    .meta-row span {{ color: #64748b; }}
+    .url-box {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #475569; background: #f1f5f9; border-radius: 6px; padding: 8px 10px; word-break: break-all; margin-bottom: 16px; }}
+    .footer {{ font-size: 12px; color: #64748b; margin-top: 12px; }}
+  </style>
+</head>
+<body>
+  <main class="card" role="main">
+    <div class="icon" aria-hidden="true">&#x26D4;</div>
+    <h1>{esc_service} Access Blocked</h1>
+    <p class="subtitle">Your access to {esc_service} has been restricted by Sentinel SaaS Security Monitor.</p>
+    <div class="meta">
+      <div class="meta-row"><span>Reason</span><strong>{esc_reason}</strong></div>
+      <div class="meta-row"><span>Action</span><strong>{esc_action}</strong></div>
+      <div class="meta-row"><span>Policy ID</span><strong>{esc_policy}</strong></div>
+      {user_html}
+      {risk_html}
+      <div class="meta-row"><span>Blocked At</span><strong>{esc_ts}</strong></div>
+    </div>
+    {url_html}
+    <p class="footer">Contact your system administrator if you believe this restriction was applied in error.</p>
+  </main>
+</body>
+</html>"""
 
     @classmethod
     def evaluate_local_rules(

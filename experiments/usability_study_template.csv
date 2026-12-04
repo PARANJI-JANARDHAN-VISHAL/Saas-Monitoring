@@ -1,0 +1,1 @@
+participant_id,order_group,condition,task_id,time_to_root_cause_min,time_to_remediation_min,correct_root_cause_0_or_1,false_escalation_0_or_1,q1_visibility,q2_root_cause,q3_relationships,q4_confidence,q5_readiness,notes

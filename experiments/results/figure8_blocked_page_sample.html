@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Google Drive Access Blocked — Sentinel SaaS Monitor</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 48px 16px; }
+    .card { max-width: 640px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-top: 4px solid #dc2626; border-radius: 12px; padding: 32px; box-shadow: 0 10px 25px rgba(15, 23, 42, 0.08); text-align: center; }
+    .icon { display: inline-flex; align-items: center; justify-content: center; width: 48px; height: 48px; border-radius: 999px; background: #fef2f2; color: #dc2626; font-size: 24px; font-weight: 700; margin-bottom: 12px; }
+    h1 { margin: 0 0 8px; font-size: 22px; color: #b91c1c; }
+    .subtitle { margin: 0 0 20px; font-size: 14px; color: #475569; }
+    .meta { text-align: left; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px 16px; margin-bottom: 16px; font-size: 13px; }
+    .meta-row { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid #e2e8f0; }
+    .meta-row:last-child { border-bottom: none; }
+    .meta-row span { color: #64748b; }
+    .url-box { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #475569; background: #f1f5f9; border-radius: 6px; padding: 8px 10px; word-break: break-all; margin-bottom: 16px; }
+    .footer { font-size: 12px; color: #64748b; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <main class="card" role="main">
+    <div class="icon" aria-hidden="true">&#x26D4;</div>
+    <h1>Google Drive Access Blocked</h1>
+    <p class="subtitle">Your access to Google Drive has been restricted by Sentinel SaaS Security Monitor.</p>
+    <div class="meta">
+      <div class="meta-row"><span>Reason</span><strong>destructive_action_invalid_or_expired_identity</strong></div>
+      <div class="meta-row"><span>Action</span><strong>DELETE</strong></div>
+      <div class="meta-row"><span>Policy ID</span><strong>POL-INLINE-DESTRUCTIVE-INVALID-TOKEN</strong></div>
+      
+      
+      <div class="meta-row"><span>Blocked At</span><strong>2026-12-04 16:17:47 UTC</strong></div>
+    </div>
+    <div class="url-box">URL: https://www.googleapis.com/drive/v3/files/payroll_master_2026</div>
+    <p class="footer">Contact your system administrator if you believe this restriction was applied in error.</p>
+  </main>
+</body>
+</html>

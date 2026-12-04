@@ -30,12 +30,15 @@ import {
   getPrivacyFindings,
   getRelationshipSummary,
   getSimilarFiles,
+  getUserFileRelationships,
+  getUsers,
   runOfflineAnalysis,
   scanOcrDocument,
   startOneDriveOAuth,
   syncDriveFiles,
   syncOneDriveFiles,
 } from '../api';
+import RelationshipTree from '../components/RelationshipTree';
 import { useAuth } from '../context/AuthContext';
 import {
   Badge,
@@ -84,6 +87,13 @@ export default function SensitiveFiles() {
   const [similarFiles, setSimilarFiles] = useState([]);
   const [fileRelationships, setFileRelationships] = useState(null);
   const [relSummary, setRelSummary] = useState(null);
+  const [treeMode, setTreeMode] = useState('file-to-user');
+  const [treeFileId, setTreeFileId] = useState('');
+  const [treeUserId, setTreeUserId] = useState('');
+  const [treeData, setTreeData] = useState(null);
+  const [treeLoading, setTreeLoading] = useState(false);
+  const [treeError, setTreeError] = useState('');
+  const [directoryUsers, setDirectoryUsers] = useState([]);
   const [fileLoading, setFileLoading] = useState(false);
   const [similarLoading, setSimilarLoading] = useState(false);
   const [fileError, setFileError] = useState('');
@@ -131,6 +141,57 @@ export default function SensitiveFiles() {
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    if (tab !== 'relationships') return;
+    if (user?.role === 'ADMIN') {
+      getUsers({ limit: 100 })
+        .then((res) => setDirectoryUsers(Array.isArray(res) ? res : []))
+        .catch(() => setDirectoryUsers([]));
+    } else if (user?.user_id) {
+      setDirectoryUsers([{ user_id: user.user_id, display_name: user.display_name || user.user_id, email: user.email }]);
+    }
+  }, [tab, user]);
+
+  const loadRelationshipTree = useCallback(async (mode, targetId) => {
+    if (!targetId) {
+      setTreeData(null);
+      setTreeError('');
+      return;
+    }
+    setTreeLoading(true);
+    setTreeError('');
+    try {
+      const res =
+        mode === 'user-to-file'
+          ? await getUserFileRelationships(targetId)
+          : await getFileUserRelationships(targetId);
+      setTreeData(res || null);
+    } catch (err) {
+      setTreeData(null);
+      setTreeError(errorMessage(err, 'Could not load relationship tree data.'));
+    } finally {
+      setTreeLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab !== 'relationships') return;
+    if (treeMode === 'file-to-user') {
+      const target = treeFileId || files[0]?.file_id || '';
+      if (target && target !== treeFileId) setTreeFileId(target);
+      loadRelationshipTree('file-to-user', target);
+    } else {
+      const defaultUser =
+        treeUserId ||
+        relSummary?.top_active_users?.[0]?.user_id ||
+        directoryUsers[0]?.user_id ||
+        user?.user_id ||
+        '';
+      if (defaultUser && defaultUser !== treeUserId) setTreeUserId(defaultUser);
+      loadRelationshipTree('user-to-file', defaultUser);
+    }
+  }, [tab, treeMode, treeFileId, treeUserId, files, relSummary, directoryUsers, user, loadRelationshipTree]);
 
   useEffect(() => {
     getOcrStatus()
@@ -644,6 +705,73 @@ export default function SensitiveFiles() {
             </div>
           </div>
 
+          {/* Interactive Figures 3 & 4 Relationship Tree Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/40 p-3">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className={treeMode === 'file-to-user' ? btnPrimary : btnSecondary}
+                onClick={() => setTreeMode('file-to-user')}
+              >
+                File-to-User Tree (Fig. 3)
+              </button>
+              <button
+                type="button"
+                className={treeMode === 'user-to-file' ? btnPrimary : btnSecondary}
+                onClick={() => setTreeMode('user-to-file')}
+              >
+                User-to-File Tree (Fig. 4)
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2 min-w-[240px]">
+              {treeMode === 'file-to-user' ? (
+                <select
+                  aria-label="Select file for File-to-User tree"
+                  value={treeFileId}
+                  onChange={(e) => setTreeFileId(e.target.value)}
+                  className={`${selectClass} w-64`}
+                >
+                  <option value="">Select cloud file…</option>
+                  {files.map((f) => (
+                    <option key={f.file_id} value={f.file_id}>
+                      {f.name} ({f.sensitivity_tier || 'SAFE'})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <select
+                  aria-label="Select user for User-to-File tree"
+                  value={treeUserId}
+                  onChange={(e) => setTreeUserId(e.target.value)}
+                  className={`${selectClass} w-64`}
+                >
+                  <option value="">Select user…</option>
+                  {directoryUsers.map((u) => (
+                    <option key={u.user_id} value={u.user_id}>
+                      {u.email || u.display_name || u.user_id}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          </div>
+
+          <RelationshipTree
+            mode={treeMode}
+            data={treeData}
+            loading={treeLoading}
+            error={treeError}
+            onSelectUser={(uid) => {
+              setTreeUserId(uid);
+              setTreeMode('user-to-file');
+            }}
+            onSelectFile={(fid) => {
+              setTreeFileId(fid);
+              setTreeMode('file-to-user');
+            }}
+          />
+
           <div className="overflow-x-auto">
             <table className="soc-table">
               <thead>
@@ -675,7 +803,17 @@ export default function SensitiveFiles() {
                         Select file to map user access interactions
                       </span>
                     </td>
-                    <td className="text-right">
+                    <td className="text-right space-x-2">
+                      <button
+                        type="button"
+                        className={btnSecondary}
+                        onClick={() => {
+                          setTreeFileId(file.file_id);
+                          setTreeMode('file-to-user');
+                        }}
+                      >
+                        Show Tree
+                      </button>
                       <button
                         type="button"
                         className={btnSecondary}

@@ -1,0 +1,50 @@
+{
+  "demonstration": "mitm_proxy_end_to_end_validation",
+  "timestamp_utc": "2026-12-04T16:17:47.757942+00:00",
+  "ingested_blocked_events_in_db": 2,
+  "scenarios": {
+    "sni_selective_bypass": {
+      "personal_banking_host": "online.chase.com",
+      "personal_bypassed": true,
+      "sanctioned_saas_host": "www.googleapis.com",
+      "saas_intercepted": true,
+      "sni_bypassed_count": 1,
+      "latency_ms": 0.658
+    },
+    "allowed_benign_saas": {
+      "method": "GET",
+      "saas_app": "google_drive",
+      "forwarded_upstream": true,
+      "latency_ms": 111.99
+    },
+    "blocked_browser_html_fig8": {
+      "status_code": 403,
+      "content_type": "text/html; charset=utf-8",
+      "x_frame_options": "DENY",
+      "x_content_type_options": "nosniff",
+      "contains_branded_heading": true,
+      "query_secret_stripped": true,
+      "bearer_secret_stripped": true,
+      "latency_ms": 3.612
+    },
+    "blocked_api_json": {
+      "status_code": 403,
+      "content_type": "application/json",
+      "policy_action": "BLOCK",
+      "policy_id": "POL-INLINE-DESTRUCTIVE-INVALID-TOKEN",
+      "status": "BLOCKED",
+      "latency_ms": 2.216
+    },
+    "restricted_user_inline_block": {
+      "decision": "BLOCK",
+      "status_code": 403,
+      "policy_id": "POL-INLINE-RESTRICTED-USER",
+      "reason": "user_account_restricted",
+      "latency_ms": 0.016
+    }
+  },
+  "limitations": [
+    "Executed via real APIMonitorProxy + FastAPI ASGI transport with in-memory MockDatabase (no external WAN RTT or OS-level browser proxy certificate installation required).",
+    "For live browser TLS interception on a laptop, run `python scripts/run_proxy.py`, install mitmproxy's local CA cert, and configure browser HTTP/HTTPS proxy to 127.0.0.1:8080."
+  ]
+}
