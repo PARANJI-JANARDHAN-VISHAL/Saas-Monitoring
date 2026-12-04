@@ -996,3 +996,120 @@ async def test_onedrive_oauth_api_start_callback_state_sync_and_disconnect(clien
     assert await db.system_config.find_one({"key": ONEDRIVE_TOKEN_CONFIG_KEY}) is None
 
 
+def test_list_files_skips_remote_folder_shortcuts_and_packages():
+    """Regression test: remoteItem folder shortcuts and OneNote packages must not be synced as 0-byte files."""
+    service = OneDriveService(
+        client_id="client-app-1",
+        client_secret="secret-val",
+        auth_mode="delegated",
+    )
+    service._token = "valid-access-token"
+    service._token_expires_at = datetime.now(timezone.utc).timestamp() + 3600
+    service._discovered_drive_id = "personal-drive-1"
+    service._drive_type = "personal"
+
+    resp = MagicMock(status_code=200)
+    resp.raise_for_status = MagicMock()
+    resp.json.return_value = {
+        "value": [
+            {
+                "id": "shortcut-remote-folder-1",
+                "name": "SharedFolderShortcut",
+                "size": 0,
+                "remoteItem": {"id": "rem-1", "folder": {"childCount": 3}, "size": 0},
+            },
+            {
+                "id": "onenote-pkg-1",
+                "name": "Notebook",
+                "size": 0,
+                "package": {"type": "oneNote"},
+            },
+            {
+                "id": "real-pdf-1",
+                "name": "Quarterly_Report.pdf",
+                "size": 20480,
+                "file": {"mimeType": "application/pdf"},
+            },
+        ]
+    }
+
+    with patch("app.services.onedrive.requests.get", return_value=resp):
+        records = service.list_files(recursive=True)
+
+    assert len(records) == 1
+    assert records[0]["id"] == "onedrive_real-pdf-1"
+    assert records[0]["mimeType"] == "application/pdf"
+    assert records[0]["size"] == 20480
+
+
+def test_delta_events_skips_non_file_shortcuts_but_preserves_deletes():
+    """Delta sync must skip non-file remoteItem shortcuts while still propagating deletions."""
+    service = OneDriveService(
+        client_id="client-app-1",
+        client_secret="secret-val",
+        auth_mode="delegated",
+    )
+    service._token = "valid-access-token"
+    service._token_expires_at = datetime.now(timezone.utc).timestamp() + 3600
+    service._discovered_drive_id = "personal-drive-1"
+    service._drive_type = "personal"
+
+    resp = MagicMock(status_code=200)
+    resp.raise_for_status = MagicMock()
+    resp.json.return_value = {
+        "value": [
+            {
+                "id": "shortcut-1",
+                "name": "Shortcut",
+                "size": 0,
+                "remoteItem": {"id": "rem-1", "folder": {}},
+            },
+            {
+                "id": "deleted-file-1",
+                "name": "Old.pdf",
+                "deleted": {"state": "deleted"},
+            },
+            {
+                "id": "real-doc-1",
+                "name": "Policy.docx",
+                "size": 4096,
+                "file": {"mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+            },
+        ],
+        "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=next",
+    }
+
+    with patch("app.services.onedrive.requests.get", return_value=resp):
+        changes, next_link = service.get_delta_events()
+
+    ids = [c["file_id"] for c in changes]
+    assert "onedrive_shortcut-1" not in ids
+    assert "onedrive_deleted-file-1" in ids
+    assert "onedrive_real-doc-1" in ids
+    assert next_link.endswith("token=next")
+
+
+def test_download_file_non_downloadable_returns_clear_sanitized_error():
+    """HTTP 404/406 on /content must raise a clear ValueError without leaking secrets or URLs."""
+    service = OneDriveService(
+        client_id="client-app-1",
+        client_secret="secret-val",
+        auth_mode="delegated",
+    )
+    service._token = "valid-access-token"
+    service._token_expires_at = datetime.now(timezone.utc).timestamp() + 3600
+    service._discovered_drive_id = "personal-drive-1"
+    service._drive_type = "personal"
+
+    resp_404 = MagicMock(status_code=404)
+    with patch("app.services.onedrive.requests.get", return_value=resp_404):
+        with pytest.raises(ValueError, match="not downloadable or was not found"):
+            service.download_file("onedrive_shortcut-1")
+
+    resp_406 = MagicMock(status_code=406)
+    with patch("app.services.onedrive.requests.get", return_value=resp_406):
+        with pytest.raises(ValueError, match="does not support content download"):
+            service.download_file("onedrive_pkg-1")
+
+
+

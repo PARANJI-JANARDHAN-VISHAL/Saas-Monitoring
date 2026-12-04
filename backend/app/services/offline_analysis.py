@@ -16,6 +16,7 @@ import asyncio
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional
 import uuid
 
@@ -383,13 +384,16 @@ async def _run_offline_analysis_locked(
                 break
 
         if last_exc is not None or raw_payload is None:
-            logger.warning("Could not download file %s (%s) for offline analysis: %s", file_id, filename, last_exc)
+            raw_err = str(last_exc) if last_exc else "Empty content stream"
+            safe_err = re.sub(r"https?://\S+", "[URL]", raw_err)
+            safe_err = re.sub(r"(?i)(bearer|token|secret|key)\s*[:=]\s*\S+", r"\1=[REDACTED]", safe_err)[:250]
+            logger.warning("Could not download file %s (%s) for offline analysis: %s", file_id, filename, safe_err)
             await db.files.update_one(
                 {"file_id": file_id},
                 {
                     "$set": {
                         "analysis_status": "FAILED",
-                        "analysis_error": str(last_exc)[:250] if last_exc else "Empty content stream",
+                        "analysis_error": safe_err,
                         "last_analyzed_at": datetime.now(timezone.utc),
                     }
                 },

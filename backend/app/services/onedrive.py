@@ -756,6 +756,21 @@ class OneDriveService:
         self._last_error = "Rate limit exceeded (429)"
         raise RuntimeError("OneDrive API rate limit exceeded")
 
+    @staticmethod
+    def _is_downloadable_file_item(item: Dict[str, Any]) -> bool:
+        """Return True only for real downloadable Microsoft Graph file DriveItems.
+
+        Excludes folders, OneNote/other packages, and remoteItem folder shortcuts
+        (which have no ``file`` facet, size 0, and return HTTP 404 on ``/content``).
+        """
+        if not isinstance(item, dict) or not item.get("id"):
+            return False
+        if "folder" in item or "package" in item:
+            return False
+        if "remoteItem" in item and not isinstance(item.get("file"), dict):
+            return False
+        return isinstance(item.get("file"), dict)
+
     def _normalize_drive_item(
         self,
         item: Dict[str, Any],
@@ -944,7 +959,13 @@ class OneDriveService:
                                 )
                             continue
 
-                        if not item.get("id"):
+                        if not self._is_downloadable_file_item(item):
+                            logger.debug(
+                                "Skipping non-file OneDrive item %s (package=%s, remoteItem=%s)",
+                                item.get("id"),
+                                "package" in item,
+                                "remoteItem" in item,
+                            )
                             continue
                         records.append(self._normalize_drive_item(item, effective_drive_id))
                         if len(records) >= max_items:
@@ -987,6 +1008,8 @@ class OneDriveService:
                 res_data = response.json()
                 for item in res_data.get("value", []):
                     if "folder" in item or not item.get("id"):
+                        continue
+                    if item.get("deleted") is None and not self._is_downloadable_file_item(item):
                         continue
                     normalized = self._normalize_drive_item(item, effective_drive_id)
                     mod_user = (item.get("lastModifiedBy") or {}).get("user") or {}
@@ -1046,7 +1069,13 @@ class OneDriveService:
         try:
             response = self._graph_get(download_url, stream=True, accept_json=False)
             if response.status_code == 404:
-                raise ValueError("The requested OneDrive document was not found or has been deleted.")
+                raise ValueError(
+                    "The requested OneDrive item is not downloadable or was not found (HTTP 404)."
+                )
+            if response.status_code in {400, 406}:
+                raise ValueError(
+                    f"The requested OneDrive item does not support content download (HTTP {response.status_code})."
+                )
 
             response.raise_for_status()
 
