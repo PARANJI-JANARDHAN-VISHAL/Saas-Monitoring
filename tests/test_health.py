@@ -49,6 +49,28 @@ async def test_root_endpoint(client, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_root_head_returns_200_without_body(client):
+    response = await client.head("/")
+    assert response.status_code == 200
+    assert response.content == b""
+
+
+@pytest.mark.asyncio
+async def test_health_head_returns_200_and_503_when_db_down(client, monkeypatch):
+    ok_response = await client.head("/health")
+    assert ok_response.status_code == 200
+    assert ok_response.content == b""
+
+    async def _down():
+        return False
+
+    monkeypatch.setattr("app.api.health.ping_database", _down)
+    down_response = await client.head("/health")
+    assert down_response.status_code == 503
+    assert down_response.content == b""
+
+
+@pytest.mark.asyncio
 async def test_system_health_reports_real_privacy_probe(client, db):
     await create_user("health-admin", role="ADMIN")
     token = (await login(client, "health-admin"))["access_token"]

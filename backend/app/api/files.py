@@ -2,14 +2,20 @@ from typing import List, Optional
 import asyncio
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
-from app.core.dependencies import get_current_active_user
+from app.core.dependencies import (
+    get_current_active_user,
+    get_current_admin_user,
+    require_admin_mfa_if_enabled,
+)
+from app.core.security import decrypt_oauth_secret, encrypt_oauth_secret
 from app.database.mongodb import get_database
 from app.metadata.vector import vector_service
 from app.models.file import FileModel
@@ -132,6 +138,167 @@ async def get_onedrive_status(
     return onedrive_service.get_status()
 
 
+@router.post("/files/onedrive/oauth/start")
+async def start_onedrive_oauth(
+    request: Request,
+    current_user: UserModel = Depends(require_admin_mfa_if_enabled),
+):
+    """Initiate admin-only delegated OAuth 2.0 authorization with PKCE S256 for personal OneDrive."""
+    db = get_database()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not connected")
+    if not onedrive_service.is_oauth_app_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="OneDrive OAuth client credentials (ONEDRIVE_CLIENT_ID / ONEDRIVE_CLIENT_SECRET) are not configured",
+        )
+
+    try:
+        auth_data = onedrive_service.build_authorization_url()
+    except RuntimeError as rerr:
+        raise HTTPException(status_code=503, detail=str(rerr)) from rerr
+
+    now = datetime.now(timezone.utc)
+    await db.oauth_states.insert_one(
+        {
+            "state": auth_data["state"],
+            "provider": "onedrive",
+            "user_id": current_user.user_id,
+            "code_verifier_enc": encrypt_oauth_secret(auth_data["code_verifier"]),
+            "redirect_uri": auth_data["redirect_uri"],
+            "created_at": now,
+            "expires_at": now + timedelta(minutes=10),
+        }
+    )
+    await record_audit(
+        db,
+        current_user.user_id,
+        current_user.role,
+        "onedrive.oauth.started",
+        "onedrive_oauth",
+        "delegated",
+        "success",
+        client_ip=request.client.host if request.client else None,
+    )
+    return {
+        "authorization_url": auth_data["authorization_url"],
+        "expires_in": 600,
+    }
+
+
+@router.get("/files/onedrive/oauth/callback")
+async def onedrive_oauth_callback(
+    request: Request,
+    code: Optional[str] = Query(default=None),
+    state: Optional[str] = Query(default=None),
+    error: Optional[str] = Query(default=None),
+    error_description: Optional[str] = Query(default=None),
+    current_user: UserModel = Depends(get_current_admin_user),
+):
+    """Handle Microsoft OAuth 2.0 redirect, validate state/PKCE, store encrypted tokens, and discover /me/drive."""
+    db = get_database()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not connected")
+
+    if error:
+        if state:
+            await db.oauth_states.delete_one({"state": state, "provider": "onedrive"})
+        safe_err = re.sub(r"[^A-Za-z0-9_.-]", "_", str(error))[:64]
+        await record_audit(
+            db,
+            current_user.user_id,
+            current_user.role,
+            "onedrive.oauth.connected",
+            "onedrive_oauth",
+            "delegated",
+            "failure",
+            reason=safe_err,
+            client_ip=request.client.host if request.client else None,
+        )
+        return RedirectResponse(url=f"/system-health?onedrive=error&reason={quote(safe_err)}", status_code=302)
+
+    if not code or not state:
+        raise HTTPException(status_code=400, detail="Missing authorization code or state parameter")
+
+    state_doc = await db.oauth_states.find_one_and_delete({"state": state, "provider": "onedrive"})
+    if not state_doc:
+        raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
+
+    now = datetime.now(timezone.utc)
+    expires_at = state_doc.get("expires_at")
+    if expires_at is not None:
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= now:
+            raise HTTPException(status_code=400, detail="OAuth state has expired; please restart authorization")
+
+    if state_doc.get("user_id") != current_user.user_id:
+        raise HTTPException(status_code=403, detail="OAuth state does not match authenticated administrator")
+
+    code_verifier = decrypt_oauth_secret(state_doc.get("code_verifier_enc"))
+    if not code_verifier:
+        raise HTTPException(status_code=400, detail="OAuth PKCE verifier could not be recovered")
+
+    try:
+        summary = await asyncio.to_thread(
+            onedrive_service.exchange_code_for_tokens,
+            code,
+            code_verifier,
+            state_doc.get("redirect_uri"),
+        )
+        await onedrive_service.persist_tokens_to_db(db, connected_by=current_user.user_id)
+    except Exception as exc:
+        await record_audit(
+            db,
+            current_user.user_id,
+            current_user.role,
+            "onedrive.oauth.connected",
+            "onedrive_oauth",
+            "delegated",
+            "failure",
+            reason=str(exc)[:200],
+            client_ip=request.client.host if request.client else None,
+        )
+        raise HTTPException(status_code=502, detail="OneDrive OAuth token exchange failed") from exc
+
+    await record_audit(
+        db,
+        current_user.user_id,
+        current_user.role,
+        "onedrive.oauth.connected",
+        "onedrive_oauth",
+        onedrive_service.drive_id or "delegated",
+        "success",
+        metadata={"drive_type": summary.get("drive_type")},
+        client_ip=request.client.host if request.client else None,
+    )
+    return RedirectResponse(url="/system-health?onedrive=connected", status_code=302)
+
+
+@router.post("/files/onedrive/oauth/disconnect")
+async def disconnect_onedrive_oauth(
+    request: Request,
+    current_user: UserModel = Depends(require_admin_mfa_if_enabled),
+):
+    """Revoke local OneDrive OAuth tokens and reset delegated connection state (ADMIN only)."""
+    db = get_database()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not connected")
+    onedrive_service.disconnect()
+    await onedrive_service.clear_tokens_in_db(db)
+    await record_audit(
+        db,
+        current_user.user_id,
+        current_user.role,
+        "onedrive.oauth.disconnected",
+        "onedrive_oauth",
+        "delegated",
+        "success",
+        client_ip=request.client.host if request.client else None,
+    )
+    return onedrive_service.get_status()
+
+
 @router.get("/files/onedrive/drives")
 async def get_onedrive_site_drives(
     site_id: Optional[str] = Query(default=None, max_length=128),
@@ -163,19 +330,25 @@ async def sync_onedrive_files(
         raise HTTPException(status_code=503, detail="Database not connected")
     try:
         records = await asyncio.to_thread(onedrive_service.list_files, 500, True)
+        await onedrive_service.sync_token_state_to_db(db)
         count = await persist_files(records)
         synced_ids = [item["id"] for item in records]
-        # Scope availability update to onedrive source and this drive_id
+        resolved_drive_id = onedrive_service.drive_id or (records[0].get("drive_id") if records else "")
+        # Scope availability update to onedrive source and this drive_id (or all onedrive if single personal drive)
+        drive_scope_filter = (
+            {"source": "onedrive", "drive_id": resolved_drive_id}
+            if resolved_drive_id
+            else {"source": "onedrive"}
+        )
         await db.files.update_many(
-            {"source": "onedrive", "drive_id": onedrive_service.drive_id,
-             "file_id": {"$nin": synced_ids}},
+            {**drive_scope_filter, "file_id": {"$nin": synced_ids}},
             {"$set": {"available": False}},
         )
-        await db.files.update_many(
-            {"source": "onedrive", "drive_id": onedrive_service.drive_id,
-             "file_id": {"$in": synced_ids}},
-            {"$set": {"available": True, "drive_id": onedrive_service.drive_id}},
-        )
+        if resolved_drive_id:
+            await db.files.update_many(
+                {**drive_scope_filter, "file_id": {"$in": synced_ids}},
+                {"$set": {"available": True, "drive_id": resolved_drive_id}},
+            )
         vector_items = [
             (
                 item["id"],
@@ -190,11 +363,12 @@ async def sync_onedrive_files(
         if vector_items:
             await asyncio.to_thread(vector_service.index_files_batch, vector_items)
         await record_audit(db, current_user.user_id, current_user.role, "onedrive.files.synced",
-                           "onedrive_drive", onedrive_service.drive_id, "success",
+                           "onedrive_drive", resolved_drive_id or None, "success",
                            metadata={"file_count": count},
                            client_ip=request.client.host if request.client else None)
         return {"synchronized": count}
     except RuntimeError as rerr:
+        await onedrive_service.sync_token_state_to_db(db)
         logger.warning("OneDrive configuration error during sync: %s", rerr)
         await record_audit(db, current_user.user_id, current_user.role, "onedrive.files.synced",
                            "onedrive_drive", onedrive_service.drive_id or None, "failure",
@@ -231,6 +405,7 @@ async def ingest_onedrive_delta_events(
         changes, next_delta_link = await asyncio.to_thread(
             onedrive_service.get_delta_events, delta_link
         )
+        await onedrive_service.sync_token_state_to_db(db)
         active_records = [c["file_record"] for c in changes if not c.get("deleted")]
         deleted_ids = [c["file_id"] for c in changes if c.get("deleted")]
 
@@ -341,6 +516,7 @@ async def ingest_onedrive_delta_events(
             "analysis": analysis_summary,
         }
     except RuntimeError as rerr:
+        await onedrive_service.sync_token_state_to_db(db)
         logger.warning("Microsoft Graph event ingestion failed: %s", rerr)
         await record_audit(
             db,
@@ -480,9 +656,12 @@ async def download_cloud_file(
         if source == "onedrive":
             provider_id = file.get("provider_file_id") or file_id
             content, content_type = await asyncio.to_thread(onedrive_service.download_file, provider_id)
+            await onedrive_service.sync_token_state_to_db(db)
         else:
             content, content_type = await asyncio.to_thread(drive_service.download_file, file_id)
     except RuntimeError as rerr:
+        if source == "onedrive":
+            await onedrive_service.sync_token_state_to_db(db)
         logger.warning("%s configuration error during download: %s", source, rerr)
         await record_audit(db, current_user.user_id, current_user.role, "file.download",
                            "file", file_id, "failure", reason=str(rerr),

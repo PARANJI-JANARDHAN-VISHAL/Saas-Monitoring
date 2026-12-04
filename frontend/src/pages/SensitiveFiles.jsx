@@ -26,12 +26,15 @@ import {
   getFiles,
   getOcrStatus,
   getOfflineAnalysisJob,
+  getOneDriveStatus,
   getPrivacyFindings,
   getRelationshipSummary,
   getSimilarFiles,
   runOfflineAnalysis,
   scanOcrDocument,
+  startOneDriveOAuth,
   syncDriveFiles,
+  syncOneDriveFiles,
 } from '../api';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -70,6 +73,8 @@ export default function SensitiveFiles() {
   const [fileQuery, setFileQuery] = useState('');
   const [findingCategory, setFindingCategory] = useState('');
   const [syncing, setSyncing] = useState(false);
+  const [oneDriveSyncing, setOneDriveSyncing] = useState(false);
+  const [oneDriveStatus, setOneDriveStatus] = useState(null);
   const [downloadError, setDownloadError] = useState('');
   const [offlineBusy, setOfflineBusy] = useState(false);
   const [offlineNotice, setOfflineNotice] = useState('');
@@ -101,16 +106,18 @@ export default function SensitiveFiles() {
       else setLoading(true);
       setError('');
       try {
-        const [fileResult, findingResult, summaryResult, relsResult] = await Promise.all([
+        const [fileResult, findingResult, summaryResult, relsResult, odStatusResult] = await Promise.all([
           getFiles({ limit: 100 }),
           getPrivacyFindings({ limit: 200, category: findingCategory || undefined }),
           getFileAnalysisSummary().catch(() => null),
           getRelationshipSummary().catch(() => null),
+          getOneDriveStatus().catch(() => null),
         ]);
         setFiles(Array.isArray(fileResult) ? fileResult : []);
         setFindings(Array.isArray(findingResult) ? findingResult : []);
         if (summaryResult) setAnalysisSummary(summaryResult);
         if (relsResult) setRelSummary(relsResult);
+        if (odStatusResult) setOneDriveStatus(odStatusResult);
       } catch (err) {
         setError(errorMessage(err, 'Could not load file metadata or PII findings.'));
       } finally {
@@ -184,6 +191,34 @@ export default function SensitiveFiles() {
       setError(errorMessage(err, 'Could not synchronize Google Drive metadata.'));
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const syncOneDrive = async () => {
+    setOneDriveSyncing(true);
+    setError('');
+    try {
+      await syncOneDriveFiles();
+      await load({ silent: true });
+    } catch (err) {
+      setError(errorMessage(err, 'Could not synchronize Microsoft OneDrive metadata.'));
+    } finally {
+      setOneDriveSyncing(false);
+    }
+  };
+
+  const connectOneDrive = async () => {
+    setOneDriveSyncing(true);
+    setError('');
+    try {
+      const res = await startOneDriveOAuth();
+      if (res?.authorization_url) {
+        window.location.assign(res.authorization_url);
+      }
+    } catch (err) {
+      setError(errorMessage(err, 'Could not initiate OneDrive authorization.'));
+    } finally {
+      setOneDriveSyncing(false);
     }
   };
 
@@ -450,13 +485,26 @@ export default function SensitiveFiles() {
 
           <Panel
             title="Cloud file metadata & content analysis"
-            subtitle="Shared Google Drive folder. Downloads are mediated and authorized by the backend."
+            subtitle="Shared Google Drive folder and connected Microsoft OneDrive. Downloads are mediated and authorized by the backend."
             actions={
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 {user?.role === 'ADMIN' ? (
-                  <button className={btnSecondary} onClick={syncFiles} disabled={syncing}>
-                    <RefreshCw size={14} className={syncing ? 'animate-spin' : ''} /> Sync Drive
-                  </button>
+                  <>
+                    <button className={btnSecondary} onClick={syncFiles} disabled={syncing}>
+                      <RefreshCw size={14} className={syncing ? 'animate-spin' : ''} /> Sync Drive
+                    </button>
+                    {oneDriveStatus?.oauth_app_configured &&
+                    !oneDriveStatus?.oauth_connected &&
+                    oneDriveStatus?.auth_mode !== 'app_only' ? (
+                      <button className={btnSecondary} onClick={connectOneDrive} disabled={oneDriveSyncing}>
+                        Connect OneDrive
+                      </button>
+                    ) : (
+                      <button className={btnSecondary} onClick={syncOneDrive} disabled={oneDriveSyncing}>
+                        <RefreshCw size={14} className={oneDriveSyncing ? 'animate-spin' : ''} /> Sync OneDrive
+                      </button>
+                    )}
+                  </>
                 ) : null}
                 <SearchInput value={fileQuery} onChange={setFileQuery} placeholder="Filter by file, owner or type" className="w-72" />
               </div>

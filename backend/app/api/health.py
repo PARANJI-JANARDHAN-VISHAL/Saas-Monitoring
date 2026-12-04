@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime, timezone
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 from fastapi.responses import JSONResponse
 
 from app.database.mongodb import ping_database
@@ -11,6 +11,13 @@ from app.privacy.presidio_analyzer import get_privacy_engine_status
 router = APIRouter()
 
 APP_VERSION = "2.0.0"
+
+
+@router.head("/health", include_in_schema=False)
+async def health_check_head():
+    """Lightweight HEAD probe for load balancers and platform health checks."""
+    database_ok = await ping_database()
+    return Response(status_code=200 if database_ok else 503)
 
 
 @router.get("/health")

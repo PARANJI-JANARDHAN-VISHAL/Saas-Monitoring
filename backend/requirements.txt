@@ -8,9 +8,10 @@ pydantic-settings>=2.3
 python-multipart>=0.0.9
 email-validator>=2.0
 
-# Authentication
+# Authentication & OAuth token encryption
 bcrypt>=4.1
 PyJWT>=2.8
+cryptography>=42.0
 
 # Transport / integrations
 certifi

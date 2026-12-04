@@ -240,6 +240,12 @@ class MockCollection:
                 return type("DeleteResult", (), {"deleted_count": 1})()
         return type("DeleteResult", (), {"deleted_count": 0})()
 
+    async def find_one_and_delete(self, query):
+        for i, d in enumerate(self.docs):
+            if _matches(d, query):
+                return copy.deepcopy(self.docs.pop(i))
+        return None
+
     async def delete_many(self, query):
         orig_len = len(self.docs)
         self.docs = [d for d in self.docs if not _matches(d, query)]

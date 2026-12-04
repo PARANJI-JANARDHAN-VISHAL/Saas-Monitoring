@@ -2,7 +2,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
@@ -45,6 +45,11 @@ async def lifespan(app: FastAPI):
             await vector_service.hydrate_from_mongodb(db)
         except Exception as exc:
             logger.warning("Could not hydrate vectors on startup: %s", exc)
+        try:
+            from app.services.onedrive import onedrive_service
+            await onedrive_service.hydrate_from_mongodb(db)
+        except Exception as exc:
+            logger.warning("Could not hydrate OneDrive OAuth state on startup: %s", exc)
     scheduler_stop = asyncio.Event()
     scheduler_task = None
     if settings.APP_ENV != "test":
@@ -132,6 +137,11 @@ app.include_router(demo.router, prefix=settings.API_V1_STR + "/demo", tags=["dem
 app.include_router(investigation.router, prefix=settings.API_V1_STR, tags=["investigation"])
 app.include_router(relationships.router, prefix=settings.API_V1_STR, tags=["relationships"])
 app.include_router(system.router, prefix=settings.API_V1_STR, tags=["system"])
+
+
+@app.head("/", include_in_schema=False)
+async def root_head():
+    return Response(status_code=200)
 
 
 @app.get("/")

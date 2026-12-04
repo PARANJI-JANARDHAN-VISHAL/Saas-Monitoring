@@ -77,14 +77,75 @@ async def test_admin_credentials_not_synced_by_default(db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_production_bootstrap_refuses_weak_default_password(db, monkeypatch):
+async def test_production_bootstrap_refuses_weak_default_password(db, monkeypatch, caplog):
     monkeypatch.setattr("app.database.mongodb.is_test_database", lambda: False)
     monkeypatch.setattr("app.core.config.settings.APP_ENV", "production")
     monkeypatch.setattr("app.core.config.settings.ADMIN_PASSWORD", "admin123")
 
-    await ensure_initial_admin()
+    with caplog.at_level("ERROR", logger="app.database.mongodb"):
+        await ensure_initial_admin()
 
     assert await db.users.count_documents({"role": "ADMIN"}) == 0
+    assert any("weak ADMIN_PASSWORD" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_production_startup_with_existing_admin_and_default_password_emits_no_error(
+    db, monkeypatch, caplog
+):
+    """Normal production startup with an existing admin must not emit weak ADMIN_PASSWORD errors."""
+    monkeypatch.setattr("app.database.mongodb.is_test_database", lambda: False)
+    monkeypatch.setattr("app.core.config.settings.APP_ENV", "production")
+    monkeypatch.setattr("app.core.config.settings.ADMIN_PASSWORD", "admin123")
+    monkeypatch.setattr("app.core.config.settings.AUTO_SYNC_ADMIN_CREDENTIALS", False)
+
+    existing_hash = bcrypt.hashpw(b"ExistingProdAdminPass!2026", bcrypt.gensalt(rounds=4)).decode("ascii")
+    await db.users.insert_one(
+        {
+            "user_id": "admin",
+            "email": "admin@admin.com",
+            "role": "ADMIN",
+            "is_active": True,
+            "hashed_password": existing_hash,
+            "must_change_password": False,
+        }
+    )
+
+    with caplog.at_level("WARNING", logger="app.database.mongodb"):
+        await ensure_initial_admin()
+
+    admin = await db.users.find_one({"user_id": "admin"})
+    assert admin["hashed_password"] == existing_hash
+    assert admin["must_change_password"] is False
+    assert caplog.records == []
+
+
+@pytest.mark.asyncio
+async def test_production_auto_sync_refuses_weak_password(db, monkeypatch, caplog):
+    """Explicit production credential sync must still refuse a weak ADMIN_PASSWORD."""
+    monkeypatch.setattr("app.database.mongodb.is_test_database", lambda: False)
+    monkeypatch.setattr("app.core.config.settings.APP_ENV", "production")
+    monkeypatch.setattr("app.core.config.settings.ADMIN_PASSWORD", "admin123")
+    monkeypatch.setattr("app.core.config.settings.AUTO_SYNC_ADMIN_CREDENTIALS", True)
+
+    old_hash = bcrypt.hashpw(b"old_temp_pwd", bcrypt.gensalt(rounds=4)).decode("ascii")
+    await db.users.insert_one(
+        {
+            "user_id": "admin",
+            "email": "admin@admin.com",
+            "role": "ADMIN",
+            "is_active": True,
+            "hashed_password": old_hash,
+            "must_change_password": True,
+        }
+    )
+
+    with caplog.at_level("ERROR", logger="app.database.mongodb"):
+        await ensure_initial_admin()
+
+    admin = await db.users.find_one({"user_id": "admin"})
+    assert admin["hashed_password"] == old_hash
+    assert any("weak ADMIN_PASSWORD" in rec.message for rec in caplog.records)
 
 
 @pytest.mark.asyncio

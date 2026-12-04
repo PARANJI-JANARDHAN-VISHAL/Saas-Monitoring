@@ -7,6 +7,7 @@ failed because password hashing raised an exception at runtime).
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 import secrets
@@ -15,6 +16,7 @@ from typing import Any, Optional
 
 import bcrypt
 import jwt
+from cryptography.fernet import Fernet, InvalidToken
 
 from app.core.config import settings
 
@@ -121,3 +123,23 @@ def hash_token(raw: str) -> str:
 
 def constant_time_compare(a: str, b: str) -> bool:
     return secrets.compare_digest(a or "", b or "")
+
+
+def _fernet_for_oauth() -> Fernet:
+    key_material = hashlib.sha256(f"onedrive-oauth-token:{SECRET_KEY}".encode("utf-8")).digest()
+    return Fernet(base64.urlsafe_b64encode(key_material))
+
+
+def encrypt_oauth_secret(secret: str) -> str:
+    """Encrypt an OAuth access/refresh token or PKCE verifier at rest."""
+    return _fernet_for_oauth().encrypt(secret.encode("utf-8")).decode("utf-8")
+
+
+def decrypt_oauth_secret(token: Optional[str]) -> Optional[str]:
+    """Decrypt a stored OAuth token or PKCE verifier; return None if invalid."""
+    if not token:
+        return None
+    try:
+        return _fernet_for_oauth().decrypt(token.encode("utf-8")).decode("utf-8")
+    except (InvalidToken, Exception):
+        return None

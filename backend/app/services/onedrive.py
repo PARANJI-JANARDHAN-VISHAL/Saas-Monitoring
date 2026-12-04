@@ -1,30 +1,36 @@
 """Microsoft OneDrive / SharePoint integration service using Microsoft Graph API.
 
 Supports multi-cloud SaaS security monitoring:
-- OAuth2 Client Credentials authentication against Microsoft Entra ID (Azure AD).
-- Read-only metadata discovery with pagination support.
-- Safe in-memory content retrieval for offline content inspection.
-- Provider-aware identity normalization preventing ID collisions with Google Drive.
-- Never stores credentials or raw file payloads in persistent logs or vector representations.
-
-Required Microsoft Entra ID Application Permission:
-- Files.Read.All (Application type, requires Entra ID administrator consent).
+- Delegated OAuth 2.0 Authorization Code flow with PKCE (S256) for personal
+  Microsoft OneDrive accounts (`common` / `consumers` authority, `/me/drive`).
+- OAuth2 Client Credentials authentication against Microsoft Entra ID for
+  organizational SharePoint / OneDrive for Business libraries.
+- Encrypted MongoDB storage of OAuth access/refresh tokens (Fernet) with
+  refresh-token rotation, expiration, revocation, and disconnect handling.
+- Read-only metadata discovery, delta event ingestion, permission inspection,
+  and in-memory content retrieval for offline inspection.
 """
 
 from __future__ import annotations
 
+import base64
 from collections import deque
 from datetime import datetime, timezone
+import hashlib
 import io
 import logging
 import os
 import re
+import secrets
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlencode
 
 import requests
 
 from app.core.config import settings
+from app.core.security import decrypt_oauth_secret, encrypt_oauth_secret
 
 logger = logging.getLogger(__name__)
 
@@ -32,24 +38,44 @@ REQUEST_TIMEOUT_SECONDS = 15
 MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024  # 100MB bound
 MAX_RATE_LIMIT_SLEEP_SECONDS = 2.0
 MAX_GRAPH_RETRIES = 2
+DEFAULT_DELEGATED_SCOPES = "Files.Read offline_access User.Read"
+ONEDRIVE_TOKEN_CONFIG_KEY = "onedrive_oauth_tokens"
 
 
-def _scrub_microsoft_secrets(text: str) -> str:
-    """Redact client secrets or bearer tokens if ever present in exception strings."""
+def _scrub_microsoft_secrets(text: str, extra_secrets: Tuple[Optional[str], ...] = ()) -> str:
+    """Redact client secrets or bearer/refresh tokens if ever present in exception strings."""
     cleaned = str(text or "")
-    for candidate in (
+    candidates = [
         os.environ.get("ONEDRIVE_CLIENT_SECRET", ""),
         getattr(settings, "ONEDRIVE_CLIENT_SECRET", ""),
-    ):
+        *extra_secrets,
+    ]
+    for candidate in candidates:
         val = (candidate or "").strip()
         if val:
             cleaned = cleaned.replace(val, "[REDACTED]")
     cleaned = re.sub(r"(?i)bearer\s+[A-Za-z0-9._-]+", "Bearer [REDACTED]", cleaned)
+    cleaned = re.sub(
+        r"(?i)(refresh_token|access_token|client_secret|code_verifier)=[^\s&'\"]+",
+        r"\1=[REDACTED]",
+        cleaned,
+    )
     return cleaned
 
 
+def _mask_account_label(raw: Optional[str]) -> Optional[str]:
+    val = (raw or "").strip()
+    if not val:
+        return None
+    if "@" in val:
+        local, domain = val.split("@", 1)
+        prefix = local[:2] if len(local) >= 2 else local[:1]
+        return f"{prefix}***@{domain}"
+    return val[:64]
+
+
 class OneDriveService:
-    """Modular Microsoft Graph API client for OneDrive / SharePoint document libraries."""
+    """Modular Microsoft Graph API client for personal OneDrive and SharePoint libraries."""
 
     def __init__(
         self,
@@ -58,19 +84,39 @@ class OneDriveService:
         client_secret: Optional[str] = None,
         drive_id: Optional[str] = None,
         site_id: Optional[str] = None,
+        auth_mode: Optional[str] = None,
+        authority: Optional[str] = None,
+        redirect_uri: Optional[str] = None,
+        scopes: Optional[str] = None,
     ) -> None:
         self._tenant_id = tenant_id
         self._client_id = client_id
         self._client_secret = client_secret
         self._drive_id = drive_id
         self._site_id = site_id
+        self._auth_mode = auth_mode
+        self._authority = authority
+        self._redirect_uri = redirect_uri
+        self._scopes = scopes
 
         self._token: Optional[str] = None
+        self._refresh_token: Optional[str] = None
         self._token_expires_at: float = 0.0
+        self._token_scope: Optional[str] = None
+        self._discovered_drive_id: Optional[str] = None
+        self._drive_type: Optional[str] = None
+        self._account_label: Optional[str] = None
+        self._tokens_dirty: bool = False
+        self._tokens_revoked: bool = False
+        self._token_lock = threading.RLock()
+
         self._last_status: str = "not_configured"
         self._last_error: Optional[str] = None
         self._last_sync_at: Optional[datetime] = None
         self._last_delivery_at: Optional[datetime] = None
+
+    def _raw_drive_id_setting(self) -> str:
+        return (self._drive_id or os.environ.get("ONEDRIVE_DRIVE_ID") or getattr(settings, "ONEDRIVE_DRIVE_ID", "")).strip()
 
     @property
     def tenant_id(self) -> str:
@@ -86,25 +132,138 @@ class OneDriveService:
 
     @property
     def drive_id(self) -> str:
-        return (self._drive_id or os.environ.get("ONEDRIVE_DRIVE_ID") or getattr(settings, "ONEDRIVE_DRIVE_ID", "")).strip()
+        return (self._raw_drive_id_setting() or self._discovered_drive_id or "").strip()
 
     @property
     def site_id(self) -> str:
         return (self._site_id or os.environ.get("ONEDRIVE_SITE_ID") or getattr(settings, "ONEDRIVE_SITE_ID", "")).strip()
 
+    @property
+    def auth_mode(self) -> str:
+        val = (self._auth_mode or os.environ.get("ONEDRIVE_AUTH_MODE") or getattr(settings, "ONEDRIVE_AUTH_MODE", "auto")).strip().lower()
+        return val if val in {"auto", "delegated", "app_only"} else "auto"
+
+    @property
+    def authority(self) -> str:
+        explicit = (self._authority or os.environ.get("ONEDRIVE_AUTHORITY") or getattr(settings, "ONEDRIVE_AUTHORITY", "")).strip()
+        if explicit:
+            return explicit
+        if self.tenant_id.lower() in {"common", "consumers", "organizations"}:
+            return self.tenant_id.lower()
+        return "common"
+
+    @property
+    def redirect_uri(self) -> str:
+        return (
+            self._redirect_uri
+            or os.environ.get("ONEDRIVE_REDIRECT_URI")
+            or getattr(settings, "ONEDRIVE_REDIRECT_URI", "http://localhost:5173/api/files/onedrive/oauth/callback")
+        ).strip()
+
+    @property
+    def scopes(self) -> str:
+        raw = (
+            self._scopes
+            or os.environ.get("ONEDRIVE_SCOPES")
+            or getattr(settings, "ONEDRIVE_SCOPES", DEFAULT_DELEGATED_SCOPES)
+        ).strip()
+        return raw or DEFAULT_DELEGATED_SCOPES
+
+    def is_delegated_mode(self) -> bool:
+        """Return True when delegated OAuth 2.0 (personal/user OneDrive) should be used."""
+        mode = self.auth_mode
+        if mode == "delegated":
+            return True
+        if mode == "app_only":
+            return False
+        if self._refresh_token or self._drive_type == "personal":
+            return True
+        if self.tenant_id.lower() in {"common", "consumers"}:
+            return True
+        if self.tenant_id and self.client_id and self.client_secret and self._raw_drive_id_setting():
+            return False
+        return True
+
+    def is_oauth_app_configured(self) -> bool:
+        """Return True when the Entra client ID and client secret are present."""
+        return bool(self.client_id and self.client_secret)
+
+    def is_oauth_connected(self) -> bool:
+        """Return True when a delegated refresh token or valid access token is active."""
+        with self._token_lock:
+            return bool(self._refresh_token or (self._token and time.time() < self._token_expires_at))
+
+    def has_dirty_tokens(self) -> bool:
+        return self._tokens_dirty or self._tokens_revoked
+
     def is_configured(self) -> bool:
-        """Check if all required Microsoft Graph API credentials are configured."""
-        return bool(self.tenant_id and self.client_id and self.client_secret and self.drive_id)
+        """Check if required Microsoft Graph credentials (and delegated auth, if applicable) are ready."""
+        if not self.is_delegated_mode():
+            return bool(self.tenant_id and self.client_id and self.client_secret and self._raw_drive_id_setting())
+        return bool(self.is_oauth_app_configured() and self.is_oauth_connected())
 
     def get_status(self) -> Dict[str, Any]:
         """Return non-sensitive configuration status and runtime health."""
+        delegated = self.is_delegated_mode()
+        oauth_app_configured = self.is_oauth_app_configured()
+        oauth_connected = self.is_oauth_connected() if delegated else False
+        creds_present = oauth_app_configured if delegated else bool(self.tenant_id and self.client_id and self.client_secret)
         base_flags = {
+            "auth_mode": "delegated" if delegated else "app_only",
+            "oauth_app_configured": oauth_app_configured,
+            "oauth_connected": oauth_connected,
+            "drive_type": self._drive_type,
+            "account_label": self._account_label,
             "drive_configured": bool(self.drive_id),
             "site_configured": bool(self.site_id),
-            "credentials_present": bool(self.tenant_id and self.client_id and self.client_secret),
+            "credentials_present": creds_present,
+            "needs_reconnect": bool(delegated and self._tokens_revoked),
             "last_sync_at": self._last_sync_at,
             "last_delivery_at": self._last_delivery_at,
         }
+        if delegated:
+            if not oauth_app_configured:
+                return {
+                    "configured": False,
+                    "state": "NOT CONFIGURED",
+                    "status": "not_configured",
+                    "verified": False,
+                    **base_flags,
+                }
+            if self._last_status in {"failed", "error"}:
+                return {
+                    "configured": True,
+                    "state": "ERROR",
+                    "status": "error",
+                    "verified": False,
+                    "error": self._last_error or "Microsoft Graph API failure",
+                    "last_error": self._last_error or "Microsoft Graph API failure",
+                    **base_flags,
+                }
+            if not oauth_connected:
+                return {
+                    "configured": True,
+                    "state": "CONFIGURED",
+                    "status": "configured",
+                    "verified": False,
+                    **base_flags,
+                }
+            if self._last_status == "connected" or self._last_sync_at is not None or self._last_delivery_at is not None:
+                return {
+                    "configured": True,
+                    "state": "CONNECTED",
+                    "status": "connected",
+                    "verified": True,
+                    **base_flags,
+                }
+            return {
+                "configured": True,
+                "state": "CONFIGURED",
+                "status": "configured",
+                "verified": False,
+                **base_flags,
+            }
+
         if not self.is_configured():
             return {
                 "configured": False,
@@ -139,17 +298,343 @@ class OneDriveService:
             **base_flags,
         }
 
-    def get_access_token(self) -> str:
-        """Retrieve or refresh Microsoft Graph OAuth2 application access token.
+    @staticmethod
+    def _generate_pkce_pair() -> Tuple[str, str]:
+        """Generate RFC 7636 PKCE verifier and S256 challenge."""
+        verifier = secrets.token_urlsafe(64)
+        digest = hashlib.sha256(verifier.encode("ascii")).digest()
+        challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+        return verifier, challenge
 
-        Requires Microsoft Entra ID admin consent for Files.Read.All.
-        """
+    def build_authorization_url(self, redirect_uri: Optional[str] = None) -> Dict[str, str]:
+        """Construct delegated Microsoft OAuth 2.0 authorization URL with PKCE S256 & state."""
+        if not self.is_oauth_app_configured():
+            raise RuntimeError("OneDrive OAuth app credentials (client ID/secret) are not configured")
+        resolved_redirect = (redirect_uri or self.redirect_uri).strip()
+        if not resolved_redirect:
+            raise RuntimeError("ONEDRIVE_REDIRECT_URI is not configured")
+
+        state = secrets.token_urlsafe(32)
+        verifier, challenge = self._generate_pkce_pair()
+        params = {
+            "client_id": self.client_id,
+            "response_type": "code",
+            "redirect_uri": resolved_redirect,
+            "response_mode": "query",
+            "scope": self.scopes,
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "prompt": "select_account",
+        }
+        auth_url = f"https://login.microsoftonline.com/{self.authority}/oauth2/v2.0/authorize?{urlencode(params)}"
+        return {
+            "authorization_url": auth_url,
+            "state": state,
+            "code_verifier": verifier,
+            "redirect_uri": resolved_redirect,
+        }
+
+    def _discover_personal_drive(self, access_token: str) -> Dict[str, Optional[str]]:
+        """Discover personal OneDrive metadata via /v1.0/me/drive (and optional /v1.0/me)."""
+        headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
+        drive_resp = requests.get(
+            "https://graph.microsoft.com/v1.0/me/drive",
+            headers=headers,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            verify=True,
+        )
+        drive_resp.raise_for_status()
+        drive_data = drive_resp.json() if hasattr(drive_resp, "json") else {}
+        if not isinstance(drive_data, dict) or not drive_data.get("id"):
+            raise RuntimeError("Microsoft Graph /me/drive returned no drive ID")
+
+        discovered_id = str(drive_data["id"]).strip()
+        drive_type = str(drive_data.get("driveType") or "personal").strip()
+        owner_user = (drive_data.get("owner") or {}).get("user") or {}
+        account_label = _mask_account_label(
+            owner_user.get("email") or owner_user.get("userPrincipalName") or owner_user.get("displayName")
+        )
+
+        if not account_label:
+            try:
+                me_resp = requests.get(
+                    "https://graph.microsoft.com/v1.0/me",
+                    headers=headers,
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                    verify=True,
+                )
+                if me_resp.status_code == 200:
+                    me_data = me_resp.json()
+                    account_label = _mask_account_label(
+                        me_data.get("mail") or me_data.get("userPrincipalName") or me_data.get("displayName")
+                    )
+            except Exception:
+                pass
+
+        self._discovered_drive_id = discovered_id
+        self._drive_type = drive_type
+        if account_label:
+            self._account_label = account_label
+        return {
+            "drive_id": discovered_id,
+            "drive_type": drive_type,
+            "account_label": self._account_label,
+        }
+
+    def exchange_code_for_tokens(
+        self,
+        code: str,
+        code_verifier: str,
+        redirect_uri: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Exchange OAuth authorization code + PKCE verifier for delegated tokens and discover /me/drive."""
+        if not self.is_oauth_app_configured():
+            raise RuntimeError("OneDrive OAuth app credentials are not configured")
+        resolved_redirect = (redirect_uri or self.redirect_uri).strip()
+        token_url = f"https://login.microsoftonline.com/{self.authority}/oauth2/v2.0/token"
+        payload = {
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": resolved_redirect,
+            "code_verifier": code_verifier,
+            "scope": self.scopes,
+        }
+        try:
+            response = requests.post(
+                token_url,
+                data=payload,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+                verify=True,
+            )
+            if response.status_code >= 400:
+                err_code = "oauth_exchange_failed"
+                try:
+                    err_body = response.json()
+                    if isinstance(err_body, dict) and err_body.get("error"):
+                        err_code = str(err_body["error"])[:64]
+                except Exception:
+                    pass
+                self._last_status = "error"
+                self._last_error = f"OAuth exchange rejected ({err_code})"
+                logger.error("OneDrive delegated OAuth code exchange failed: %s (HTTP %s)", err_code, response.status_code)
+                raise RuntimeError(f"OneDrive OAuth exchange failed ({err_code})")
+
+            data = response.json()
+            access_token = data.get("access_token")
+            refresh_token = data.get("refresh_token")
+            expires_in = int(data.get("expires_in", 3600))
+            if not access_token:
+                raise RuntimeError("Microsoft token endpoint returned no access token")
+
+            with self._token_lock:
+                self._token = access_token
+                if refresh_token:
+                    self._refresh_token = refresh_token
+                self._token_expires_at = time.time() + expires_in
+                self._token_scope = data.get("scope") or self.scopes
+                self._tokens_dirty = True
+                self._tokens_revoked = False
+
+            discovery = self._discover_personal_drive(access_token)
+            self._last_status = "connected"
+            self._last_error = None
+            self._last_delivery_at = datetime.now(timezone.utc)
+            return {
+                "status": "connected",
+                "drive_type": discovery.get("drive_type"),
+                "account_label": discovery.get("account_label"),
+            }
+        except requests.RequestException as exc:
+            self._last_status = "error"
+            self._last_error = str(type(exc).__name__)
+            logger.error("OneDrive OAuth code exchange request failed: %s", type(exc).__name__)
+            raise RuntimeError(f"OneDrive OAuth connection failed: {type(exc).__name__}") from exc
+
+    def _refresh_delegated_token(self) -> str:
+        """Refresh delegated access token using the stored refresh token, handling rotation and revocation."""
+        with self._token_lock:
+            refresh_tok = self._refresh_token
+            if not refresh_tok:
+                self._last_status = "configured" if self.is_oauth_app_configured() else "not_configured"
+                raise RuntimeError("OneDrive is not connected; administrator OAuth authorization required")
+
+            token_url = f"https://login.microsoftonline.com/{self.authority}/oauth2/v2.0/token"
+            payload = {
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_tok,
+                "scope": self.scopes,
+            }
+            try:
+                response = requests.post(
+                    token_url,
+                    data=payload,
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                    verify=True,
+                )
+                if response.status_code in {400, 401}:
+                    err_code = "invalid_grant"
+                    try:
+                        body = response.json()
+                        if isinstance(body, dict) and body.get("error"):
+                            err_code = str(body["error"])[:64]
+                    except Exception:
+                        pass
+                    self._token = None
+                    self._refresh_token = None
+                    self._token_expires_at = 0.0
+                    self._tokens_dirty = False
+                    self._tokens_revoked = True
+                    self._last_status = "error"
+                    self._last_error = f"OAuth token expired or revoked ({err_code}); reconnect OneDrive"
+                    logger.error("OneDrive delegated refresh token rejected (%s); reconnect required", err_code)
+                    raise RuntimeError("OneDrive authentication expired or revoked; please reconnect OneDrive")
+
+                response.raise_for_status()
+                data = response.json()
+                new_access = data.get("access_token")
+                if not new_access:
+                    raise RuntimeError("OAuth2 refresh response returned no access token")
+                expires_in = int(data.get("expires_in", 3600))
+                new_refresh = data.get("refresh_token")
+
+                self._token = new_access
+                if new_refresh:
+                    self._refresh_token = new_refresh
+                self._token_expires_at = time.time() + expires_in
+                if data.get("scope"):
+                    self._token_scope = data.get("scope")
+                self._tokens_dirty = True
+                self._tokens_revoked = False
+                self._last_error = None
+                return new_access
+            except requests.RequestException as exc:
+                self._token = None
+                self._last_status = "error"
+                self._last_error = str(type(exc).__name__)
+                logger.error("OneDrive token refresh request failed: %s", type(exc).__name__)
+                raise RuntimeError(f"OneDrive token refresh failed: {type(exc).__name__}") from exc
+
+    def disconnect(self) -> None:
+        """Clear delegated OAuth tokens and reset connected state without touching cloud files."""
+        with self._token_lock:
+            self._token = None
+            self._refresh_token = None
+            self._token_expires_at = 0.0
+            self._token_scope = None
+            self._discovered_drive_id = None
+            self._drive_type = None
+            self._account_label = None
+            self._tokens_dirty = False
+            self._tokens_revoked = False
+            self._last_error = None
+            self._last_status = "configured" if self.is_oauth_app_configured() else "not_configured"
+
+    async def hydrate_from_mongodb(self, db) -> bool:
+        """Load encrypted delegated OneDrive OAuth tokens from MongoDB on startup."""
+        if db is None:
+            return False
+        try:
+            doc = await db.system_config.find_one({"key": ONEDRIVE_TOKEN_CONFIG_KEY})
+        except Exception as exc:
+            logger.warning("Unable to load OneDrive OAuth tokens from MongoDB: %s", type(exc).__name__)
+            return False
+        if not isinstance(doc, dict):
+            return False
+
+        access_tok = decrypt_oauth_secret(doc.get("access_token_enc"))
+        refresh_tok = decrypt_oauth_secret(doc.get("refresh_token_enc"))
+        if doc.get("refresh_token_enc") and not refresh_tok:
+            with self._token_lock:
+                self._last_status = "error"
+                self._last_error = "Stored OAuth tokens could not be decrypted; reconnect OneDrive"
+                self._tokens_revoked = True
+            return False
+
+        with self._token_lock:
+            self._token = access_tok
+            self._refresh_token = refresh_tok
+            self._token_expires_at = float(doc.get("expires_at") or 0.0)
+            self._token_scope = doc.get("scope")
+            self._discovered_drive_id = doc.get("drive_id") or None
+            self._drive_type = doc.get("drive_type") or None
+            self._account_label = doc.get("account_label") or None
+            self._tokens_dirty = False
+            self._tokens_revoked = False
+            if self._refresh_token or self._token:
+                self._last_status = "configured"
+                self._last_error = None
+        return bool(self._refresh_token or self._token)
+
+    async def persist_tokens_to_db(self, db, connected_by: Optional[str] = None) -> None:
+        """Persist Fernet-encrypted delegated OAuth tokens in MongoDB."""
+        if db is None:
+            return
+        with self._token_lock:
+            access_enc = encrypt_oauth_secret(self._token) if self._token else None
+            refresh_enc = encrypt_oauth_secret(self._refresh_token) if self._refresh_token else None
+            payload = {
+                "key": ONEDRIVE_TOKEN_CONFIG_KEY,
+                "auth_mode": "delegated",
+                "access_token_enc": access_enc,
+                "refresh_token_enc": refresh_enc,
+                "expires_at": self._token_expires_at,
+                "scope": self._token_scope,
+                "drive_id": self._discovered_drive_id,
+                "drive_type": self._drive_type,
+                "account_label": self._account_label,
+                "updated_at": datetime.now(timezone.utc),
+            }
+            if connected_by:
+                payload["connected_by"] = connected_by
+            self._tokens_dirty = False
+        await db.system_config.update_one(
+            {"key": ONEDRIVE_TOKEN_CONFIG_KEY},
+            {"$set": payload},
+            upsert=True,
+        )
+
+    async def clear_tokens_in_db(self, db) -> None:
+        """Remove stored OneDrive OAuth tokens from MongoDB."""
+        if db is None:
+            return
+        with self._token_lock:
+            self._tokens_revoked = False
+            self._tokens_dirty = False
+        await db.system_config.delete_one({"key": ONEDRIVE_TOKEN_CONFIG_KEY})
+
+    async def sync_token_state_to_db(self, db) -> None:
+        """Flush rotated OAuth tokens or delete revoked OAuth tokens in MongoDB."""
+        if db is None:
+            return
+        if self._tokens_revoked:
+            await self.clear_tokens_in_db(db)
+        elif self._tokens_dirty:
+            await self.persist_tokens_to_db(db)
+
+    def get_access_token(self) -> str:
+        """Retrieve or refresh Microsoft Graph access token (delegated OAuth or client credentials)."""
+        if self.is_delegated_mode():
+            if not self.is_oauth_app_configured():
+                raise RuntimeError("OneDrive integration is not configured")
+            with self._token_lock:
+                if self._token and time.time() < (self._token_expires_at - 60):
+                    return self._token
+                if not self._refresh_token:
+                    raise RuntimeError("OneDrive integration is not connected; authorize Microsoft account first")
+                return self._refresh_delegated_token()
+
         if not self.is_configured():
             raise RuntimeError("OneDrive integration is not configured")
 
-        # Return cached token if valid (buffer of 60 seconds before expiration)
-        if self._token and time.time() < (self._token_expires_at - 60):
-            return self._token
+        # App-only client credentials flow (Work/School / SharePoint)
+        with self._token_lock:
+            if self._token and time.time() < (self._token_expires_at - 60):
+                return self._token
 
         token_url = f"https://login.microsoftonline.com/{self.tenant_id}/oauth2/v2.0/token"
         payload = {
@@ -221,7 +706,8 @@ class OneDriveService:
 
             if response.status_code == 401 and not refreshed:
                 refreshed = True
-                self._token = None
+                with self._token_lock:
+                    self._token = None
                 token = self.get_access_token()
                 continue
 
@@ -233,6 +719,10 @@ class OneDriveService:
             if response.status_code == 403:
                 self._last_status = "failed"
                 self._last_error = "Authorization failed (403 Forbidden)"
+                if self.is_delegated_mode():
+                    raise RuntimeError(
+                        "OneDrive authorization failed: Delegated Graph permission Files.Read required"
+                    )
                 raise RuntimeError(
                     "OneDrive authorization failed: Entra ID admin consent required for Files.Read.All"
                 )
@@ -285,11 +775,18 @@ class OneDriveService:
         modified_dt = self._parse_iso_datetime(item.get("lastModifiedDateTime"))
 
         parent_ref = item.get("parentReference") or {}
-        resolved_drive_id = str(parent_ref.get("driveId") or effective_drive_id or "").strip() or effective_drive_id
+        resolved_drive_id = str(
+            parent_ref.get("driveId") or self._discovered_drive_id or effective_drive_id or ""
+        ).strip() or effective_drive_id
         resolved_site_id = str(parent_ref.get("siteId") or self.site_id or "").strip() or None
         parent_id = str(parent_ref.get("id") or "").strip() or None
         parent_path = str(parent_ref.get("path") or "").strip() or None
         container_id = parent_id or resolved_drive_id
+        tenant_value = (
+            None
+            if (self.is_delegated_mode() and self.tenant_id.lower() in {"", "common", "consumers"})
+            else (self.tenant_id or None)
+        )
 
         namespaced_id = f"onedrive_{raw_id}"
         return {
@@ -301,7 +798,7 @@ class OneDriveService:
             "createdTime": created_dt,
             "modifiedTime": modified_dt,
             "source": "onedrive",
-            "tenant_id": self.tenant_id or None,
+            "tenant_id": tenant_value,
             "site_id": resolved_site_id,
             "drive_id": resolved_drive_id,
             "parent_id": parent_id,
@@ -311,22 +808,42 @@ class OneDriveService:
             "owners": [{"emailAddress": owner_email, "displayName": owner_name}] if owner_email else [],
         }
 
+    def _drive_base_url(self, effective_drive_id: str, explicit_drive_id: Optional[str] = None) -> str:
+        """Resolve Graph drive root URL: `/me/drive` for personal delegated OAuth or `/drives/{id}`."""
+        if (
+            self.is_delegated_mode()
+            and not explicit_drive_id
+            and (
+                effective_drive_id == "me"
+                or self._drive_type == "personal"
+                or effective_drive_id == self._discovered_drive_id
+            )
+        ):
+            return "https://graph.microsoft.com/v1.0/me/drive"
+        return f"https://graph.microsoft.com/v1.0/drives/{effective_drive_id}"
+
     def probe_connection(self) -> Dict[str, Any]:
         """Verify Microsoft Graph credentials with a read-only drive lookup.
 
-        Performs one token request (cached when still valid) and one
-        ``/drives/{id}`` metadata request. Never lists or downloads files and
-        never returns the tenant, client, secret, token, or drive ID.
+        Performs one token lookup/refresh (if needed) and one `/me/drive` or
+        `/drives/{id}` metadata request. Never lists or downloads files and never
+        returns tokens, client secrets, or raw IDs.
         """
         if not self.is_configured():
             return self.get_status()
 
         try:
-            url = f"https://graph.microsoft.com/v1.0/drives/{self.drive_id}"
+            url = self._drive_base_url(self.drive_id or "me")
             response = self._graph_get(url)
             response.raise_for_status()
-            if not isinstance(response.json(), dict):
+            payload = response.json()
+            if not isinstance(payload, dict):
                 raise RuntimeError("Microsoft Graph returned an unexpected drive response")
+            if self.is_delegated_mode() and payload.get("id"):
+                self._discovered_drive_id = str(payload["id"]).strip()
+                if payload.get("driveType"):
+                    self._drive_type = str(payload["driveType"]).strip()
+                self._tokens_dirty = True
         except Exception as exc:  # noqa: BLE001 - health probes must never raise
             self._last_status = "error"
             self._last_error = self._safe_probe_error(exc)
@@ -348,7 +865,9 @@ class OneDriveService:
 
     def list_site_drives(self, site_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """List SharePoint document libraries (drives) belonging to a configured site."""
-        if not (self.tenant_id and self.client_id and self.client_secret):
+        if not self.is_delegated_mode() and not (self.tenant_id and self.client_id and self.client_secret):
+            raise RuntimeError("OneDrive integration is not configured")
+        if self.is_delegated_mode() and not self.is_configured():
             raise RuntimeError("OneDrive integration is not configured")
         resolved_site = (site_id or self.site_id).strip()
         if not resolved_site:
@@ -380,12 +899,15 @@ class OneDriveService:
 
     def _require_configured_drive(self, drive_id: Optional[str] = None) -> str:
         if drive_id:
-            if not (self.tenant_id and self.client_id and self.client_secret):
+            if self.is_delegated_mode():
+                if not self.is_configured():
+                    raise RuntimeError("OneDrive integration is not configured")
+            elif not (self.tenant_id and self.client_id and self.client_secret):
                 raise RuntimeError("OneDrive integration is not configured")
             return drive_id.strip()
         if not self.is_configured():
             raise RuntimeError("OneDrive integration is not configured")
-        return self.drive_id
+        return self.drive_id or ("me" if self.is_delegated_mode() else "")
 
     def list_files(
         self,
@@ -395,10 +917,11 @@ class OneDriveService:
     ) -> List[Dict[str, Any]]:
         """Discover read-only OneDrive/SharePoint file metadata with pagination and optional subfolder traversal."""
         effective_drive_id = self._require_configured_drive(drive_id)
+        base_drive_url = self._drive_base_url(effective_drive_id, explicit_drive_id=drive_id)
 
         records: List[Dict[str, Any]] = []
         queue: deque[str] = deque([
-            f"https://graph.microsoft.com/v1.0/drives/{effective_drive_id}/root/children?$top=100"
+            f"{base_drive_url}/root/children?$top=100"
         ])
         visited_folders: set[str] = set()
 
@@ -417,7 +940,7 @@ class OneDriveService:
                             if recursive and folder_id and folder_id not in visited_folders:
                                 visited_folders.add(str(folder_id))
                                 queue.append(
-                                    f"https://graph.microsoft.com/v1.0/drives/{effective_drive_id}/items/{folder_id}/children?$top=100"
+                                    f"{base_drive_url}/items/{folder_id}/children?$top=100"
                                 )
                             continue
 
@@ -448,10 +971,11 @@ class OneDriveService:
     ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """Fetch incremental Microsoft Graph DriveItem changes/events via root/delta."""
         effective_drive_id = self._require_configured_drive(drive_id)
+        base_drive_url = self._drive_base_url(effective_drive_id, explicit_drive_id=drive_id)
 
         url: Optional[str] = (
             delta_link
-            or f"https://graph.microsoft.com/v1.0/drives/{effective_drive_id}/root/delta?$top=100"
+            or f"{base_drive_url}/root/delta?$top=100"
         )
         changes: List[Dict[str, Any]] = []
         next_delta_link: Optional[str] = delta_link
@@ -514,9 +1038,10 @@ class OneDriveService:
         Returns (BytesIO, content_type).
         """
         effective_drive_id = self._require_configured_drive(drive_id)
+        base_drive_url = self._drive_base_url(effective_drive_id, explicit_drive_id=drive_id)
 
         raw_id = file_id.removeprefix("onedrive_") if file_id.startswith("onedrive_") else file_id
-        download_url = f"https://graph.microsoft.com/v1.0/drives/{effective_drive_id}/items/{raw_id}/content"
+        download_url = f"{base_drive_url}/items/{raw_id}/content"
 
         try:
             response = self._graph_get(download_url, stream=True, accept_json=False)
@@ -566,9 +1091,10 @@ class OneDriveService:
     ) -> Dict[str, Any]:
         """Retrieve read-only sharing permissions & collaborators via Microsoft Graph."""
         effective_drive_id = self._require_configured_drive(drive_id)
+        base_drive_url = self._drive_base_url(effective_drive_id, explicit_drive_id=drive_id)
 
         raw_id = file_id.removeprefix("onedrive_") if file_id.startswith("onedrive_") else file_id
-        url = f"https://graph.microsoft.com/v1.0/drives/{effective_drive_id}/items/{raw_id}/permissions"
+        url = f"{base_drive_url}/items/{raw_id}/permissions"
 
         try:
             response = self._graph_get(url)

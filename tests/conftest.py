@@ -23,6 +23,16 @@ os.environ["JIRA_PROJECT_KEY"] = "SEC"
 os.environ["JIRA_ISSUE_TYPE"] = "Incident"
 os.environ["JIRA_API_URL"] = ""
 os.environ["JIRA_AUTH_TOKEN"] = ""
+os.environ["ONEDRIVE_AUTH_MODE"] = "auto"
+os.environ["ONEDRIVE_AUTHORITY"] = "common"
+os.environ["ONEDRIVE_TENANT_ID"] = ""
+os.environ["ONEDRIVE_CLIENT_ID"] = ""
+os.environ["ONEDRIVE_CLIENT_SECRET"] = ""
+os.environ["ONEDRIVE_REDIRECT_URI"] = "http://localhost:5173/api/files/onedrive/oauth/callback"
+os.environ["ONEDRIVE_SCOPES"] = "Files.Read offline_access User.Read"
+os.environ["ONEDRIVE_DRIVE_ID"] = ""
+os.environ["ONEDRIVE_SITE_ID"] = ""
+os.environ["PINECONE_API_KEY"] = ""
 
 from datetime import datetime, timezone
 from typing import Optional

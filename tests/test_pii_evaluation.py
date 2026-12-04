@@ -66,6 +66,21 @@ async def test_analyze_text_surfaces_critical_credential_policy(db):
     assert finding.policy_action == "BLOCK_CRITICAL_CREDENTIAL"
 
 
+def test_presidio_initialization_emits_no_recognizer_warnings(caplog):
+    with caplog.at_level("WARNING", logger="presidio-analyzer"):
+        engine = PresidioAnalyzerEngine()
+
+    warnings = [rec for rec in caplog.records if rec.levelname in {"WARNING", "ERROR"}]
+    assert warnings == [], f"Unexpected Presidio startup warnings: {[r.message for r in warnings]}"
+
+    # Ensure English built-in and custom recognizers remain fully active
+    findings = engine.analyze(
+        "Contact jane.doe@example.com, SSN 123-45-6789, Aadhaar 2345 6789 0123, card 4111-2222-3333-4444"
+    )
+    detected = {f.entity_type for f in findings}
+    assert {"EMAIL_ADDRESS", "US_SSN", "AADHAAR", "CREDIT_CARD"}.issubset(detected)
+
+
 def test_regex_fallback_50_doc_structured_pii():
     engine = RegexAnalyzerEngine()
     metrics = evaluate_pii_engine(engine)

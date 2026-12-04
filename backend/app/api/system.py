@@ -168,7 +168,11 @@ async def test_onedrive_integration(
 
     Never lists or downloads files and never returns credentials.
     """
-    return await asyncio.to_thread(onedrive_service.probe_connection)
+    status = await asyncio.to_thread(onedrive_service.probe_connection)
+    db = get_database()
+    if db is not None:
+        await onedrive_service.sync_token_state_to_db(db)
+    return status
 
 
 @router.post("/system/integrations/pinecone/test")

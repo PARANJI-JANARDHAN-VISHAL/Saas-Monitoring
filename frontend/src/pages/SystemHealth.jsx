@@ -12,6 +12,7 @@ import {
   ShieldOff,
 } from 'lucide-react';
 import {
+  disconnectOneDriveOAuth,
   errorMessage,
   getAuditLogs,
   getConsentHistory,
@@ -19,6 +20,9 @@ import {
   getDemoStatus,
   resetDemoRuns,
   getSystemHealth,
+  startOneDriveOAuth,
+  syncOneDriveFiles,
+  testOneDriveIntegration,
 } from '../api';
 import {
   Badge,
@@ -123,6 +127,28 @@ export default function SystemHealth() {
   const [consentError, setConsentError] = useState('');
   const [consentUser, setConsentUser] = useState('');
   const [appliedConsentUser, setAppliedConsentUser] = useState('');
+
+  const [oneDriveBusy, setOneDriveBusy] = useState(false);
+  const [oneDriveNotice, setOneDriveNotice] = useState(null);
+  const [oneDriveMfaRequired, setOneDriveMfaRequired] = useState(false);
+  const [oneDriveMfaCode, setOneDriveMfaCode] = useState('');
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const od = params.get('onedrive');
+    if (od === 'connected') {
+      setOneDriveNotice({ tone: 'success', text: 'Microsoft OneDrive delegated OAuth connection verified.' });
+    } else if (od === 'error') {
+      const reason = params.get('reason') || 'authorization_failed';
+      setOneDriveNotice({ tone: 'danger', text: `OneDrive authorization failed (${reason}).` });
+    }
+    if (od) {
+      params.delete('onedrive');
+      params.delete('reason');
+      const next = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+      window.history.replaceState({}, '', next);
+    }
+  }, []);
 
   const loadHealth = useCallback(async ({ silent = false } = {}) => {
     if (silent) setHealthRefreshing(true);
@@ -254,6 +280,38 @@ export default function SystemHealth() {
       setDemoError(errorMessage(err, 'Could not reset synthetic demo data.'));
     } finally {
       setDemoBusy(false);
+    }
+  };
+
+  const runOneDriveAction = async (actionFn, successText) => {
+    setOneDriveBusy(true);
+    setOneDriveNotice(null);
+    try {
+      const code = oneDriveMfaCode.trim() || undefined;
+      const result = await actionFn(code);
+      setOneDriveMfaRequired(false);
+      setOneDriveMfaCode('');
+      if (result?.authorization_url) {
+        window.location.assign(result.authorization_url);
+        return;
+      }
+      if (successText) {
+        setOneDriveNotice({
+          tone: 'success',
+          text: typeof successText === 'function' ? successText(result) : successText,
+        });
+      }
+      await loadHealth({ silent: true });
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      if (err?.response?.status === 403 && typeof detail === 'string' && detail.toLowerCase().includes('mfa')) {
+        setOneDriveMfaRequired(true);
+        setOneDriveNotice({ tone: 'warning', text: detail });
+      } else {
+        setOneDriveNotice({ tone: 'danger', text: errorMessage(err, 'OneDrive operation failed.') });
+      }
+    } finally {
+      setOneDriveBusy(false);
     }
   };
 
@@ -479,7 +537,11 @@ export default function SystemHealth() {
                     <div className="flex items-center justify-between gap-2">
                       <div>
                         <p className="text-xs font-semibold text-slate-200">OneDrive / SharePoint</p>
-                        <p className="text-[11px] text-slate-400">Microsoft Graph document library monitoring</p>
+                        <p className="text-[11px] text-slate-400">
+                          {health.integrations?.onedrive?.auth_mode === 'delegated'
+                            ? 'Delegated OAuth 2.0 (personal OneDrive) metadata & content monitoring'
+                            : 'Microsoft Graph document library monitoring'}
+                        </p>
                       </div>
                       <IntegrationStatusBadge
                         status={health.integrations?.onedrive?.status}
@@ -487,6 +549,12 @@ export default function SystemHealth() {
                         label="OneDrive"
                       />
                     </div>
+                    {health.integrations?.onedrive?.account_label && (
+                      <p className="mt-1 text-[10px] text-slate-400">
+                        Account: {health.integrations.onedrive.account_label}
+                        {health.integrations.onedrive.drive_type ? ` (${health.integrations.onedrive.drive_type})` : ''}
+                      </p>
+                    )}
                     {health.integrations?.onedrive?.error && (
                       <p className="mt-2 text-[10px] text-red-400">
                         Error: {health.integrations.onedrive.error}
@@ -497,6 +565,81 @@ export default function SystemHealth() {
                         Last sync: {formatDateTime(health.integrations.onedrive.last_sync_at)}
                       </p>
                     )}
+                    {oneDriveNotice && (
+                      <div className="mt-2">
+                        <InlineNotice tone={oneDriveNotice.tone}>{oneDriveNotice.text}</InlineNotice>
+                      </div>
+                    )}
+                    {oneDriveMfaRequired && (
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          placeholder="6-digit MFA code"
+                          value={oneDriveMfaCode}
+                          onChange={(e) => setOneDriveMfaCode(e.target.value)}
+                          className={`${inputClass} w-40 py-1 text-xs`}
+                        />
+                      </div>
+                    )}
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      {health.integrations?.onedrive?.oauth_app_configured &&
+                      !health.integrations?.onedrive?.oauth_connected &&
+                      health.integrations?.onedrive?.auth_mode !== 'app_only' ? (
+                        <button
+                          type="button"
+                          className={btnSecondary}
+                          disabled={oneDriveBusy}
+                          onClick={() => runOneDriveAction((code) => startOneDriveOAuth(code))}
+                        >
+                          Connect OneDrive
+                        </button>
+                      ) : null}
+                      {health.integrations?.onedrive?.oauth_connected ? (
+                        <>
+                          <button
+                            type="button"
+                            className={btnSecondary}
+                            disabled={oneDriveBusy}
+                            onClick={() =>
+                              runOneDriveAction(
+                                () => syncOneDriveFiles(),
+                                (res) => `Synchronized ${res?.synchronized ?? 0} OneDrive files.`,
+                              )
+                            }
+                          >
+                            Sync OneDrive
+                          </button>
+                          <button
+                            type="button"
+                            className={btnSecondary}
+                            disabled={oneDriveBusy}
+                            onClick={() =>
+                              runOneDriveAction(
+                                (code) => testOneDriveIntegration(code),
+                                (res) => `OneDrive status: ${res?.state || res?.status || 'checked'}.`,
+                              )
+                            }
+                          >
+                            Test Connection
+                          </button>
+                          <button
+                            type="button"
+                            className={btnSecondary}
+                            disabled={oneDriveBusy}
+                            onClick={() =>
+                              runOneDriveAction(
+                                (code) => disconnectOneDriveOAuth(code),
+                                'Disconnected OneDrive OAuth session.',
+                              )
+                            }
+                          >
+                            Disconnect
+                          </button>
+                        </>
+                      ) : null}
+                    </div>
                   </div>
 
                   <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-3">

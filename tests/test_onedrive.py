@@ -751,4 +751,248 @@ async def test_onedrive_delta_ingestion_vector_and_risk_pipeline(client, db, mon
     assessment = await analyze_risk(RiskAssessmentRequest(user_id="alice-ms", event_id=proxy_ev_id))
     assert assessment.privacy_score == 85.0
     assert "privacy" in assessment.signals_used
+    vector_service.delete_file("onedrive_delta_item_1")
+
+
+def test_delegated_oauth_pkce_url_and_token_encryption():
+    import base64
+    import hashlib
+    from urllib.parse import parse_qs, urlparse
+    from app.core.security import decrypt_oauth_secret, encrypt_oauth_secret
+
+    service = OneDriveService(client_id="entra-client-id", client_secret="entra-client-secret")
+    assert service.is_delegated_mode()
+    assert service.authority == "common"
+    assert service.is_oauth_app_configured()
+    assert not service.is_oauth_connected()
+
+    status = service.get_status()
+    assert status["auth_mode"] == "delegated"
+    assert status["status"] == "configured"
+    assert status["oauth_app_configured"] is True
+    assert status["oauth_connected"] is False
+    assert "entra-client-secret" not in str(status)
+
+    auth_data = service.build_authorization_url()
+    parsed = urlparse(auth_data["authorization_url"])
+    qs = parse_qs(parsed.query)
+    assert parsed.netloc == "login.microsoftonline.com"
+    assert parsed.path == "/common/oauth2/v2.0/authorize"
+    assert qs["client_id"] == ["entra-client-id"]
+    assert qs["redirect_uri"] == ["http://localhost:5173/api/files/onedrive/oauth/callback"]
+    assert qs["scope"] == ["Files.Read offline_access User.Read"]
+    assert qs["code_challenge_method"] == ["S256"]
+
+    expected_challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(auth_data["code_verifier"].encode("ascii")).digest())
+        .decode("ascii")
+        .rstrip("=")
+    )
+    assert qs["code_challenge"] == [expected_challenge]
+
+    enc = encrypt_oauth_secret("refresh-secret-token-xyz")
+    assert "refresh-secret-token-xyz" not in enc
+    assert decrypt_oauth_secret(enc) == "refresh-secret-token-xyz"
+    assert decrypt_oauth_secret("corrupted-fernet") is None
+
+
+def test_delegated_oauth_token_refresh_rotation_and_revocation():
+    service = OneDriveService(
+        client_id="entra-client-id",
+        client_secret="entra-client-secret",
+        auth_mode="delegated",
+        authority="consumers",
+    )
+    service._token = "expired-access"
+    service._refresh_token = "old-refresh-token"
+    service._token_expires_at = 0.0
+
+    rotate_resp = MagicMock(status_code=200)
+    rotate_resp.raise_for_status = MagicMock()
+    rotate_resp.json.return_value = {
+        "access_token": "new-access-token",
+        "refresh_token": "rotated-refresh-token",
+        "expires_in": 3600,
+    }
+    with patch("app.services.onedrive.requests.post", return_value=rotate_resp) as post_mock:
+        token = service.get_access_token()
+    assert token == "new-access-token"
+    assert service._refresh_token == "rotated-refresh-token"
+    assert service.has_dirty_tokens() is True
+    assert "login.microsoftonline.com/consumers/oauth2/v2.0/token" in post_mock.call_args[0][0]
+    assert post_mock.call_args[1]["data"]["grant_type"] == "refresh_token"
+
+    # Simulate revoked/expired refresh token (400 invalid_grant)
+    service._token = None
+    service._token_expires_at = 0.0
+    revoked_resp = MagicMock(status_code=400)
+    revoked_resp.json.return_value = {"error": "invalid_grant"}
+    with patch("app.services.onedrive.requests.post", return_value=revoked_resp):
+        with pytest.raises(RuntimeError, match="expired or revoked"):
+            service.get_access_token()
+    assert service._refresh_token is None
+    assert service.get_status()["state"] == "ERROR"
+    assert service.get_status()["needs_reconnect"] is True
+
+
+def test_delegated_personal_onedrive_me_drive_sync_and_download():
+    service = OneDriveService(
+        client_id="entra-client-id",
+        client_secret="entra-client-secret",
+        auth_mode="delegated",
+        authority="consumers",
+    )
+    service._token = "delegated-access-token"
+    service._refresh_token = "delegated-refresh-token"
+    service._token_expires_at = datetime.now(timezone.utc).timestamp() + 3600
+    service._discovered_drive_id = "personal-drv-123"
+    service._drive_type = "personal"
+
+    children_resp = MagicMock(status_code=200)
+    children_resp.raise_for_status = MagicMock()
+    children_resp.json.return_value = {
+        "value": [
+            {
+                "id": "pers-item-1",
+                "name": "Personal_Budget.xlsx",
+                "file": {"mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+                "size": 10240,
+                "parentReference": {"driveId": "personal-drv-123", "id": "root", "path": "/drive/root:"},
+                "createdBy": {"user": {"displayName": "Personal Owner"}},  # consumer items may omit email
+            }
+        ]
+    }
+    dl_resp = MagicMock(status_code=200)
+    dl_resp.raise_for_status = MagicMock()
+    dl_resp.headers = {"Content-Type": "application/octet-stream", "Content-Length": "4"}
+    dl_resp.iter_content.return_value = [b"data"]
+
+    with patch("app.services.onedrive.requests.get", side_effect=[children_resp, dl_resp]) as get_mock:
+        files = service.list_files()
+        stream, _ = service.download_file("onedrive_pers-item-1")
+        assert stream.read() == b"data"
+        stream.close()
+
+    assert get_mock.call_args_list[0][0][0].startswith("https://graph.microsoft.com/v1.0/me/drive/root/children")
+    assert get_mock.call_args_list[1][0][0] == "https://graph.microsoft.com/v1.0/me/drive/items/pers-item-1/content"
+    assert len(files) == 1
+    assert files[0]["tenant_id"] is None
+    assert files[0]["drive_id"] == "personal-drv-123"
+    assert files[0]["source"] == "onedrive"
+
+
+@pytest.mark.asyncio
+async def test_onedrive_oauth_api_start_callback_state_sync_and_disconnect(client, db, monkeypatch):
+    from datetime import timedelta
+    from urllib.parse import parse_qs, urlparse
+    from conftest import create_user, login
+    from app.services.onedrive import ONEDRIVE_TOKEN_CONFIG_KEY
+
+    monkeypatch.setenv("ONEDRIVE_CLIENT_ID", "entra-app-id")
+    monkeypatch.setenv("ONEDRIVE_CLIENT_SECRET", "entra-app-secret-xyz")
+    monkeypatch.setenv("ONEDRIVE_AUTH_MODE", "delegated")
+    monkeypatch.setenv("ONEDRIVE_AUTHORITY", "common")
+    monkeypatch.setenv("ONEDRIVE_REDIRECT_URI", "http://localhost:5173/api/files/onedrive/oauth/callback")
+    onedrive_service.disconnect()
+
+    await create_user("od-admin-1", role="ADMIN")
+    await create_user("od-admin-2", role="ADMIN")
+    await create_user("od-user-1", role="USER")
+    tok_admin1 = (await login(client, "od-admin-1"))["access_token"]
+    tok_admin2 = (await login(client, "od-admin-2"))["access_token"]
+    tok_user = (await login(client, "od-user-1"))["access_token"]
+
+    # Non-admin denied
+    r_denied = await client.post("/api/files/onedrive/oauth/start", headers={"Authorization": f"Bearer {tok_user}"})
+    assert r_denied.status_code == 403
+
+    # Start OAuth as admin-1
+    r_start = await client.post("/api/files/onedrive/oauth/start", headers={"Authorization": f"Bearer {tok_admin1}"})
+    assert r_start.status_code == 200
+    auth_url = r_start.json()["authorization_url"]
+    state_val = parse_qs(urlparse(auth_url).query)["state"][0]
+
+    # Stored state uses encrypted PKCE verifier
+    stored_state = await db.oauth_states.find_one({"state": state_val})
+    assert stored_state is not None
+    assert stored_state["user_id"] == "od-admin-1"
+    assert stored_state.get("code_verifier_enc")
+
+    # Cross-admin user mismatch rejected
+    await db.oauth_states.insert_one({
+        "state": "other-admin-state",
+        "provider": "onedrive",
+        "user_id": "od-admin-2",
+        "code_verifier_enc": stored_state["code_verifier_enc"],
+        "redirect_uri": "http://localhost:5173/api/files/onedrive/oauth/callback",
+        "expires_at": datetime.now(timezone.utc) + timedelta(minutes=5),
+    })
+    r_mismatch = await client.get(
+        "/api/files/onedrive/oauth/callback?code=abc&state=other-admin-state",
+        headers={"Authorization": f"Bearer {tok_admin1}"},
+    )
+    assert r_mismatch.status_code == 403
+
+    # Invalid/unknown state rejected
+    r_bad_state = await client.get(
+        "/api/files/onedrive/oauth/callback?code=abc&state=nonexistent",
+        headers={"Authorization": f"Bearer {tok_admin1}"},
+    )
+    assert r_bad_state.status_code == 400
+
+    # Valid callback exchanges code, discovers /me/drive, stores Fernet-encrypted tokens, and redirects
+    token_resp = MagicMock(status_code=200)
+    token_resp.raise_for_status = MagicMock()
+    token_resp.json.return_value = {
+        "access_token": "live-access-token-secret",
+        "refresh_token": "live-refresh-token-secret",
+        "expires_in": 3600,
+        "scope": "Files.Read offline_access User.Read",
+    }
+    drive_resp = MagicMock(status_code=200)
+    drive_resp.raise_for_status = MagicMock()
+    drive_resp.json.return_value = {
+        "id": "personal-drive-777",
+        "driveType": "personal",
+        "owner": {"user": {"displayName": "Personal User", "email": "owner@outlook.com"}},
+    }
+    with patch("app.services.onedrive.requests.post", return_value=token_resp), \
+         patch("app.services.onedrive.requests.get", return_value=drive_resp):
+        r_cb = await client.get(
+            f"/api/files/onedrive/oauth/callback?code=auth-code-123&state={state_val}",
+            headers={"Authorization": f"Bearer {tok_admin1}"},
+            follow_redirects=False,
+        )
+    assert r_cb.status_code == 302
+    assert r_cb.headers["location"] == "/system-health?onedrive=connected"
+
+    # Tokens persisted encrypted at rest; no plaintext tokens in DB or status response
+    stored_cfg = await db.system_config.find_one({"key": ONEDRIVE_TOKEN_CONFIG_KEY})
+    assert stored_cfg is not None
+    assert "live-access-token-secret" not in str(stored_cfg)
+    assert "live-refresh-token-secret" not in str(stored_cfg)
+    assert stored_cfg["drive_id"] == "personal-drive-777"
+
+    r_status = await client.get("/api/files/onedrive/status", headers={"Authorization": f"Bearer {tok_admin1}"})
+    assert r_status.status_code == 200
+    st = r_status.json()
+    assert st["status"] == "connected"
+    assert st["oauth_connected"] is True
+    assert st["drive_type"] == "personal"
+    assert "live-access-token-secret" not in str(st)
+    assert "live-refresh-token-secret" not in str(st)
+    assert "entra-app-secret-xyz" not in str(st)
+
+    # Fresh service instance hydrates encrypted tokens from MongoDB cleanly
+    hydrated = OneDriveService(client_id="entra-app-id", client_secret="entra-app-secret-xyz")
+    assert await hydrated.hydrate_from_mongodb(db) is True
+    assert hydrated.is_oauth_connected() is True
+    assert hydrated.drive_id == "personal-drive-777"
+
+    # Disconnect clears DB tokens and in-memory state
+    r_disc = await client.post("/api/files/onedrive/oauth/disconnect", headers={"Authorization": f"Bearer {tok_admin1}"})
+    assert r_disc.status_code == 200
+    assert r_disc.json()["oauth_connected"] is False
+    assert await db.system_config.find_one({"key": ONEDRIVE_TOKEN_CONFIG_KEY}) is None
+
 

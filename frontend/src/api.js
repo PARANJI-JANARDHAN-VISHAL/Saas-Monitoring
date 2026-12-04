@@ -289,6 +289,20 @@ export const getOcrStatus = () => get('/privacy/ocr-status');
 export const getFiles = (params) => get('/files', params);
 export const getDriveStatus = () => get('/files/drive/status');
 export const syncDriveFiles = () => post('/files/sync', {});
+export const getOneDriveStatus = () => get('/files/onedrive/status');
+export const startOneDriveOAuth = (mfaCode) =>
+  api
+    .post('/files/onedrive/oauth/start', {}, mfaCode ? { headers: { 'X-MFA-Code': mfaCode } } : undefined)
+    .then((response) => response.data);
+export const disconnectOneDriveOAuth = (mfaCode) =>
+  api
+    .post('/files/onedrive/oauth/disconnect', {}, mfaCode ? { headers: { 'X-MFA-Code': mfaCode } } : undefined)
+    .then((response) => response.data);
+export const syncOneDriveFiles = () => post('/files/onedrive/sync', {});
+export const testOneDriveIntegration = (mfaCode) =>
+  api
+    .post('/system/integrations/onedrive/test', {}, mfaCode ? { headers: { 'X-MFA-Code': mfaCode } } : undefined)
+    .then((response) => response.data);
 export const runOfflineAnalysis = (payload = {}) => post('/files/analyze-offline', payload);
 export const getOfflineAnalysisJob = (jobId) => get(`/files/analysis-jobs/${encodeURIComponent(jobId)}`);
 export const getFileAnalysisSummary = () => get('/files/analysis-summary');

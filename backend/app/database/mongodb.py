@@ -177,6 +177,13 @@ INDEX_DEFINITIONS: dict[str, list[IndexModel]] = {
         IndexModel([("modified_time", DESCENDING)]),
         IndexModel([("owner_email", ASCENDING)]),
     ],
+    "oauth_states": [
+        IndexModel([("state", ASCENDING)], unique=True),
+        IndexModel([("expires_at", ASCENDING)], expireAfterSeconds=0),
+    ],
+    "system_config": [
+        IndexModel([("key", ASCENDING)], unique=True),
+    ],
 }
 
 
@@ -235,20 +242,8 @@ async def ensure_initial_admin() -> None:
     admin_email = (getattr(settings, "ADMIN_EMAIL", "admin@admin.com") or "admin@admin.com").strip().lower()
     admin_user_id = getattr(settings, "ADMIN_USER_ID", "admin") or "admin"
     admin_password = getattr(settings, "ADMIN_PASSWORD", "admin123") or "admin123"
-
-    # Never create or re-synchronise a production administrator with the weak
-    # development default. Operators must set a strong ADMIN_PASSWORD or run
-    # scripts/create_admin.py explicitly.
-    if (
-        (getattr(settings, "APP_ENV", "development") or "").strip().lower() == "production"
-        and (admin_password == "admin123" or len(admin_password) < 12)
-    ):
-        logger.error(
-            "Refusing to bootstrap or synchronise the production administrator with a weak "
-            "ADMIN_PASSWORD; set a strong ADMIN_PASSWORD (>=12 characters) or run "
-            "scripts/create_admin.py."
-        )
-        return
+    is_production = (getattr(settings, "APP_ENV", "development") or "").strip().lower() == "production"
+    weak_production_password = is_production and (admin_password == "admin123" or len(admin_password) < 12)
 
     try:
         existing_admin = await db_client.db.users.find_one({
@@ -260,6 +255,16 @@ async def ensure_initial_admin() -> None:
         })
 
         if not existing_admin:
+            # Never create a production administrator with a weak or default password.
+            # Operators must set a strong ADMIN_PASSWORD or run scripts/create_admin.py explicitly.
+            if weak_production_password:
+                logger.error(
+                    "Refusing to bootstrap or synchronise the production administrator with a weak "
+                    "ADMIN_PASSWORD; set a strong ADMIN_PASSWORD (>=12 characters) or run "
+                    "scripts/create_admin.py."
+                )
+                return
+
             hashed = bcrypt.hashpw(
                 admin_password.encode("utf-8")[:72],
                 bcrypt.gensalt(rounds=12)
@@ -287,6 +292,13 @@ async def ensure_initial_admin() -> None:
             # Never overwrite credentials if the administrator already updated their temporary password
             if existing_admin.get("must_change_password") is False:
                 logger.info("Administrator '%s' has already changed temporary password; preserving custom credentials", admin_email)
+            elif weak_production_password:
+                logger.error(
+                    "Refusing to bootstrap or synchronise the production administrator with a weak "
+                    "ADMIN_PASSWORD; set a strong ADMIN_PASSWORD (>=12 characters) or run "
+                    "scripts/create_admin.py."
+                )
+                return
             else:
                 hashed = bcrypt.hashpw(
                     admin_password.encode("utf-8")[:72],

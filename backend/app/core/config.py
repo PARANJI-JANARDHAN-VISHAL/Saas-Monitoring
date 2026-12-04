@@ -36,11 +36,16 @@ class Settings(BaseSettings):
     GOOGLE_APPLICATION_CREDENTIALS: str = ""
     GOOGLE_DRIVE_FOLDER_ID: str = ""
 
-    # Microsoft OneDrive (Microsoft Graph API integration)
-    # Requires Microsoft Entra ID Application permission Files.Read.All with admin consent.
+    # Microsoft OneDrive / SharePoint (Microsoft Graph API integration)
+    # Supports delegated OAuth 2.0 (personal Microsoft accounts via 'common'/'consumers')
+    # and app-only Client Credentials (Entra ID organization tenants with Files.Read.All).
+    ONEDRIVE_AUTH_MODE: str = "auto"
+    ONEDRIVE_AUTHORITY: str = "common"
     ONEDRIVE_TENANT_ID: str = ""
     ONEDRIVE_CLIENT_ID: str = ""
     ONEDRIVE_CLIENT_SECRET: str = ""
+    ONEDRIVE_REDIRECT_URI: str = "http://localhost:5173/api/files/onedrive/oauth/callback"
+    ONEDRIVE_SCOPES: str = "Files.Read offline_access User.Read"
     ONEDRIVE_DRIVE_ID: str = ""
     ONEDRIVE_SITE_ID: str = ""
 

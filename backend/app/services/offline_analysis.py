@@ -352,6 +352,7 @@ async def _run_offline_analysis_locked(
                     content_stream, content_type = await asyncio.to_thread(
                         onedrive_service.download_file, provider_id
                     )
+                    await onedrive_service.sync_token_state_to_db(db)
                 else:
                     content_stream, content_type = await asyncio.to_thread(
                         drive_service.download_file, file_id
@@ -361,6 +362,8 @@ async def _run_offline_analysis_locked(
                 last_exc = None
                 break
             except Exception as exc:
+                if source == "onedrive":
+                    await onedrive_service.sync_token_state_to_db(db)
                 last_exc = exc
                 exc_str = str(exc).lower()
                 is_transient = any(

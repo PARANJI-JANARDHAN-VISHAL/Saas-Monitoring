@@ -106,11 +106,62 @@ class PresidioAnalyzerEngine:
     """Presidio engine with custom recognizers for local identifier formats."""
 
     engine_name = "presidio"
+    supported_languages = ["en"]
+
+    @staticmethod
+    def _load_compatible_predefined_recognizers(registry, nlp_engine, supported_languages: List[str]) -> None:
+        """Load only predefined recognizers compatible with the configured languages.
+
+        Presidio's ``load_predefined_recognizers(languages=["en"])`` still instantiates
+        every language entry in ``default_recognizers.yaml`` (including ``es``, ``it``,
+        and ``pl``) before discarding them with a warning. Filtering the YAML entries
+        to ``supported_languages`` before instantiation preserves every configured
+        language recognizer without emitting spurious registration warnings.
+        """
+        try:
+            from presidio_analyzer.recognizer_registry.recognizers_loader_utils import (
+                RecognizerConfigurationLoader,
+                RecognizerListLoader,
+            )
+        except ImportError:
+            registry.load_predefined_recognizers(
+                nlp_engine=nlp_engine, languages=supported_languages
+            )
+            return
+
+        allowed = set(supported_languages)
+        configuration = RecognizerConfigurationLoader.get(
+            registry_configuration={
+                "supported_languages": list(supported_languages),
+                "global_regex_flags": registry.global_regex_flags,
+            }
+        )
+        filtered_recognizers = []
+        for entry in configuration.get("recognizers", []):
+            if not isinstance(entry, dict) or not entry.get("supported_languages"):
+                filtered_recognizers.append(entry)
+                continue
+            compatible_langs = [
+                lang
+                for lang in entry["supported_languages"]
+                if (lang.get("language") if isinstance(lang, dict) else lang) in allowed
+            ]
+            if not compatible_langs:
+                continue
+            filtered_entry = dict(entry)
+            filtered_entry["supported_languages"] = compatible_langs
+            filtered_recognizers.append(filtered_entry)
+
+        configuration["recognizers"] = filtered_recognizers
+        recognizers = RecognizerListLoader.get(**configuration)
+        registry.recognizers.extend(recognizers)
+        registry.add_nlp_recognizer(nlp_engine=nlp_engine)
 
     def __init__(self) -> None:
         from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer, RecognizerRegistry
         from presidio_analyzer.nlp_engine import NlpEngineProvider
 
+        supported_languages = list(self.supported_languages)
         provider = NlpEngineProvider(
             nlp_configuration={
                 "nlp_engine_name": "spacy",
@@ -118,8 +169,12 @@ class PresidioAnalyzerEngine:
             }
         )
         nlp_engine = provider.create_engine()
-        registry = RecognizerRegistry()
-        registry.load_predefined_recognizers(nlp_engine=nlp_engine, languages=["en"])
+        registry = RecognizerRegistry(supported_languages=supported_languages)
+        self._load_compatible_predefined_recognizers(
+            registry=registry,
+            nlp_engine=nlp_engine,
+            supported_languages=supported_languages,
+        )
 
         # Presidio does not include these local identifiers by default, or its
         # built-in CreditCardRecognizer drops non-Luhn test PANs and lets spaCy
