@@ -41,6 +41,7 @@ const PROVIDERS = [
 const SOURCES = [
   { value: 'saas_proxy', label: 'MITM Proxy' },
   { value: 'endpoint_agent', label: 'Endpoint Agent' },
+  { value: 'sensitive_files', label: 'Sensitive Files' },
   { value: 'microsoft_graph', label: 'Microsoft Graph' },
   { value: 'offline_analysis', label: 'Offline Analysis' },
   { value: 'privacy_scan', label: 'Privacy Scan' },

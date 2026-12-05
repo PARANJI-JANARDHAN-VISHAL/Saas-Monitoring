@@ -157,9 +157,11 @@ async def test_live_activity_events_endpoint_filters_by_provider_and_preserves_e
     for ev in fixtures:
         assert await log_event(ev) is True
 
-    # Filter by SharePoint only (must not return OneDrive)
+    # Filter by SharePoint only (must not return OneDrive) and verify no-store caching headers
     sp_resp = await client.get("/api/events", params={"saas_app": "sharepoint"}, headers=headers)
     assert sp_resp.status_code == 200
+    assert sp_resp.headers.get("cache-control") == "no-store, no-cache, must-revalidate"
+    assert sp_resp.headers.get("pragma") == "no-cache"
     sp_ids = [item["event_id"] for item in sp_resp.json()]
     assert sp_ids == ["evt-prov-sp-001"]
 

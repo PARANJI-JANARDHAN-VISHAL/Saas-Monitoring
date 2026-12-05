@@ -3,7 +3,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from app.core.dependencies import (
     ensure_self_or_admin,
@@ -235,6 +235,7 @@ async def create_event(
 
 @router.get("/events", response_model=List[EventModel])
 async def get_events(
+    response: Response,
     limit: int = Query(50, ge=1, le=200),
     skip: int = Query(0, ge=0),
     user_id: Optional[str] = Query(None, max_length=64),
@@ -293,6 +294,8 @@ async def get_events(
             time_filter["$lte"] = end
         query["timestamp"] = time_filter
 
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
     cursor = db.events.find(query).sort("timestamp", -1).skip(skip).limit(limit)
     return await cursor.to_list(length=limit)
 

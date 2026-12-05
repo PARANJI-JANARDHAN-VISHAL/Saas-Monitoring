@@ -194,7 +194,13 @@ export const getPersonalDashboard = () => get('/dashboard/me');
 
 /* ---------------------------------------------------------------- events */
 
-export const getEvents = (params) => get('/events', params);
+export const getEvents = (params) =>
+  get('/events', params, {
+    headers: {
+      'Cache-Control': 'no-cache',
+      Pragma: 'no-cache',
+    },
+  });
 export const getEvent = (eventId) => get(`/events/${encodeURIComponent(eventId)}`);
 
 /* ----------------------------------------------------------------- users */
