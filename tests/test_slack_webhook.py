@@ -208,24 +208,33 @@ async def test_slack_webhook_url_verification_challenge(client, monkeypatch, cap
     assert any(entry["stage"] == "signature_verification_passed" for entry in _diagnostic_entries(caplog))
     assert any(entry["stage"] == "url_verification_handled" for entry in _diagnostic_entries(caplog))
 
-    # Tampered signature must be rejected even on url_verification
+    # Tampered signature must be rejected with HTTP 401 and logged at WARNING
+    caplog.clear()
     bad_headers = {**headers, "X-Slack-Signature": "v0=0000000000000000"}
     bad_resp = await client.post("/api/webhooks/slack", content=raw, headers=bad_headers)
     assert bad_resp.status_code == 401
-    entries = _diagnostic_entries(caplog)
-    assert any(
-        entry["stage"] == "signature_verification_failed"
-        and entry["reason_code"] == "invalid_signature"
-        for entry in entries
-    )
+    bad_records = [
+        r for r in caplog.records
+        if r.name == "app.api.webhooks" and "signature_verification_failed" in r.getMessage()
+    ]
+    assert len(bad_records) == 1
+    assert bad_records[0].levelno == logging.WARNING
+    assert json.loads(bad_records[0].getMessage()[len(DIAGNOSTIC_PREFIX):])["reason_code"] == "invalid_signature"
+
+    # Missing signature headers must still be rejected with HTTP 401, classified at INFO
+    caplog.clear()
     unsigned_resp = await client.post("/api/webhooks/slack", content=raw)
     assert unsigned_resp.status_code == 401
-    entries = _diagnostic_entries(caplog)
-    assert any(
-        entry["stage"] == "signature_verification_failed"
-        and entry["reason_code"] == "missing_signature_headers"
-        for entry in entries
-    )
+    unsigned_records = [
+        r for r in caplog.records
+        if r.name == "app.api.webhooks" and "unsigned_request_rejected" in r.getMessage()
+    ]
+    assert len(unsigned_records) == 1
+    assert unsigned_records[0].levelno == logging.INFO
+    unsigned_entry = json.loads(unsigned_records[0].getMessage()[len(DIAGNOSTIC_PREFIX):])
+    assert unsigned_entry["outcome"] == "rejected"
+    assert unsigned_entry["reason_code"] == "missing_signature_headers"
+    assert not any(r.levelno >= logging.WARNING for r in caplog.records if r.name == "app.api.webhooks")
     diagnostic_text = "\n".join(record.getMessage() for record in caplog.records)
     assert payload["challenge"] not in diagnostic_text
     assert headers["X-Slack-Signature"] not in diagnostic_text

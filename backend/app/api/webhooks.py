@@ -129,13 +129,26 @@ async def receive_slack_webhook(request: Request):
         signature_header=request.headers.get("X-Slack-Signature"),
     )
     if not is_valid:
-        _log_slack_diagnostic(
-            logging.WARNING,
-            stage="signature_verification_failed",
-            correlation_id=correlation_id,
-            outcome="failed",
-            reason_code=reason,
-        )
+        if reason == "missing_signature_headers":
+            # Unsigned traffic (e.g. health/diagnostic probes or manual requests)
+            # is always rejected with HTTP 401, but logged at INFO to avoid
+            # conflating expected unsigned probes with genuine Slack signature
+            # mismatches or replay attacks.
+            _log_slack_diagnostic(
+                logging.INFO,
+                stage="unsigned_request_rejected",
+                correlation_id=correlation_id,
+                outcome="rejected",
+                reason_code=reason,
+            )
+        else:
+            _log_slack_diagnostic(
+                logging.WARNING,
+                stage="signature_verification_failed",
+                correlation_id=correlation_id,
+                outcome="failed",
+                reason_code=reason,
+            )
         db = get_database()
         if reason == "signing_secret_not_configured":
             raise HTTPException(status_code=503, detail="Slack inbound webhook signing secret is not configured")

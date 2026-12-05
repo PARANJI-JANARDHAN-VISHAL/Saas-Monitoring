@@ -3,6 +3,11 @@ import { Activity, RefreshCw } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { errorMessage, getEvents, investigateEvent } from '../api';
 import {
+  AUTO_REFRESH_INTERVAL_MS,
+  buildEventsQueryParams,
+  dedupeEvents,
+} from '../utils/liveActivityPolling';
+import {
   Badge,
   btnSecondary,
   Drawer,
@@ -118,27 +123,54 @@ export default function LiveActivity() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState('');
   const mounted = useRef(true);
+  const inFlightRef = useRef(false);
+  const requestSeqRef = useRef(0);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const load = useCallback(
-    async ({ silent = false, nextSkip = skip } = {}) => {
+    async ({ silent = false, nextSkip = skip, force = false } = {}) => {
+      if (silent && !force && inFlightRef.current) {
+        return;
+      }
+      inFlightRef.current = true;
+      const seq = ++requestSeqRef.current;
       if (silent) setRefreshing(true);
       else setLoading(true);
-      setError('');
+      if (!silent) setError('');
       try {
-        const result = await getEvents({
-          limit: LIMIT,
-          skip: nextSkip,
-          q: appliedQuery || undefined,
-          source: source || undefined,
-          saas_app: provider || undefined,
-          action: action || undefined,
-          user_id: isAdmin ? appliedUserId || undefined : undefined,
-        });
-        if (mounted.current) setEvents(Array.isArray(result) ? result : []);
+        const result = await getEvents(
+          buildEventsQueryParams({
+            limit: LIMIT,
+            skip: nextSkip,
+            query: appliedQuery,
+            source,
+            provider,
+            action,
+            userId: appliedUserId,
+            isAdmin,
+          }),
+        );
+        if (mounted.current && seq === requestSeqRef.current) {
+          const deduped = dedupeEvents(result);
+          setEvents(deduped);
+          setError('');
+        }
       } catch (err) {
-        if (mounted.current) setError(errorMessage(err, 'Could not load activity events.'));
+        // Retain existing events on failure and surface a graceful error message.
+        if (mounted.current && seq === requestSeqRef.current) {
+          setError(errorMessage(err, 'Could not load activity events.'));
+        }
       } finally {
-        if (mounted.current) {
+        if (seq === requestSeqRef.current) {
+          inFlightRef.current = false;
+        }
+        if (mounted.current && seq === requestSeqRef.current) {
           setLoading(false);
           setRefreshing(false);
         }
@@ -148,26 +180,40 @@ export default function LiveActivity() {
   );
 
   useEffect(() => {
-    mounted.current = true;
-    load();
-    return () => {
-      mounted.current = false;
-    };
+    load({ force: true });
   }, [load]);
 
   useEffect(() => {
     if (!autoRefresh) return undefined;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') load({ silent: true, nextSkip: skip });
-    }, 10000);
-    return () => window.clearInterval(timer);
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (inFlightRef.current) return;
+      void load({ silent: true, nextSkip: skip });
+    };
+    const timer = window.setInterval(tick, AUTO_REFRESH_INTERVAL_MS);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && !inFlightRef.current) {
+        void load({ silent: true, nextSkip: skip });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [autoRefresh, load, skip]);
 
   const applyFilters = () => {
+    const nextQuery = query.trim();
+    const nextUserId = userId.trim();
+    const unchanged =
+      skip === 0 && nextQuery === appliedQuery && nextUserId === appliedUserId;
     setSkip(0);
-    setAppliedQuery(query.trim());
-    setAppliedUserId(userId.trim());
-    if (skip === 0) load({ nextSkip: 0 });
+    setAppliedQuery(nextQuery);
+    setAppliedUserId(nextUserId);
+    if (unchanged) {
+      void load({ nextSkip: 0, force: true });
+    }
   };
 
   const openEvent = async (event) => {
