@@ -13,12 +13,98 @@ from app.core.dependencies import (
 from app.database.mongodb import get_database
 from app.models.event import EventModel
 from app.models.user import UserModel
+from app.proxy.event_mapper import EventMapper
 from app.services.audit import record_audit
 from app.services.monitoring import log_event
 from app.services.token_validator import IdentityValidationStatus, verify_identity_proof
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+async def _correlate_file_resource(db, event: EventModel) -> None:
+    """Deterministically correlate a proxy event with a synced db.files record.
+
+    Rules:
+    - Never guess when multiple candidate files remain ambiguous or unsynced.
+    - When resource_id is already present and resource_name is missing, enrich resource_name.
+    - When resource_id is absent and resource_name is present, match exact source + name;
+      if duplicate filenames exist, disambiguate using exact response_size. Bind resource_id
+      only when exactly one match exists.
+    """
+    if db is None:
+        return
+
+    meta = dict(event.metadata or {})
+    source = (event.saas_app or "").strip().lower()
+
+    if event.resource_id:
+        if not event.resource_name:
+            candidates = [event.resource_id]
+            if source and not event.resource_id.startswith(f"{source}_"):
+                candidates.append(f"{source}_{event.resource_id}")
+            file_doc = await db.files.find_one(
+                {
+                    "$or": [
+                        {"file_id": {"$in": candidates}},
+                        {"provider_file_id": event.resource_id},
+                    ],
+                    "available": {"$ne": False},
+                }
+            )
+            if file_doc:
+                event.resource_id = file_doc.get("file_id") or event.resource_id
+                event.resource_name = file_doc.get("name")
+                meta["resource_correlated"] = True
+                meta["correlation_method"] = "file_id_lookup"
+                event.metadata = meta
+        return
+
+    if not event.resource_name or not source:
+        return
+
+    source_filter = (
+        {"$in": ["google_drive", None]} if source == "google_drive" else source
+    )
+    matches = await db.files.find(
+        {
+            "source": source_filter,
+            "name": event.resource_name,
+            "available": {"$ne": False},
+        }
+    ).to_list(length=10)
+
+    if len(matches) == 1:
+        event.resource_id = matches[0].get("file_id")
+        event.resource_name = matches[0].get("name") or event.resource_name
+        meta["resource_correlated"] = True
+        meta["correlation_method"] = "exact_source_and_name"
+        event.metadata = meta
+        return
+
+    if len(matches) > 1:
+        raw_size = meta.get("response_size")
+        try:
+            resp_size = int(raw_size) if raw_size is not None else 0
+        except (TypeError, ValueError):
+            resp_size = 0
+        if resp_size > 0:
+            size_matches = [m for m in matches if m.get("size") == resp_size]
+            if len(size_matches) == 1:
+                event.resource_id = size_matches[0].get("file_id")
+                event.resource_name = size_matches[0].get("name") or event.resource_name
+                meta["resource_correlated"] = True
+                meta["correlation_method"] = "exact_name_and_size"
+                event.metadata = meta
+                return
+        meta["resource_correlated"] = False
+        meta["correlation_method"] = "ambiguous_not_bound"
+        event.metadata = meta
+        return
+
+    meta["resource_correlated"] = False
+    meta["correlation_method"] = "unsynced_filename_only"
+    event.metadata = meta
 
 
 @router.post("/events", status_code=201, response_model=dict)
@@ -86,15 +172,19 @@ async def create_event(
     event.device_id = None
     event.schema_version = "1.0"
     event.timestamp = timestamp
+    sanitized_meta = dict(event.metadata or {})
+    if isinstance(sanitized_meta.get("query"), str):
+        sanitized_meta["query"] = EventMapper.sanitize_query(sanitized_meta["query"])
     event.metadata = {
-        **(event.metadata or {}),
+        **sanitized_meta,
         "identity_status": identity_status,
         "identity_verified": identity_verified,
         "identity_reason": identity_reason,
     }
     try:
-        inserted = await log_event(event)
         db = get_database()
+        await _correlate_file_resource(db, event)
+        inserted = await log_event(event)
         if db is not None:
             await record_audit(
                 db,

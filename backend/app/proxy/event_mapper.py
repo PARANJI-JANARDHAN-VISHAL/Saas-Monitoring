@@ -1,8 +1,9 @@
 import uuid
+from pathlib import PurePosixPath
 from typing import Dict, Any, Optional
 from app.models.event import EventModel, ActionEnum
 from app.services.token_validator import IdentityValidationStatus, SaaSTokenValidator
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse
 import logging
 import hashlib
 import re
@@ -13,6 +14,69 @@ class EventMapper:
     """Maps intercepted HTTP requests to standardized EventModel."""
 
     SENSITIVE_HEADERS = ['authorization', 'cookie', 'set-cookie', 'x-api-key']
+
+    # Query parameters whose values must never be persisted in event metadata
+    SENSITIVE_QUERY_PARAMS = frozenset({
+        "access_token",
+        "authkey",
+        "sig",
+        "key",
+        "code",
+        "resourcekey",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "signature",
+        "tempauth",
+    })
+
+    # Dedicated Google Drive / Workspace file hosts
+    GOOGLE_DRIVE_DEDICATED_HOSTS = frozenset({
+        "drive.google.com",
+        "docs.google.com",
+        "sheets.google.com",
+        "slides.google.com",
+        "drive.googleapis.com",
+    })
+
+    # Shared Google API gateway hosts that carry Drive API traffic ONLY on Drive paths
+    GOOGLE_DRIVE_GATEWAY_HOSTS = frozenset({
+        "www.googleapis.com",
+        "googleapis.com",
+        "content.googleapis.com",
+    })
+
+    # Path prefixes that indicate genuine Google Drive API requests on shared gateway hosts
+    GOOGLE_DRIVE_API_PATH_PREFIXES = (
+        "/drive/",
+        "/upload/drive/",
+        "/batch/drive/",
+        "/files",
+    )
+
+    # Explicit browser/background sync & UI avatar paths that must never be classified as cloud file activity
+    EXCLUDED_BACKGROUND_PATH_PREFIXES = (
+        "/chrome-sync",
+        "/safebrowsing",
+        "/service/update",
+        "/complete/",
+        "/async/",
+        "/generate_204",
+        "/_layouts/15/userphoto.aspx",
+        "/_layouts/userphoto.aspx",
+    )
+
+    # Path markers that indicate OneDrive/SharePoint file operations on graph.microsoft.com
+    ONEDRIVE_GRAPH_PATH_MARKERS = (
+        "/drive",
+        "/drives/",
+        "/sites/",
+        "/shares/",
+        "/items/",
+    )
 
     @classmethod
     def sanitize_headers(cls, headers: Dict[str, str]) -> Dict[str, str]:
@@ -26,8 +90,16 @@ class EventMapper:
         return sanitized
 
     @classmethod
-    def identify_saas(cls, host: str) -> str:
-        """Identifies SaaS platform from host safely without lookalike matching."""
+    def identify_saas(cls, host: str, path: Optional[str] = None) -> str:
+        """Identify SaaS file platform from host (and optional HTTP path).
+
+        When ``path`` is omitted (e.g. during TLS SNI inspection), matches only
+        explicit sanctioned SaaS file/API hosts — never wildcard ``*.google.com``
+        or ``*.googleapis.com`` background/Chrome Sync domains.
+        When ``path`` is provided (HTTP request/response inspection), also verifies
+        that shared API gateways (``www.googleapis.com``, ``graph.microsoft.com``)
+        target actual file/drive endpoints rather than unrelated services.
+        """
         if not host or not isinstance(host, str):
             return "unknown_saas"
 
@@ -36,19 +108,35 @@ class EventMapper:
             # Strip port if present
             clean_host = clean_host.split(":", 1)[0]
 
-        # Google Drive matching (Google APIs and Drive domains)
-        if (
-            clean_host == "googleapis.com"
-            or clean_host.endswith(".googleapis.com")
-            or clean_host == "google.com"
-            or clean_host.endswith(".google.com")
-        ):
+        clean_path = (path or "").strip().lower().split("?", 1)[0]
+        if clean_path and any(clean_path.startswith(prefix) for prefix in cls.EXCLUDED_BACKGROUND_PATH_PREFIXES):
+            return "unknown_saas"
+
+        # 1. Dedicated Google Drive / Docs / Sheets / Slides hosts
+        if clean_host in cls.GOOGLE_DRIVE_DEDICATED_HOSTS:
             return "google_drive"
 
-        # Microsoft Graph / OneDrive / SharePoint matching
+        # 2. Shared Google API gateway hosts (require Drive API path when path is known)
+        if clean_host in cls.GOOGLE_DRIVE_GATEWAY_HOSTS:
+            if not clean_path:
+                return "google_drive"
+            if any(clean_path.startswith(prefix) for prefix in cls.GOOGLE_DRIVE_API_PATH_PREFIXES):
+                return "google_drive"
+            return "unknown_saas"
+
+        # 3. Microsoft Graph / OneDrive / SharePoint matching
         if clean_host == "graph.microsoft.com":
-            return "onedrive"
-        if clean_host == "sharepoint.com" or clean_host.endswith(".sharepoint.com"):
+            if not clean_path:
+                return "onedrive"
+            if any(marker in clean_path for marker in cls.ONEDRIVE_GRAPH_PATH_MARKERS):
+                return "onedrive"
+            return "unknown_saas"
+
+        if (
+            clean_host in {"onedrive.live.com", "api.onedrive.com"}
+            or clean_host == "sharepoint.com"
+            or clean_host.endswith(".sharepoint.com")
+        ):
             return "onedrive"
 
         return "unknown_saas"
@@ -82,13 +170,47 @@ class EventMapper:
         return ActionEnum.ACCESS
 
     @classmethod
+    def sanitize_query(cls, query: str) -> str:
+        """Redact sensitive query parameters and strip personal account slugs from SourceUrl."""
+        if not query or not isinstance(query, str):
+            return ""
+        sanitized_pairs = []
+        for k, v in parse_qsl(query, keep_blank_values=True):
+            lower_k = k.lower()
+            if (
+                lower_k in cls.SENSITIVE_QUERY_PARAMS
+                or "token" in lower_k
+                or "secret" in lower_k
+                or "password" in lower_k
+                or "authkey" in lower_k
+                or "resourcekey" in lower_k
+            ):
+                sanitized_pairs.append((k, "[REDACTED]"))
+            elif lower_k == "sourceurl":
+                decoded = unquote(v)
+                cleaned = re.sub(r"(?i)/personal/[^/]+/", "/personal/[REDACTED]/", decoded)
+                sanitized_pairs.append((k, cleaned))
+            else:
+                sanitized_pairs.append((k, v))
+        return urlencode(sanitized_pairs)
+
+    @classmethod
     def extract_resource_info(cls, path: str, saas: str, query: str = "") -> Optional[str]:
-        """Extract resource ID from path or query if available."""
+        """Extract canonical resource ID from path or query if available."""
         if saas == "google_drive":
             # Typical Drive API path: /drive/v3/files/1A2B3C...
             match = re.search(r'/files/([a-zA-Z0-9_-]+)', path)
             if match:
                 return match.group(1)
+            # Browser Drive/Docs/Sheets/Slides URLs: /file/d/<id>, /document/d/<id>, /spreadsheets/d/<id>
+            d_match = re.search(r'/d/([a-zA-Z0-9_-]{10,128})(?:/|$)', path)
+            if d_match:
+                return d_match.group(1)
+            # Browser download/open query: /uc?id=<id>&export=download or /open?id=<id>
+            if query:
+                for k, v in parse_qsl(query, keep_blank_values=False):
+                    if k.lower() == "id" and re.fullmatch(r'[a-zA-Z0-9_-]{10,128}', v.strip()):
+                        return v.strip()
         elif saas == "onedrive":
             # Microsoft Graph API item path: /v1.0/drives/{drive-id}/items/{item-id}...
             match = re.search(r'/items/([a-zA-Z0-9!_-]+)', path)
@@ -99,10 +221,33 @@ class EventMapper:
                 sp_match = re.search(r'(?:sourcedoc|uniqueid)=(?:\{|%7B)?([a-zA-Z0-9_-]{8,64})(?:\}|%7D)?', query, re.IGNORECASE)
                 if sp_match:
                     return sp_match.group(1)
+                for k, v in parse_qsl(query, keep_blank_values=False):
+                    if k.lower() == "resid" and re.fullmatch(r'[a-zA-Z0-9!_-]{6,128}', v.strip()):
+                        return v.strip()
             # SharePoint / Graph path-addressed file (/root:/Folder/File.xlsx:/content)
             path_match = re.search(r'/root:/([^:]+?)(?::/|$)', path)
             if path_match:
                 return path_match.group(1).strip("/")
+        return None
+
+    @classmethod
+    def extract_resource_name(cls, path: str, saas: str, query: str = "") -> Optional[str]:
+        """Extract a safe, non-PII filename from browser download URLs (e.g. OneDrive SourceUrl)."""
+        if saas == "onedrive":
+            if query:
+                for k, v in parse_qsl(query, keep_blank_values=False):
+                    if k.lower() == "sourceurl" and v:
+                        decoded = unquote(v).strip()
+                        # Take only the basename; never expose /personal/<account_slug>/ segments
+                        basename = PurePosixPath(decoded.replace("\\", "/")).name.strip()
+                        if basename and basename not in {".", ".."} and "/" not in basename:
+                            return basename[:256]
+            path_match = re.search(r'/root:/([^:]+?)(?::/|$)', path)
+            if path_match:
+                decoded = unquote(path_match.group(1)).strip()
+                basename = PurePosixPath(decoded.replace("\\", "/")).name.strip()
+                if basename and basename not in {".", ".."}:
+                    return basename[:256]
         return None
 
     @classmethod
@@ -132,9 +277,10 @@ class EventMapper:
         host = parsed_url.hostname or ""
         path = parsed_url.path
         
-        saas = cls.identify_saas(host)
+        saas = cls.identify_saas(host, path)
         action = cls.map_action(method, path, parsed_url.query, saas)
         resource_id = cls.extract_resource_info(path, saas, parsed_url.query)
+        resource_name = cls.extract_resource_name(path, saas, parsed_url.query)
         
         event_id = str(uuid.uuid4())
         session_id = cls.get_identity_from_headers(headers)
@@ -148,7 +294,7 @@ class EventMapper:
             "http_method": method,
             "host": host,
             "path": path,
-            "query": parsed_url.query,
+            "query": cls.sanitize_query(parsed_url.query),
             "status_code": status_code,
             "content_type": content_type,
             "request_size": request_size,
@@ -172,6 +318,7 @@ class EventMapper:
             saas_app=saas,
             action=action,
             resource_id=resource_id,
+            resource_name=resource_name,
             device_info=device_info,
             metadata=metadata
         )

@@ -177,8 +177,8 @@ class APIMonitorProxy:
         ):
             return
 
-        # 2. SaaS Host Filter: only intercept recognized SaaS platforms
-        saas_platform = EventMapper.identify_saas(host)
+        # 2. SaaS Host & Path Filter: only intercept recognized SaaS file platforms
+        saas_platform = EventMapper.identify_saas(host, path)
         if saas_platform == "unknown_saas":
             return
 
@@ -196,7 +196,8 @@ class APIMonitorProxy:
 
         action = EventMapper.map_action(method, path, query_str, saas_platform)
         action_name = action.value if hasattr(action, "value") else str(action)
-        resource_id = EventMapper.extract_resource_info(path, saas_platform)
+        resource_id = EventMapper.extract_resource_info(path, saas_platform, query_str)
+        resource_name = EventMapper.extract_resource_name(path, saas_platform, query_str)
 
         # 3. Real-time Identity Validation
         event_id = str(uuid.uuid4())
@@ -288,12 +289,13 @@ class APIMonitorProxy:
                 saas_app=saas_platform,
                 action=action,
                 resource_id=resource_id,
+                resource_name=resource_name,
                 device_info={"ip_address": client_ip},
                 metadata={
                     "http_method": method,
                     "host": host,
                     "path": path,
-                    "query": query_str,
+                    "query": EventMapper.sanitize_query(query_str),
                     "status_code": 403,
                     "content_type": response_content_type,
                     "request_size": len(flow.request.content) if flow.request.content else 0,
@@ -319,7 +321,7 @@ class APIMonitorProxy:
             return
 
         host = (flow.request.pretty_host or flow.request.host or "").split(":", 1)[0]
-        saas_platform = EventMapper.identify_saas(host)
+        saas_platform = EventMapper.identify_saas(host, flow.request.path)
         if saas_platform == "unknown_saas":
             return
 
