@@ -1,0 +1,4 @@
+# Local MITM proxy runtime and proxy integration test dependencies.
+# Requires Python >=3.12. Kept separate from backend/requirements.txt so the
+# Render Python 3.11 backend runtime and backend Docker images do not install mitmproxy.
+mitmproxy==12.2.3

@@ -581,10 +581,31 @@ scripts/            proxy launcher, Drive sync, labelled proxy traffic
 
 ### 1. Python environment
 
+**Backend runtime (Python 3.11+ — matches Render `PYTHON_VERSION=3.11.9`):**
+
 ```powershell
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 pip install -r backend/requirements.txt
+```
+
+**Local MITM proxy and full developer test suite (requires Python 3.12+):**
+
+The local MITM proxy add-on (`scripts/run_proxy.py`) and proxy integration tests
+(`tests/test_proxy.py`, `tests/test_proxy_enforcement.py`, `tests/test_end_to_end_integration.py`)
+depend on `mitmproxy==12.2.3`, which requires Python 3.12 or newer and is intentionally
+excluded from the Render backend runtime (`backend/requirements.txt`).
+
+```powershell
+py -3.12 -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r backend/requirements.txt -r backend/requirements-proxy.txt
+```
+
+Launch the local MITM proxy (port `8080`):
+
+```powershell
+.\venv\Scripts\python.exe scripts/run_proxy.py
 ```
 
 Optional real Presidio engine:
@@ -740,7 +761,10 @@ OCR and role-aware behavior additions. They do not validate those new flows.
 
 ### Backend unit/integration suite
 
+Install both `backend/requirements.txt` and `backend/requirements-proxy.txt` in a Python 3.12+ environment to run the complete suite (including MITM proxy tests):
+
 ```powershell
+pip install -r backend/requirements.txt -r backend/requirements-proxy.txt
 .\venv\Scripts\python.exe -m pytest -q
 ```
 
