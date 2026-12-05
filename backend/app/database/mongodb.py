@@ -113,6 +113,7 @@ INDEX_DEFINITIONS: dict[str, list[IndexModel]] = {
         IndexModel([("user_id", ASCENDING), ("timestamp", DESCENDING)]),
         IndexModel([("device_id", ASCENDING), ("timestamp", DESCENDING)]),
         IndexModel([("source", ASCENDING), ("timestamp", DESCENDING)]),
+        IndexModel([("saas_app", ASCENDING), ("timestamp", DESCENDING)]),
         IndexModel([("event_type", ASCENDING), ("timestamp", DESCENDING)]),
         IndexModel([("correlation_id", ASCENDING)]),
     ],

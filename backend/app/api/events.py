@@ -16,6 +16,7 @@ from app.models.user import UserModel
 from app.proxy.event_mapper import EventMapper
 from app.services.audit import record_audit
 from app.services.monitoring import log_event
+from app.services.providers import normalize_provider
 from app.services.token_validator import IdentityValidationStatus, verify_identity_proof
 
 logger = logging.getLogger(__name__)
@@ -63,16 +64,28 @@ async def _correlate_file_resource(db, event: EventModel) -> None:
     if not event.resource_name or not source:
         return
 
-    source_filter = (
-        {"$in": ["google_drive", None]} if source == "google_drive" else source
-    )
-    matches = await db.files.find(
-        {
-            "source": source_filter,
+    if source == "google_drive":
+        file_query = {
+            "source": {"$in": ["google_drive", None]},
             "name": event.resource_name,
             "available": {"$ne": False},
         }
-    ).to_list(length=10)
+    elif source == "sharepoint":
+        file_query = {
+            "$or": [
+                {"source": "sharepoint"},
+                {"source": "onedrive", "site_id": {"$nin": [None, ""]}},
+            ],
+            "name": event.resource_name,
+            "available": {"$ne": False},
+        }
+    else:
+        file_query = {
+            "source": source,
+            "name": event.resource_name,
+            "available": {"$ne": False},
+        }
+    matches = await db.files.find(file_query).to_list(length=10)
 
     if len(matches) == 1:
         event.resource_id = matches[0].get("file_id")
@@ -168,6 +181,7 @@ async def create_event(
         identity_verified = False
 
     event.source = "saas_proxy"
+    event.saas_app = normalize_provider(event.saas_app)
     event.user_id = verified_user_id
     event.device_id = None
     event.schema_version = "1.0"
@@ -226,6 +240,7 @@ async def get_events(
     user_id: Optional[str] = Query(None, max_length=64),
     device_id: Optional[str] = Query(None, max_length=128),
     source: Optional[str] = Query(None, max_length=32),
+    saas_app: Optional[str] = Query(None, max_length=64),
     action: Optional[str] = Query(None, max_length=32),
     event_type: Optional[str] = Query(None, max_length=64),
     q: Optional[str] = Query(None, max_length=100),
@@ -256,6 +271,8 @@ async def get_events(
         query["user_id"] = current_user.user_id
     if source:
         query["source"] = source
+    if saas_app:
+        query["saas_app"] = normalize_provider(saas_app)
     if action:
         query["action"] = action
     if event_type:

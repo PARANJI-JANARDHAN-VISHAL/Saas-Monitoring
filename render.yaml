@@ -47,7 +47,7 @@ services:
       - key: GOOGLE_APPLICATION_CREDENTIALS
         value: /etc/secrets/google-drive-service-account.json
       - key: GOOGLE_DRIVE_FOLDER_ID
-        value: 1ujL7ZQKLBfLgHSMUjYS07bG0sUzNMPf
+        value: 1ujL7ZQKLBfJLgHSMUjYS07bG0sUzNMPf
       - key: FRONTEND_URL
         sync: false
       - key: COOKIE_SECURE

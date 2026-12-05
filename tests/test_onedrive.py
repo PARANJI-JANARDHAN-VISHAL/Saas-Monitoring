@@ -665,7 +665,7 @@ def test_sharepoint_site_drives_and_proxy_url_extraction():
         url="https://contoso.sharepoint.com/_layouts/15/Doc.aspx?sourcedoc=%7B12345678-ABCD-1234-ABCD-1234567890AB%7D&action=download",
         headers={},
     )
-    assert ev_sp.saas_app == "onedrive"
+    assert ev_sp.saas_app == "sharepoint"
     assert ev_sp.resource_id == "12345678-ABCD-1234-ABCD-1234567890AB"
 
 

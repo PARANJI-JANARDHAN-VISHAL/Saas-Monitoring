@@ -22,6 +22,7 @@ from app.models.file import FileModel
 from app.models.user import UserModel
 from app.models.event import ActionEnum, EventModel
 from app.services.google_drive import drive_service
+from app.services.graph_delta_sync import sync_drive_delta
 from app.services.onedrive import onedrive_service
 from app.services.monitoring import log_event, persist_files
 from app.services.audit import record_audit
@@ -397,122 +398,31 @@ async def ingest_onedrive_delta_events(
     if db is None:
         raise HTTPException(status_code=503, detail="Database not connected")
 
-    config_key = f"onedrive_delta_{onedrive_service.drive_id or 'default'}"
-    stored_cursor = await db.system_config.find_one({"key": config_key})
-    delta_link = stored_cursor.get("delta_link") if isinstance(stored_cursor, dict) else None
-
     try:
-        changes, next_delta_link = await asyncio.to_thread(
-            onedrive_service.get_delta_events, delta_link
-        )
-        await onedrive_service.sync_token_state_to_db(db)
-        active_records = [c["file_record"] for c in changes if not c.get("deleted")]
-        deleted_ids = [c["file_id"] for c in changes if c.get("deleted")]
-
-        if active_records:
-            await persist_files(active_records)
-            vector_items = [
-                (rec["id"], {**rec, "mime_type": rec.get("mimeType") or ""})
-                for rec in active_records
-                if rec.get("id")
-            ]
-            await asyncio.to_thread(vector_service.index_files_batch, vector_items)
-
-        for del_id in deleted_ids:
-            await db.files.update_one(
-                {"file_id": del_id, "source": "onedrive"},
-                {"$set": {"available": False}},
-            )
-            await asyncio.to_thread(vector_service.delete_file, del_id)
-
-        from app.services.risk_pipeline import evaluate_persisted_endpoint_event
-
-        ingested_events = 0
-        risk_evaluated = 0
-        for change in changes:
-            rec = change["file_record"]
-            raw_action = str(change.get("action") or "MODIFY").upper()
-            try:
-                action_enum = ActionEnum(raw_action)
-            except ValueError:
-                action_enum = ActionEnum.MODIFY
-
-            actor_email = (change.get("actor_email") or "").strip().lower()
-            resolved_user_id = None
-            if actor_email:
-                user_doc = await db.users.find_one({"email": actor_email})
-                resolved_user_id = user_doc.get("user_id") if user_doc else actor_email
-
-            ts = change.get("timestamp") or datetime.now(timezone.utc)
-            if isinstance(ts, datetime) and ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-
-            event_id = f"msgraph_{change['provider_file_id']}_{raw_action.lower()}_{int(ts.timestamp())}"
-            event = EventModel(
-                event_id=event_id,
-                event_type=f"microsoft_graph.{raw_action.lower()}",
-                user_id=resolved_user_id,
-                source="microsoft_graph",
-                saas_app="onedrive",
-                action=action_enum,
-                resource_id=change["file_id"],
-                resource_name=str(rec.get("name") or "")[:256],
-                timestamp=ts,
-                metadata={
-                    "tenant_id": rec.get("tenant_id"),
-                    "site_id": rec.get("site_id"),
-                    "drive_id": rec.get("drive_id"),
-                    "container_id": rec.get("container_id"),
-                    "parent_id": rec.get("parent_id"),
-                    "parent_path": rec.get("parent_path"),
-                    "shared": bool(change.get("shared")),
-                    "deleted": bool(change.get("deleted")),
-                },
-            )
-            inserted = await log_event(event)
-            if inserted:
-                ingested_events += 1
-                if resolved_user_id:
-                    ev_doc = await db.events.find_one({"event_id": event_id})
-                    if ev_doc:
-                        await evaluate_persisted_endpoint_event(db, ev_doc)
-                        risk_evaluated += 1
-
-        if next_delta_link:
-            await db.system_config.update_one(
-                {"key": config_key},
-                {"$set": {"key": config_key, "delta_link": next_delta_link, "updated_at": datetime.now(timezone.utc)}},
-                upsert=True,
-            )
-
-        analysis_summary = None
-        if run_analysis and active_records:
-            analysis_summary = await run_offline_analysis(
-                user_id=current_user.user_id,
-                file_ids=[r["id"] for r in active_records],
-            )
-
-        await record_audit(
+        result = await sync_drive_delta(
             db,
-            current_user.user_id,
-            current_user.role,
-            "onedrive.events.ingested",
-            "onedrive_drive",
-            onedrive_service.drive_id or None,
-            "success",
-            metadata={
-                "changes_count": len(changes),
-                "events_ingested": ingested_events,
-                "risk_evaluated": risk_evaluated,
-            },
+            drive_id=None,
+            site_id=onedrive_service.site_id or None,
+            service=onedrive_service,
+            triggered_by=current_user.user_id,
+            actor_role=current_user.role,
             client_ip=request.client.host if request.client else None,
         )
+        analysis_summary = None
+        active_file_ids = result.get("active_file_ids") or []
+        if run_analysis and active_file_ids:
+            analysis_summary = await run_offline_analysis(
+                user_id=current_user.user_id,
+                file_ids=active_file_ids,
+            )
+
         return {
-            "changes": len(changes),
-            "events_ingested": ingested_events,
-            "risk_evaluated": risk_evaluated,
-            "deleted": len(deleted_ids),
-            "delta_cursor_saved": bool(next_delta_link),
+            "changes": result["changes"],
+            "events_ingested": result["events_ingested"],
+            "duplicates": result["duplicates"],
+            "risk_evaluated": result["risk_evaluated"],
+            "deleted": result["deleted_files"],
+            "delta_cursor_saved": result["delta_cursor_saved"],
             "analysis": analysis_summary,
         }
     except RuntimeError as rerr:

@@ -50,10 +50,10 @@ def test_identify_saas_excludes_chrome_sync_and_non_drive_google_hosts():
     # Non-OneDrive paths on shared Microsoft Graph gateway
     assert EventMapper.identify_saas("graph.microsoft.com", "/v1.0/me/messages") == "unknown_saas"
     assert EventMapper.identify_saas("graph.microsoft.com", "/v1.0/me/calendar/events") == "unknown_saas"
-    # Genuine OneDrive / SharePoint Graph paths remain matched
+    # Genuine OneDrive / SharePoint Graph paths remain matched & distinguished
     assert EventMapper.identify_saas("graph.microsoft.com", "/v1.0/me/drive/items/abc") == "onedrive"
     assert EventMapper.identify_saas("graph.microsoft.com", "/v1.0/drives/d1/items/abc/content") == "onedrive"
-    assert EventMapper.identify_saas("graph.microsoft.com", "/v1.0/sites/s1/drives") == "onedrive"
+    assert EventMapper.identify_saas("graph.microsoft.com", "/v1.0/sites/s1/drives") == "sharepoint"
 
 
 def test_identify_saas_microsoft_graph():
@@ -63,27 +63,27 @@ def test_identify_saas_microsoft_graph():
 
 def test_identify_saas_sharepoint_root():
     """Verify SharePoint root domain identification."""
-    assert EventMapper.identify_saas("sharepoint.com") == "onedrive"
+    assert EventMapper.identify_saas("sharepoint.com") == "sharepoint"
 
 
 def test_identify_saas_sharepoint_subdomains():
-    """Verify valid SharePoint subdomain identification."""
-    assert EventMapper.identify_saas("company.sharepoint.com") == "onedrive"
+    """Verify valid SharePoint vs OneDrive-for-Business (-my) subdomain identification."""
+    assert EventMapper.identify_saas("company.sharepoint.com") == "sharepoint"
     assert EventMapper.identify_saas("corp-my.sharepoint.com") == "onedrive"
-    assert EventMapper.identify_saas("apac.sales.sharepoint.com") == "onedrive"
+    assert EventMapper.identify_saas("apac.sales.sharepoint.com") == "sharepoint"
 
 
 def test_identify_saas_uppercase_handling():
     """Verify case-insensitive hostname normalization."""
     assert EventMapper.identify_saas("GRAPH.MICROSOFT.COM") == "onedrive"
-    assert EventMapper.identify_saas("COMPANY.SHAREPOINT.COM") == "onedrive"
+    assert EventMapper.identify_saas("COMPANY.SHAREPOINT.COM") == "sharepoint"
     assert EventMapper.identify_saas("DRIVE.GOOGLE.COM") == "google_drive"
 
 
 def test_identify_saas_hostname_with_port():
     """Verify port stripping during host identification."""
     assert EventMapper.identify_saas("graph.microsoft.com:443") == "onedrive"
-    assert EventMapper.identify_saas("company.sharepoint.com:8443") == "onedrive"
+    assert EventMapper.identify_saas("company.sharepoint.com:8443") == "sharepoint"
     assert EventMapper.identify_saas("www.googleapis.com:443") == "google_drive"
 
 
@@ -206,7 +206,7 @@ def test_create_event_from_request_sharepoint_subdomain():
         response_size=200,
     )
 
-    assert event.saas_app == "onedrive"
+    assert event.saas_app == "sharepoint"
     assert event.action == ActionEnum.PERMISSION_CHANGE
     assert event.resource_id == "doc_xyz"
     assert event.user_id is None
@@ -423,11 +423,11 @@ async def test_proxy_excludes_onedrive_userphoto_and_captures_real_onedrive_file
     assert EventMapper.identify_saas("onedrive.live.com", "/_layouts/15/userphoto.aspx?size=S") == "unknown_saas"
     assert EventMapper.identify_saas("corp.sharepoint.com", "/_layouts/15/userphoto.aspx?accountname=a@b.com") == "unknown_saas"
 
-    # 2. Genuine OneDrive / SharePoint file operations remain classified as onedrive
+    # 2. Genuine OneDrive / SharePoint file operations remain classified accurately
     assert EventMapper.identify_saas("onedrive.live.com", "/download?resid=ABC123") == "onedrive"
     assert EventMapper.identify_saas("graph.microsoft.com", "/v1.0/me/drive/items/item_1/content") == "onedrive"
     assert EventMapper.identify_saas("graph.microsoft.com", "/v1.0/me/drive/items/item_1/createUploadSession") == "onedrive"
-    assert EventMapper.identify_saas("corp.sharepoint.com", "/_layouts/15/download.aspx?SourceUrl=/doc.pdf") == "onedrive"
+    assert EventMapper.identify_saas("corp.sharepoint.com", "/_layouts/15/download.aspx?SourceUrl=/doc.pdf") == "sharepoint"
 
     proxy = APIMonitorProxy()
     proxy.send_event = AsyncMock()

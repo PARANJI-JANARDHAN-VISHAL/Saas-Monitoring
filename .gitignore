@@ -6,6 +6,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+credentials/
 credentials/credentials.json
 credentials/token.json
 .pytest_cache/

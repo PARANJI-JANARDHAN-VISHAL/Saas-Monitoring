@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     ONEDRIVE_SCOPES: str = "Files.Read offline_access User.Read"
     ONEDRIVE_DRIVE_ID: str = ""
     ONEDRIVE_SITE_ID: str = ""
+    GRAPH_DELTA_SYNC_ENABLED: bool = True
+    GRAPH_DELTA_SYNC_INTERVAL_SECONDS: int = 300
 
     # PII engine selection: auto | presidio | regex
     PII_ENGINE: str = "auto"
@@ -71,8 +73,10 @@ class Settings(BaseSettings):
     AGENT_HEARTBEAT_STALE_SECONDS: int = 180
     AUTO_RISK_ENABLED: bool = True
 
-    # External Integrations (Slack notifications & Jira incident tracking)
+    # External Integrations (Slack notifications, inbound Slack Events API & Jira incident tracking)
     SLACK_WEBHOOK_URL: str = ""
+    SLACK_SIGNING_SECRET: str = ""
+    SLACK_WEBHOOK_TOLERANCE_SECONDS: int = 300
     JIRA_BASE_URL: str = ""
     JIRA_EMAIL: str = ""
     JIRA_API_TOKEN: str = ""
@@ -80,6 +84,8 @@ class Settings(BaseSettings):
     JIRA_ISSUE_TYPE: str = "Incident"
     JIRA_API_URL: str = ""
     JIRA_AUTH_TOKEN: str = ""
+    JIRA_WEBHOOK_SECRET: str = ""
+    JIRA_WEBHOOK_TOLERANCE_SECONDS: int = 300
 
     # Email / Password Reset Service (optional)
     SMTP_HOST: str = ""

@@ -464,10 +464,14 @@ def test_scenario_k_provider_specific_attribution():
 
     # Microsoft Graph & SharePoint host attribution
     assert EventMapper.identify_saas("graph.microsoft.com") == "onedrive"
-    assert EventMapper.identify_saas("acme-corp.sharepoint.com") == "onedrive"
+    assert EventMapper.identify_saas("acme-corp.sharepoint.com") == "sharepoint"
 
-    # Non-SaaS provider
-    assert EventMapper.identify_saas("api.slack.com") == "unknown_saas"
+    # Slack & Jira host attribution
+    assert EventMapper.identify_saas("api.slack.com") == "slack"
+    assert EventMapper.identify_saas("acme.atlassian.net", "/browse/SEC-42") == "jira"
+
+    # Unrecognized non-SaaS host remains unknown_saas
+    assert EventMapper.identify_saas("api.example.com") == "unknown_saas"
 
     # Action isolation
     gdrive_action = EventMapper.map_action("GET", "/drive/v3/files/123", "alt=media", "google_drive")

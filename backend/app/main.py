@@ -23,6 +23,7 @@ from app.api import (
     risk,
     system,
     users,
+    webhooks,
 )
 from app.core.config import settings
 from app.database.mongodb import close_mongo_connection, connect_to_mongo, get_database
@@ -52,10 +53,12 @@ async def lifespan(app: FastAPI):
             logger.warning("Could not hydrate OneDrive OAuth state on startup: %s", exc)
     scheduler_stop = asyncio.Event()
     scheduler_task = None
+    graph_delta_task = None
     if settings.APP_ENV != "test":
         import threading
         from app.privacy.ocr import _resolve_tesseract_cmd
         from app.privacy.presidio_analyzer import get_privacy_engine_status
+        from app.services.graph_delta_sync import periodic_graph_delta_scheduler
         from app.services.offline_analysis import periodic_offline_scheduler
         pii_status = await asyncio.to_thread(get_privacy_engine_status, True)
         logger.info(
@@ -71,15 +74,23 @@ async def lifespan(app: FastAPI):
         scheduler_task = asyncio.create_task(
             periodic_offline_scheduler(interval_seconds=1800, stop_event=scheduler_stop)
         )
+        if settings.GRAPH_DELTA_SYNC_ENABLED:
+            graph_delta_task = asyncio.create_task(
+                periodic_graph_delta_scheduler(
+                    interval_seconds=settings.GRAPH_DELTA_SYNC_INTERVAL_SECONDS,
+                    stop_event=scheduler_stop,
+                )
+            )
     logger.info("API startup complete for environment '%s'", settings.APP_ENV)
     yield
     scheduler_stop.set()
-    if scheduler_task is not None:
-        scheduler_task.cancel()
-        try:
-            await scheduler_task
-        except asyncio.CancelledError:
-            pass
+    for bg_task in (scheduler_task, graph_delta_task):
+        if bg_task is not None:
+            bg_task.cancel()
+            try:
+                await bg_task
+            except asyncio.CancelledError:
+                pass
     await close_mongo_connection()
     logger.info("API shutdown complete")
 
@@ -137,6 +148,7 @@ app.include_router(demo.router, prefix=settings.API_V1_STR + "/demo", tags=["dem
 app.include_router(investigation.router, prefix=settings.API_V1_STR, tags=["investigation"])
 app.include_router(relationships.router, prefix=settings.API_V1_STR, tags=["relationships"])
 app.include_router(system.router, prefix=settings.API_V1_STR, tags=["system"])
+app.include_router(webhooks.router, prefix=settings.API_V1_STR + "/webhooks", tags=["webhooks"])
 
 
 @app.head("/", include_in_schema=False)

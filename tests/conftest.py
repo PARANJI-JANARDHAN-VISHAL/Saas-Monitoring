@@ -33,6 +33,8 @@ os.environ["ONEDRIVE_SCOPES"] = "Files.Read offline_access User.Read"
 os.environ["ONEDRIVE_DRIVE_ID"] = ""
 os.environ["ONEDRIVE_SITE_ID"] = ""
 os.environ["PINECONE_API_KEY"] = ""
+os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = ""
+os.environ["GOOGLE_DRIVE_FOLDER_ID"] = ""
 
 from datetime import datetime, timezone
 from typing import Optional

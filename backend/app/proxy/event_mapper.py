@@ -78,6 +78,23 @@ class EventMapper:
         "/items/",
     )
 
+    # Dedicated Slack application & API hosts
+    SLACK_HOSTS = frozenset({
+        "slack.com",
+        "app.slack.com",
+        "api.slack.com",
+        "files.slack.com",
+    })
+
+    # Path prefixes that indicate genuine Jira endpoints on *.atlassian.net
+    JIRA_PATH_PREFIXES = (
+        "/rest/api/",
+        "/browse/",
+        "/jira/",
+        "/secure/",
+        "/plugins/servlet/",
+    )
+
     @classmethod
     def sanitize_headers(cls, headers: Dict[str, str]) -> Dict[str, str]:
         """Redacts sensitive headers."""
@@ -128,16 +145,34 @@ class EventMapper:
         if clean_host == "graph.microsoft.com":
             if not clean_path:
                 return "onedrive"
+            if "/sites/" in clean_path:
+                return "sharepoint"
             if any(marker in clean_path for marker in cls.ONEDRIVE_GRAPH_PATH_MARKERS):
                 return "onedrive"
             return "unknown_saas"
 
-        if (
-            clean_host in {"onedrive.live.com", "api.onedrive.com"}
-            or clean_host == "sharepoint.com"
-            or clean_host.endswith(".sharepoint.com")
-        ):
+        if clean_host in {"onedrive.live.com", "api.onedrive.com"} or clean_host.endswith("-my.sharepoint.com"):
             return "onedrive"
+
+        if clean_host == "sharepoint.com" or clean_host.endswith(".sharepoint.com"):
+            return "sharepoint"
+
+        # 4. Slack workspace / API / file hosts
+        if clean_host in cls.SLACK_HOSTS or clean_host.endswith(".slack.com"):
+            return "slack"
+
+        # 5. Jira Cloud hosts (*.atlassian.net Jira paths & api.atlassian.com/ex/jira/)
+        if clean_host == "api.atlassian.com":
+            if not clean_path or clean_path.startswith("/ex/jira/"):
+                return "jira"
+            return "unknown_saas"
+
+        if clean_host.endswith(".atlassian.net") and len(clean_host) > len(".atlassian.net"):
+            if not clean_path:
+                return "jira"
+            if any(clean_path.startswith(prefix) for prefix in cls.JIRA_PATH_PREFIXES):
+                return "jira"
+            return "unknown_saas"
 
         return "unknown_saas"
 
@@ -149,14 +184,32 @@ class EventMapper:
         
         # Simple heuristic mapping
         if method == "GET":
-            if "download" in path_query or "alt=media" in path_query or "/content" in path_query:
+            if (
+                "download" in path_query
+                or "alt=media" in path_query
+                or "/content" in path_query
+                or (saas == "slack" and "/files-pri/" in path_query)
+                or (saas == "jira" and "/secure/attachment/" in path_query)
+            ):
                 return ActionEnum.DOWNLOAD
             return ActionEnum.ACCESS
         elif method == "POST":
-            if "permissions" in path_query or "acl" in path_query or "share" in path_query or "invite" in path_query:
+            if (
+                "permissions" in path_query
+                or "acl" in path_query
+                or "share" in path_query
+                or "invite" in path_query
+                or (saas == "slack" and "files.sharedpublicurl" in path_query)
+            ):
                 return ActionEnum.PERMISSION_CHANGE
-            if "upload" in path_query or "createuploadsession" in path_query:
+            if (
+                "upload" in path_query
+                or "createuploadsession" in path_query
+                or (saas == "jira" and "/attachments" in path_query)
+            ):
                 return ActionEnum.UPLOAD
+            if saas == "slack" and "files.delete" in path_query:
+                return ActionEnum.DELETE
             return ActionEnum.MODIFY
         elif method in ["PUT", "PATCH"]:
             if "permissions" in path_query or "acl" in path_query:
@@ -211,7 +264,7 @@ class EventMapper:
                 for k, v in parse_qsl(query, keep_blank_values=False):
                     if k.lower() == "id" and re.fullmatch(r'[a-zA-Z0-9_-]{10,128}', v.strip()):
                         return v.strip()
-        elif saas == "onedrive":
+        elif saas in {"onedrive", "sharepoint"}:
             # Microsoft Graph API item path: /v1.0/drives/{drive-id}/items/{item-id}...
             match = re.search(r'/items/([a-zA-Z0-9!_-]+)', path)
             if match:
@@ -228,12 +281,32 @@ class EventMapper:
             path_match = re.search(r'/root:/([^:]+?)(?::/|$)', path)
             if path_match:
                 return path_match.group(1).strip("/")
+        elif saas == "slack":
+            # Slack file IDs (F...) or channel IDs (C.../G...) in path or query
+            file_match = re.search(r'/(?:files|files-pri)/[A-Z0-9-]+-(F[A-Z0-9]{8,})', path)
+            if file_match:
+                return file_match.group(1)
+            direct_file = re.search(r'/files/(F[A-Z0-9]{8,})(?:/|$)', path)
+            if direct_file:
+                return direct_file.group(1)
+            if query:
+                for k, v in parse_qsl(query, keep_blank_values=False):
+                    if k.lower() in {"file", "channel"} and re.fullmatch(r'[A-Z0-9]{8,32}', v.strip()):
+                        return v.strip()
+        elif saas == "jira":
+            # Jira issue key (/browse/SEC-42 or /rest/api/2/issue/SEC-42) or attachment ID
+            issue_match = re.search(r'/(?:browse|issue)/([A-Z][A-Z0-9_]+-\d+)(?:/|$)', path)
+            if issue_match:
+                return issue_match.group(1)
+            att_match = re.search(r'/secure/attachment/(\d+)(?:/|$)', path)
+            if att_match:
+                return f"attachment_{att_match.group(1)}"
         return None
 
     @classmethod
     def extract_resource_name(cls, path: str, saas: str, query: str = "") -> Optional[str]:
-        """Extract a safe, non-PII filename from browser download URLs (e.g. OneDrive SourceUrl)."""
-        if saas == "onedrive":
+        """Extract a safe, non-PII filename from browser download URLs."""
+        if saas in {"onedrive", "sharepoint"}:
             if query:
                 for k, v in parse_qsl(query, keep_blank_values=False):
                     if k.lower() == "sourceurl" and v:
@@ -245,6 +318,22 @@ class EventMapper:
             path_match = re.search(r'/root:/([^:]+?)(?::/|$)', path)
             if path_match:
                 decoded = unquote(path_match.group(1)).strip()
+                basename = PurePosixPath(decoded.replace("\\", "/")).name.strip()
+                if basename and basename not in {".", ".."}:
+                    return basename[:256]
+        elif saas == "slack":
+            # Slack private file download URL: /files-pri/T123-F123/download/<filename>
+            pri_match = re.search(r'/files-pri/[^/]+/(?:download/)?([^/?#]+)$', path)
+            if pri_match:
+                decoded = unquote(pri_match.group(1)).strip()
+                basename = PurePosixPath(decoded.replace("\\", "/")).name.strip()
+                if basename and basename not in {".", ".."}:
+                    return basename[:256]
+        elif saas == "jira":
+            # Jira attachment download URL: /secure/attachment/<id>/<filename>
+            att_match = re.search(r'/secure/attachment/\d+/([^/?#]+)$', path)
+            if att_match:
+                decoded = unquote(att_match.group(1)).strip()
                 basename = PurePosixPath(decoded.replace("\\", "/")).name.strip()
                 if basename and basename not in {".", ".."}:
                     return basename[:256]

@@ -8,6 +8,7 @@ from app.database.mongodb import get_database
 from app.models.event import EventModel
 from app.models.file import FileModel
 from app.models.user import UserModel
+from app.services.providers import normalize_event_document
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,7 @@ async def log_event(event_data: EventModel) -> bool:
     document["ingestion_timestamp"] = datetime.now(timezone.utc)
     if document.get("metadata") is not None:
         document["metadata"] = sanitize_metadata(document["metadata"])
+    document = normalize_event_document(document)
     if not document.get("correlation_id"):
         document["correlation_id"] = document.get("event_id")
 

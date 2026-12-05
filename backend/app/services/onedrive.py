@@ -696,13 +696,19 @@ class OneDriveService:
             if accept_json:
                 headers["Accept"] = "application/json"
 
-            response = requests.get(
-                url,
-                headers=headers,
-                timeout=REQUEST_TIMEOUT_SECONDS,
-                verify=True,
-                stream=stream,
-            )
+            try:
+                response = requests.get(
+                    url,
+                    headers=headers,
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                    verify=True,
+                    stream=stream,
+                )
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                if attempt < MAX_GRAPH_RETRIES:
+                    time.sleep(0.1 * (attempt + 1))
+                    continue
+                raise exc
 
             if response.status_code == 401 and not refreshed:
                 refreshed = True
@@ -990,20 +996,42 @@ class OneDriveService:
         max_items: int = 500,
         drive_id: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-        """Fetch incremental Microsoft Graph DriveItem changes/events via root/delta."""
+        """Fetch incremental Microsoft Graph DriveItem changes/events via root/delta.
+
+        Handles pagination (``@odata.nextLink``), expired/invalid delta tokens
+        (HTTP 410 Gone / ``resyncRequired`` -> automatic clean baseline reset),
+        and strict actor attribution (``lastModifiedBy.user`` only; never fabricates
+        actors from file owners).
+        """
         effective_drive_id = self._require_configured_drive(drive_id)
         base_drive_url = self._drive_base_url(effective_drive_id, explicit_drive_id=drive_id)
+        fresh_delta_url = f"{base_drive_url}/root/delta?$top=100"
 
-        url: Optional[str] = (
-            delta_link
-            or f"{base_drive_url}/root/delta?$top=100"
-        )
+        url: Optional[str] = delta_link or fresh_delta_url
         changes: List[Dict[str, Any]] = []
         next_delta_link: Optional[str] = delta_link
+        reset_attempted = False
 
         while url and len(changes) < max_items:
             try:
                 response = self._graph_get(url)
+                if response.status_code in {400, 410} and delta_link and not reset_attempted:
+                    err_code = ""
+                    try:
+                        err_code = str(((response.json() or {}).get("error") or {}).get("code") or "").lower()
+                    except Exception:
+                        err_code = ""
+                    if response.status_code == 410 or "resyncrequired" in err_code or "invalid" in err_code:
+                        logger.warning(
+                            "Microsoft Graph delta token expired or invalid (HTTP %s); resetting to fresh baseline.",
+                            response.status_code,
+                        )
+                        reset_attempted = True
+                        changes.clear()
+                        next_delta_link = None
+                        url = fresh_delta_url
+                        continue
+
                 response.raise_for_status()
                 res_data = response.json()
                 for item in res_data.get("value", []):
@@ -1013,10 +1041,12 @@ class OneDriveService:
                         continue
                     normalized = self._normalize_drive_item(item, effective_drive_id)
                     mod_user = (item.get("lastModifiedBy") or {}).get("user") or {}
+                    # Strict actor attribution: use explicit lastModifiedBy.user only;
+                    # never fabricate an actor from file owners when absent.
                     actor_email = (
                         mod_user.get("email")
                         or mod_user.get("userPrincipalName")
-                        or ((normalized.get("owners") or [{}])[0].get("emailAddress"))
+                        or None
                     )
                     if item.get("deleted") is not None:
                         action = "DELETE"

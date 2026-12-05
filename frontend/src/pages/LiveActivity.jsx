@@ -24,7 +24,78 @@ import {
 
 const LIMIT = 50;
 const ACTIONS = ['', 'ACCESS', 'DOWNLOAD', 'UPLOAD', 'MODIFY', 'DELETE', 'SHARE', 'PERMISSION_CHANGE', 'EXECUTE', 'SESSION', 'SYSTEM'];
-const SOURCES = ['', 'endpoint_agent', 'saas_proxy', 'offline_analysis'];
+const PROVIDERS = [
+  { value: 'google_drive', label: 'Google Drive' },
+  { value: 'onedrive', label: 'OneDrive' },
+  { value: 'sharepoint', label: 'SharePoint' },
+  { value: 'slack', label: 'Slack' },
+  { value: 'jira', label: 'Jira' },
+  { value: 'endpoint', label: 'Endpoint Agent' },
+  { value: 'unknown_saas', label: 'Unknown' },
+];
+const SOURCES = [
+  { value: 'saas_proxy', label: 'MITM Proxy' },
+  { value: 'endpoint_agent', label: 'Endpoint Agent' },
+  { value: 'microsoft_graph', label: 'Microsoft Graph' },
+  { value: 'offline_analysis', label: 'Offline Analysis' },
+  { value: 'privacy_scan', label: 'Privacy Scan' },
+  { value: 'provider_api', label: 'Provider API' },
+  { value: 'provider_webhook', label: 'Provider Webhook' },
+];
+
+const PROVIDER_LABELS = Object.fromEntries(PROVIDERS.map((p) => [p.value, p.label]));
+const SOURCE_LABELS = Object.fromEntries(SOURCES.map((s) => [s.value, s.label]));
+
+function formatProviderLabel(saasApp) {
+  if (!saasApp) return 'Unknown';
+  const key = String(saasApp).trim().toLowerCase();
+  return PROVIDER_LABELS[key] || saasApp;
+}
+
+function providerTone(saasApp) {
+  switch (String(saasApp || '').trim().toLowerCase()) {
+    case 'google_drive':
+      return 'blue';
+    case 'onedrive':
+      return 'cyan';
+    case 'sharepoint':
+      return 'purple';
+    case 'slack':
+      return 'amber';
+    case 'jira':
+      return 'blue';
+    case 'endpoint':
+      return 'cyan';
+    default:
+      return 'neutral';
+  }
+}
+
+function formatSourceLabel(source) {
+  if (!source) return 'Unknown';
+  const key = String(source).trim().toLowerCase();
+  return SOURCE_LABELS[key] || source;
+}
+
+function sourceTone(source) {
+  switch (String(source || '').trim().toLowerCase()) {
+    case 'endpoint_agent':
+      return 'cyan';
+    case 'saas_proxy':
+      return 'purple';
+    case 'microsoft_graph':
+    case 'provider_api':
+    case 'provider_webhook':
+      return 'blue';
+    default:
+      return 'neutral';
+  }
+}
+
+function unverifiedLabel(event) {
+  if (event?.source === 'saas_proxy') return 'Unverified proxy identity';
+  return 'Unverified identity';
+}
 
 export default function LiveActivity() {
   const { isAdmin } = useAuth();
@@ -36,6 +107,7 @@ export default function LiveActivity() {
   const [query, setQuery] = useState('');
   const [appliedQuery, setAppliedQuery] = useState('');
   const [source, setSource] = useState('');
+  const [provider, setProvider] = useState('');
   const [action, setAction] = useState('');
   const [userId, setUserId] = useState('');
   const [appliedUserId, setAppliedUserId] = useState('');
@@ -58,6 +130,7 @@ export default function LiveActivity() {
           skip: nextSkip,
           q: appliedQuery || undefined,
           source: source || undefined,
+          saas_app: provider || undefined,
           action: action || undefined,
           user_id: isAdmin ? appliedUserId || undefined : undefined,
         });
@@ -71,7 +144,7 @@ export default function LiveActivity() {
         }
       }
     },
-    [skip, appliedQuery, source, action, appliedUserId, isAdmin],
+    [skip, appliedQuery, source, provider, action, appliedUserId, isAdmin],
   );
 
   useEffect(() => {
@@ -122,6 +195,7 @@ export default function LiveActivity() {
     setQuery('');
     setAppliedQuery('');
     setSource('');
+    setProvider('');
     setAction('');
     setUserId('');
     setAppliedUserId('');
@@ -151,13 +225,17 @@ export default function LiveActivity() {
       {error ? <ErrorState message={error} onRetry={() => load()} /> : null}
 
       <Panel title="Filters" bodyClassName="p-4">
-        <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-6">
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-7">
           <SearchInput value={query} onChange={setQuery} onSubmit={applyFilters} placeholder="Search resource or app" className="xl:col-span-2" />
-          <select value={source} onChange={(event) => { setSource(event.target.value); setSkip(0); }} className={selectClass}>
-            <option value="">All sources</option>
-            {SOURCES.filter(Boolean).map((item) => <option key={item} value={item}>{item}</option>)}
+          <select aria-label="Filter by provider" value={provider} onChange={(event) => { setProvider(event.target.value); setSkip(0); }} className={selectClass}>
+            <option value="">All providers</option>
+            {PROVIDERS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
           </select>
-          <select value={action} onChange={(event) => { setAction(event.target.value); setSkip(0); }} className={selectClass}>
+          <select aria-label="Filter by source" value={source} onChange={(event) => { setSource(event.target.value); setSkip(0); }} className={selectClass}>
+            <option value="">All sources</option>
+            {SOURCES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+          </select>
+          <select aria-label="Filter by action" value={action} onChange={(event) => { setAction(event.target.value); setSkip(0); }} className={selectClass}>
             <option value="">All actions</option>
             {ACTIONS.filter(Boolean).map((item) => <option key={item} value={item}>{item}</option>)}
           </select>
@@ -202,9 +280,9 @@ export default function LiveActivity() {
                     <td className="whitespace-nowrap text-slate-400" title={formatDateTime(event.timestamp)}>{timeAgo(event.timestamp)}</td>
                     <td className="font-mono text-[11px] text-slate-300">{event.event_type}</td>
                     <td><Badge tone="neutral">{event.action}</Badge></td>
-                    <td><Badge tone={event.source === 'endpoint_agent' ? 'cyan' : event.source === 'saas_proxy' ? 'purple' : 'neutral'}>{event.source}</Badge></td>
+                    <td><Badge tone={sourceTone(event.source)}>{formatSourceLabel(event.source)}</Badge></td>
                     <td className="text-slate-600 dark:text-slate-300">{event.user_id || <span className="font-medium text-amber-700 dark:text-amber-400">unverified</span>}</td>
-                    <td className="text-slate-400">{event.saas_app || '—'}</td>
+                    <td><Badge tone={providerTone(event.saas_app)}>{formatProviderLabel(event.saas_app)}</Badge></td>
                     <td className="max-w-[16rem] truncate text-slate-400" title={event.resource_name || event.resource_id || ''}>{event.resource_name || event.resource_id || '—'}</td>
                     <td className="max-w-[10rem] truncate text-[11px] text-slate-500" title={event.device_id || ''}>{event.device_info?.hostname || event.device_id || '—'}</td>
                     <td className="text-right">
@@ -229,11 +307,11 @@ export default function LiveActivity() {
             <section className="grid grid-cols-2 gap-3">
               <KeyValue label="Event type">{context.event?.event_type}</KeyValue>
               <KeyValue label="Action">{context.event?.action}</KeyValue>
-              <KeyValue label="Source">{context.event?.source}</KeyValue>
+              <KeyValue label="Source">{formatSourceLabel(context.event?.source)}</KeyValue>
               <KeyValue label="Timestamp">{formatDateTime(context.event?.timestamp)}</KeyValue>
-              <KeyValue label="User">{context.event?.user_id || <span className="font-medium text-amber-700 dark:text-amber-300">Unverified proxy identity</span>}</KeyValue>
+              <KeyValue label="User">{context.event?.user_id || <span className="font-medium text-amber-700 dark:text-amber-300">{unverifiedLabel(context.event)}</span>}</KeyValue>
               <KeyValue label="Device">{context.event?.device_info?.hostname || context.event?.device_id || '—'}</KeyValue>
-              <KeyValue label="Application">{context.event?.saas_app || '—'}</KeyValue>
+              <KeyValue label="Provider">{formatProviderLabel(context.event?.saas_app)}</KeyValue>
               <KeyValue label="Resource">{context.event?.resource_name || context.event?.resource_id || '—'}</KeyValue>
               <KeyValue label="Correlation ID" className="col-span-2">{context.correlation_id}</KeyValue>
             </section>
