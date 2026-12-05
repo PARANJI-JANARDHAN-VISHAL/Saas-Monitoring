@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
+import uuid
 
 import pytest
 
@@ -13,6 +15,114 @@ from app.services.slack_webhook import (
 )
 
 TEST_SIGNING_SECRET = "test_slack_signing_secret_0123456789abcdef"
+DIAGNOSTIC_PREFIX = "slack_webhook_diagnostic "
+
+
+def _diagnostic_entries(caplog) -> list[dict]:
+    entries = []
+    for record in caplog.records:
+        message = record.getMessage()
+        if record.name == "app.api.webhooks" and message.startswith(DIAGNOSTIC_PREFIX):
+            entries.append(json.loads(message[len(DIAGNOSTIC_PREFIX):]))
+    return entries
+
+
+def test_slack_diagnostic_fields_are_allowlisted_sanitized_and_bounded(caplog):
+    """Structured diagnostics omit unknown fields and sanitize bounded values."""
+    from app.api import webhooks
+
+    caplog.set_level(logging.INFO, logger="app.api.webhooks")
+    value = "A\nB☃/C " + ("Z" * 180)
+    webhooks._log_slack_diagnostic(
+        logging.INFO,
+        stage="test_stage",
+        correlation_id="a" * 32,
+        event_id=value,
+        raw_payload="raw_payload_sentinel",
+        filename="private_filename_sentinel",
+        signature="signature_sentinel",
+        token="token_sentinel",
+        cookie="cookie_sentinel",
+        authorization="authorization_sentinel",
+        unexpected_field="unexpected_sentinel",
+    )
+
+    entries = _diagnostic_entries(caplog)
+    assert len(entries) == 1
+    entry = entries[0]
+    assert set(entry) == {"component", "stage", "correlation_id", "event_id"}
+    assert entry["event_id"] == "ABC" + ("Z" * 125)
+    assert len(entry["event_id"]) == 128
+    assert entry["event_id"].isascii()
+    assert all(char.isalnum() or char in "._:-" for char in entry["event_id"])
+    assert webhooks._safe_slack_diagnostic_value("X" * 200, max_length=96) == "X" * 96
+    assert webhooks._safe_slack_diagnostic_value("X" * 200, max_length=64) == "X" * 64
+
+    diagnostic_text = "\n".join(record.getMessage() for record in caplog.records)
+    for forbidden in (
+        "raw_payload_sentinel",
+        "private_filename_sentinel",
+        "signature_sentinel",
+        "token_sentinel",
+        "cookie_sentinel",
+        "authorization_sentinel",
+        "unexpected_sentinel",
+    ):
+        assert forbidden not in diagnostic_text
+
+
+@pytest.mark.asyncio
+async def test_slack_webhook_correlation_ids_are_request_scoped(client, monkeypatch, caplog):
+    """Each request gets one UUID shared by its diagnostics, distinct from other requests."""
+    caplog.set_level(logging.INFO, logger="app.api.webhooks")
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", TEST_SIGNING_SECRET)
+    request_ids = []
+
+    for challenge in ("first_challenge", "second_challenge"):
+        caplog.clear()
+        payload = {"type": "url_verification", "challenge": challenge}
+        raw, headers = _signed_headers(payload)
+        response = await client.post("/api/webhooks/slack", content=raw, headers=headers)
+
+        assert response.status_code == 200
+        assert response.json() == {"challenge": challenge}
+        entries = _diagnostic_entries(caplog)
+        assert {entry["stage"] for entry in entries} >= {
+            "request_received",
+            "signature_verification_passed",
+            "url_verification_handled",
+        }
+        correlation_ids = {entry["correlation_id"] for entry in entries}
+        assert len(correlation_ids) == 1
+        correlation_id = correlation_ids.pop()
+        assert uuid.UUID(hex=correlation_id).version == 4
+        request_ids.append(correlation_id)
+
+    assert request_ids[0] != request_ids[1]
+
+
+@pytest.mark.asyncio
+async def test_slack_webhook_bounds_event_diagnostic_values(client, monkeypatch, caplog):
+    """Event identifiers and type names use their route-specific diagnostic limits."""
+    caplog.set_level(logging.INFO, logger="app.api.webhooks")
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", TEST_SIGNING_SECRET)
+    payload = {
+        "type": "event_callback",
+        "event_id": "E" * 200,
+        "event": {"type": "x" * 100},
+    }
+    raw, headers = _signed_headers(payload)
+
+    response = await client.post("/api/webhooks/slack", content=raw, headers=headers)
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored", "reason": "unsupported_event_type"}
+    entries = _diagnostic_entries(caplog)
+    callback_entry = next(entry for entry in entries if entry["stage"] == "event_callback_received")
+    type_entry = next(entry for entry in entries if entry["stage"] == "event_type_identified")
+    assert callback_entry["slack_event_id"] == "E" * 96
+    assert len(type_entry["event_type"]) == 64
+    assert type_entry["event_type"] == "x" * 64
 
 
 def _signed_headers(payload: dict, secret: str = TEST_SIGNING_SECRET, ts: int | None = None) -> tuple[bytes, dict]:
@@ -80,8 +190,9 @@ def test_verify_slack_signature_valid_invalid_and_stale():
 
 
 @pytest.mark.asyncio
-async def test_slack_webhook_url_verification_challenge(client, monkeypatch):
+async def test_slack_webhook_url_verification_challenge(client, monkeypatch, caplog):
     """Valid signed url_verification returns challenge; invalid signature is rejected with 401."""
+    caplog.set_level(logging.INFO, logger="app.api.webhooks")
     monkeypatch.setenv("SLACK_SIGNING_SECRET", TEST_SIGNING_SECRET)
 
     payload = {
@@ -93,16 +204,37 @@ async def test_slack_webhook_url_verification_challenge(client, monkeypatch):
     resp = await client.post("/api/webhooks/slack", content=raw, headers=headers)
     assert resp.status_code == 200
     assert resp.json() == {"challenge": payload["challenge"]}
+    assert any(entry["stage"] == "request_received" for entry in _diagnostic_entries(caplog))
+    assert any(entry["stage"] == "signature_verification_passed" for entry in _diagnostic_entries(caplog))
+    assert any(entry["stage"] == "url_verification_handled" for entry in _diagnostic_entries(caplog))
 
     # Tampered signature must be rejected even on url_verification
     bad_headers = {**headers, "X-Slack-Signature": "v0=0000000000000000"}
     bad_resp = await client.post("/api/webhooks/slack", content=raw, headers=bad_headers)
     assert bad_resp.status_code == 401
+    entries = _diagnostic_entries(caplog)
+    assert any(
+        entry["stage"] == "signature_verification_failed"
+        and entry["reason_code"] == "invalid_signature"
+        for entry in entries
+    )
+    unsigned_resp = await client.post("/api/webhooks/slack", content=raw)
+    assert unsigned_resp.status_code == 401
+    entries = _diagnostic_entries(caplog)
+    assert any(
+        entry["stage"] == "signature_verification_failed"
+        and entry["reason_code"] == "missing_signature_headers"
+        for entry in entries
+    )
+    diagnostic_text = "\n".join(record.getMessage() for record in caplog.records)
+    assert payload["challenge"] not in diagnostic_text
+    assert headers["X-Slack-Signature"] not in diagnostic_text
 
 
 @pytest.mark.asyncio
-async def test_slack_webhook_rejects_missing_config_and_stale_timestamp(client, monkeypatch):
+async def test_slack_webhook_rejects_missing_config_and_stale_timestamp(client, monkeypatch, caplog):
     """Unconfigured secret returns 503; stale replay timestamp returns 401."""
+    caplog.set_level(logging.INFO, logger="app.api.webhooks")
     payload = {"type": "event_callback", "event_id": "EvSTALE1", "event": {"type": "file_shared"}}
 
     monkeypatch.setenv("SLACK_SIGNING_SECRET", "")
@@ -115,13 +247,19 @@ async def test_slack_webhook_rejects_missing_config_and_stale_timestamp(client, 
     raw_stale, headers_stale = _signed_headers(payload, ts=stale_ts)
     stale = await client.post("/api/webhooks/slack", content=raw_stale, headers=headers_stale)
     assert stale.status_code == 401
+    assert any(
+        entry["stage"] == "signature_verification_failed"
+        and entry["reason_code"] == "stale_timestamp"
+        for entry in _diagnostic_entries(caplog)
+    )
 
 
 @pytest.mark.asyncio
-async def test_slack_webhook_event_callback_dedupe_sanitization_and_live_activity(client, db, monkeypatch):
+async def test_slack_webhook_event_callback_dedupe_sanitization_and_live_activity(client, db, monkeypatch, caplog):
     """Valid Slack file_shared callback normalizes cleanly, sanitizes secrets, deduplicates, and appears in Live Activity."""
     from conftest import create_user, login
 
+    caplog.set_level(logging.INFO, logger="app.api.webhooks")
     monkeypatch.setenv("SLACK_SIGNING_SECRET", TEST_SIGNING_SECRET)
     await create_user("slack-soc-admin", role="ADMIN")
     # Create an unrelated user with matching email/display_name to prove we NEVER infer identity from them
@@ -157,17 +295,35 @@ async def test_slack_webhook_event_callback_dedupe_sanitization_and_live_activit
     }
 
     raw, headers = _signed_headers(payload)
-    first = await client.post("/api/webhooks/slack", content=raw, headers=headers)
+    privacy_headers = {
+        **headers,
+        "Cookie": "session_cookie_sentinel_must_not_be_logged",
+        "Authorization": "Bearer authorization_sentinel_must_not_be_logged",
+    }
+    first = await client.post("/api/webhooks/slack", content=raw, headers=privacy_headers)
     assert first.status_code == 200
     assert first.json()["status"] == "ingested"
     assert first.json()["duplicate"] is False
     assert first.json()["event_id"] == "slack_Ev01SHARE999"
 
     # Duplicate delivery must not insert a second event
-    second = await client.post("/api/webhooks/slack", content=raw, headers=headers)
+    second = await client.post("/api/webhooks/slack", content=raw, headers=privacy_headers)
     assert second.status_code == 200
     assert second.json()["status"] == "duplicate"
     assert second.json()["duplicate"] is True
+
+    entries = _diagnostic_entries(caplog)
+    assert any(entry["stage"] == "event_callback_received" and entry.get("slack_event_id") == "Ev01SHARE999" for entry in entries)
+    assert any(entry["stage"] == "event_type_identified" and entry.get("event_type") == "file_shared" for entry in entries)
+    assert any(
+        entry["stage"] == "event_normalized"
+        and entry.get("saas_app") == "slack"
+        and entry.get("action") == "SHARE"
+        and entry.get("source") == "provider_webhook"
+        for entry in entries
+    )
+    assert any(entry["stage"] == "event_persisted" and entry.get("outcome") == "ingested" for entry in entries)
+    assert any(entry["stage"] == "event_duplicate" and entry.get("outcome") == "duplicate" for entry in entries)
 
     # Verify stored event document & sanitization
     count = await db.events.count_documents({"event_id": "slack_Ev01SHARE999"})
@@ -192,6 +348,15 @@ async def test_slack_webhook_event_callback_dedupe_sanitization_and_live_activit
     assert "Confidential salary spreadsheet body" not in serialized
     assert "xoxb-never-persist-this-token" not in serialized
 
+    diagnostic_text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "Confidential salary spreadsheet body" not in diagnostic_text
+    assert "xoxb-never-persist-this-token" not in diagnostic_text
+    assert "Q4_Payroll_Summary.xlsx" not in diagnostic_text
+    assert headers["X-Slack-Signature"] not in diagnostic_text
+    assert "session_cookie_sentinel_must_not_be_logged" not in diagnostic_text
+    assert "authorization_sentinel_must_not_be_logged" not in diagnostic_text
+    assert raw.decode("utf-8") not in diagnostic_text
+
     # Verify Live Activity API retrieval with provider, source, action, and search filters
     admin_token = (await login(client, "slack-soc-admin"))["access_token"]
     auth_headers = {"Authorization": f"Bearer {admin_token}"}
@@ -209,10 +374,11 @@ async def test_slack_webhook_event_callback_dedupe_sanitization_and_live_activit
 
 
 @pytest.mark.asyncio
-async def test_slack_webhook_ignores_message_content_events_and_binds_explicit_slack_user_id(client, db, monkeypatch):
+async def test_slack_webhook_ignores_message_content_events_and_binds_explicit_slack_user_id(client, db, monkeypatch, caplog):
     """Unsupported message chatter is ignored (metadata-only); explicit slack_user_id mapping verifies actor."""
     from conftest import create_user
 
+    caplog.set_level(logging.INFO, logger="app.api.webhooks")
     monkeypatch.setenv("SLACK_SIGNING_SECRET", TEST_SIGNING_SECRET)
 
     # 1. Message event must be ignored without persisting message text
@@ -231,6 +397,15 @@ async def test_slack_webhook_ignores_message_content_events_and_binds_explicit_s
     assert msg_resp.status_code == 200
     assert msg_resp.json()["status"] == "ignored"
     assert await db.events.find_one({"event_id": "slack_Ev01MSGIGNORE"}) is None
+    assert any(
+        entry["stage"] == "event_ignored"
+        and entry.get("outcome") == "ignored"
+        and entry.get("reason_code") == "unsupported_event_type"
+        and entry.get("event_type") == "message"
+        for entry in _diagnostic_entries(caplog)
+    )
+    diagnostic_text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "Sensitive chat message" not in diagnostic_text
 
     # 2. Explicitly mapped slack_user_id binds verified user_id
     await create_user("bob-mapped", email="bob@corp.com", role="USER")
@@ -259,3 +434,93 @@ async def test_slack_webhook_ignores_message_content_events_and_binds_explicit_s
     assert stored["action"] == "PERMISSION_CHANGE"
     assert stored["metadata"]["identity_verified"] is True
     assert stored["metadata"]["identity_status"] == "VERIFIED"
+
+
+@pytest.mark.asyncio
+async def test_slack_webhook_ingests_file_created(client, db, monkeypatch, caplog):
+    """A signed file_created event is normalized, persisted, and diagnosed without file content."""
+    caplog.set_level(logging.INFO, logger="app.api.webhooks")
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", TEST_SIGNING_SECRET)
+
+    payload = {
+        "team_id": "T01TEAM123",
+        "type": "event_callback",
+        "event_id": "Ev01FILECREATED",
+        "event_time": int(time.time()),
+        "event": {
+            "type": "file_created",
+            "file_id": "F01PDF123",
+            "user_id": "U01UPLOAD",
+            "file": {"id": "F01PDF123", "name": "Private_Security_Report.pdf", "filetype": "pdf"},
+        },
+    }
+    raw, headers = _signed_headers(payload)
+    response = await client.post("/api/webhooks/slack", content=raw, headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ingested"
+    stored = await db.events.find_one({"event_id": "slack_Ev01FILECREATED"})
+    assert stored is not None
+    assert stored["event_type"] == "slack.file_created"
+    assert stored["action"] == "UPLOAD"
+    entries = _diagnostic_entries(caplog)
+    assert any(entry["stage"] == "event_persisted" and entry.get("outcome") == "ingested" for entry in entries)
+    diagnostic_text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "Private_Security_Report.pdf" not in diagnostic_text
+    assert headers["X-Slack-Signature"] not in diagnostic_text
+
+
+@pytest.mark.asyncio
+async def test_slack_webhook_logs_sanitized_persistence_failure(client, monkeypatch, caplog):
+    """A Mongo persistence failure is logged by type and returns a generic 500."""
+    from unittest.mock import AsyncMock
+    from app.api import webhooks
+
+    caplog.set_level(logging.INFO, logger="app.api.webhooks")
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", TEST_SIGNING_SECRET)
+    monkeypatch.setattr(
+        webhooks,
+        "log_event",
+        AsyncMock(side_effect=RuntimeError("private-db-error xoxb-secret confidential-file-body")),
+    )
+
+    payload = {
+        "type": "event_callback",
+        "event_id": "Ev01DBFAIL",
+        "event_time": int(time.time()),
+        "event": {
+            "type": "file_shared",
+            "file_id": "F01PRIVATE",
+            "user_id": "U01UPLOAD",
+            "file": {"id": "F01PRIVATE", "name": "Private_Report.pdf"},
+        },
+    }
+    raw, headers = _signed_headers(payload)
+    response = await client.post("/api/webhooks/slack", content=raw, headers=headers)
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Slack webhook processing failed"}
+    entries = _diagnostic_entries(caplog)
+    assert any(
+        entry["stage"] == "processing_failed"
+        and entry.get("outcome") == "failed"
+        and entry.get("failed_stage") == "event_persistence"
+        and entry.get("error_type") == "RuntimeError"
+        for entry in entries
+    )
+    assert not any(
+        entry.get("outcome") == "ingested"
+        or entry["stage"] in {"event_persisted", "event_duplicate"}
+        for entry in entries
+    )
+    diagnostic_text = "\n".join(record.getMessage() for record in caplog.records)
+    response_text = response.text
+    for forbidden in (
+        "private-db-error",
+        "xoxb-secret",
+        "confidential-file-body",
+        "Private_Report.pdf",
+        headers["X-Slack-Signature"],
+    ):
+        assert forbidden not in diagnostic_text
+        assert forbidden not in response_text
