@@ -31,6 +31,7 @@ import requests
 
 from app.core.config import settings
 from app.core.security import decrypt_oauth_secret, encrypt_oauth_secret
+from app.services.provider_identity import account_namespace as make_account_namespace
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,8 @@ class OneDriveService:
         self._discovered_drive_id: Optional[str] = None
         self._drive_type: Optional[str] = None
         self._account_label: Optional[str] = None
+        self._account_namespace: Optional[str] = None
+        self._account_namespace_version: int = 0
         self._tokens_dirty: bool = False
         self._tokens_revoked: bool = False
         self._token_lock = threading.RLock()
@@ -133,6 +136,25 @@ class OneDriveService:
     @property
     def drive_id(self) -> str:
         return (self._raw_drive_id_setting() or self._discovered_drive_id or "").strip()
+
+    @property
+    def account_namespace(self) -> Optional[str]:
+        """Stable opaque account scope derived strictly from immutable Microsoft IDs.
+
+        Organizational (app-only) accounts use the immutable tenant_id.
+        Personal/delegated accounts use only the immutable Microsoft Graph user id
+        (version >= 2). Legacy mutable v1 delegated namespaces fail closed (None).
+        Never derives a namespace from email, UPN, site_id, or hostname.
+        """
+        if self.is_delegated_mode():
+            if self._account_namespace and self._account_namespace_version >= 2:
+                return self._account_namespace
+            return None
+        if self._account_namespace:
+            return self._account_namespace
+        if self.tenant_id.lower() not in {"", "common", "consumers", "organizations"}:
+            return make_account_namespace("microsoft_graph", f"tenant:{self.tenant_id.lower()}")
+        return None
 
     @property
     def site_id(self) -> str:
@@ -352,11 +374,13 @@ class OneDriveService:
         discovered_id = str(drive_data["id"]).strip()
         drive_type = str(drive_data.get("driveType") or "personal").strip()
         owner_user = (drive_data.get("owner") or {}).get("user") or {}
+        # Immutable Graph user ID ONLY for account namespace (never email/UPN/displayName)
+        immutable_user_id = str(owner_user.get("id") or "").strip() or None
         account_label = _mask_account_label(
             owner_user.get("email") or owner_user.get("userPrincipalName") or owner_user.get("displayName")
         )
 
-        if not account_label:
+        if not immutable_user_id or not account_label:
             try:
                 me_resp = requests.get(
                     "https://graph.microsoft.com/v1.0/me",
@@ -366,14 +390,27 @@ class OneDriveService:
                 )
                 if me_resp.status_code == 200:
                     me_data = me_resp.json()
-                    account_label = _mask_account_label(
-                        me_data.get("mail") or me_data.get("userPrincipalName") or me_data.get("displayName")
-                    )
+                    if not immutable_user_id:
+                        immutable_user_id = str(me_data.get("id") or "").strip() or None
+                    if not account_label:
+                        account_label = _mask_account_label(
+                            me_data.get("mail") or me_data.get("userPrincipalName") or me_data.get("displayName")
+                        )
             except Exception:
                 pass
 
         self._discovered_drive_id = discovered_id
         self._drive_type = drive_type
+        if immutable_user_id:
+            new_namespace = make_account_namespace("microsoft_graph", f"user:{immutable_user_id.lower()}")
+            if self._account_namespace != new_namespace:
+                self._account_namespace = new_namespace
+            self._account_namespace_version = 2
+            self._tokens_dirty = True
+        else:
+            # Fail closed: clear stale namespace if immutable user ID is unavailable
+            self._account_namespace = None
+            self._account_namespace_version = 0
         if account_label:
             self._account_label = account_label
         return {
@@ -429,7 +466,10 @@ class OneDriveService:
             if not access_token:
                 raise RuntimeError("Microsoft token endpoint returned no access token")
 
+            # A newly authorized account must never inherit the preceding
+            # account's in-memory namespace or drive identity.
             with self._token_lock:
+                self._clear_delegated_session_locked(revoked=False)
                 self._token = access_token
                 if refresh_token:
                     self._refresh_token = refresh_token
@@ -439,6 +479,8 @@ class OneDriveService:
                 self._tokens_revoked = False
 
             discovery = self._discover_personal_drive(access_token)
+            if not self.account_namespace:
+                raise RuntimeError("Immutable Microsoft Graph user identity is unavailable; reconnect OneDrive")
             self._last_status = "connected"
             self._last_error = None
             self._last_delivery_at = datetime.now(timezone.utc)
@@ -447,11 +489,46 @@ class OneDriveService:
                 "drive_type": discovery.get("drive_type"),
                 "account_label": discovery.get("account_label"),
             }
-        except requests.RequestException as exc:
+        except Exception as exc:
+            with self._token_lock:
+                self._clear_delegated_session_locked(revoked=True)
             self._last_status = "error"
             self._last_error = str(type(exc).__name__)
             logger.error("OneDrive OAuth code exchange request failed: %s", type(exc).__name__)
+            if isinstance(exc, RuntimeError):
+                raise
             raise RuntimeError(f"OneDrive OAuth connection failed: {type(exc).__name__}") from exc
+
+    def _verify_delegated_graph_user_id(self, access_token: str) -> str:
+        """Independently verify immutable user identity with Graph /me after token rotation."""
+        response = requests.get(
+            "https://graph.microsoft.com/v1.0/me",
+            headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            verify=True,
+        )
+        response.raise_for_status()
+        payload = response.json() if hasattr(response, "json") else {}
+        user_id = str(payload.get("id") or "").strip() if isinstance(payload, dict) else ""
+        if not user_id:
+            raise RuntimeError("Microsoft Graph /me did not provide an immutable user id")
+        return user_id.lower()
+
+    def _clear_delegated_session_locked(self, *, revoked: bool) -> None:
+        """Clear every account-specific in-memory auth and identity field."""
+        self._token = None
+        self._refresh_token = None
+        self._token_expires_at = 0.0
+        self._token_scope = None
+        self._discovered_drive_id = None
+        self._drive_type = None
+        self._account_label = None
+        self._account_namespace = None
+        self._account_namespace_version = 0
+        self._tokens_dirty = False
+        self._tokens_revoked = revoked
+        self._last_sync_at = None
+        self._last_delivery_at = None
 
     def _refresh_delegated_token(self) -> str:
         """Refresh delegated access token using the stored refresh token, handling rotation and revocation."""
@@ -469,6 +546,8 @@ class OneDriveService:
                 "refresh_token": refresh_tok,
                 "scope": self.scopes,
             }
+            previous_namespace = self._account_namespace
+            previous_namespace_version = self._account_namespace_version
             try:
                 response = requests.post(
                     token_url,
@@ -484,11 +563,7 @@ class OneDriveService:
                             err_code = str(body["error"])[:64]
                     except Exception:
                         pass
-                    self._token = None
-                    self._refresh_token = None
-                    self._token_expires_at = 0.0
-                    self._tokens_dirty = False
-                    self._tokens_revoked = True
+                    self._clear_delegated_session_locked(revoked=True)
                     self._last_status = "error"
                     self._last_error = f"OAuth token expired or revoked ({err_code}); reconnect OneDrive"
                     logger.error("OneDrive delegated refresh token rejected (%s); reconnect required", err_code)
@@ -501,36 +576,47 @@ class OneDriveService:
                     raise RuntimeError("OAuth2 refresh response returned no access token")
                 expires_in = int(data.get("expires_in", 3600))
                 new_refresh = data.get("refresh_token")
+                immutable_user_id = self._verify_delegated_graph_user_id(new_access)
+                verified_namespace = make_account_namespace("microsoft_graph", f"user:{immutable_user_id}")
+                # A v2 namespace is already based on immutable Graph identity;
+                # mismatch means the refresh token changed accounts. Legacy v1
+                # namespaces are deliberately replaced only after /me verifies ID.
+                if previous_namespace_version >= 2 and previous_namespace != verified_namespace:
+                    raise RuntimeError("Microsoft Graph account identity changed during token refresh")
 
+                # Commit rotated credentials and verified identity together only
+                # after every response and identity check succeeds.
+                if previous_namespace_version < 2:
+                    # A legacy mutable namespace cannot prove that cached drive
+                    # metadata belongs to the newly verified immutable user.
+                    self._discovered_drive_id = None
+                    self._drive_type = None
+                    self._account_label = None
                 self._token = new_access
                 if new_refresh:
                     self._refresh_token = new_refresh
                 self._token_expires_at = time.time() + expires_in
                 if data.get("scope"):
                     self._token_scope = data.get("scope")
+                self._account_namespace = verified_namespace
+                self._account_namespace_version = 2
                 self._tokens_dirty = True
                 self._tokens_revoked = False
                 self._last_error = None
                 return new_access
-            except requests.RequestException as exc:
-                self._token = None
+            except Exception as exc:
+                self._clear_delegated_session_locked(revoked=True)
                 self._last_status = "error"
                 self._last_error = str(type(exc).__name__)
                 logger.error("OneDrive token refresh request failed: %s", type(exc).__name__)
+                if isinstance(exc, RuntimeError):
+                    raise
                 raise RuntimeError(f"OneDrive token refresh failed: {type(exc).__name__}") from exc
 
     def disconnect(self) -> None:
         """Clear delegated OAuth tokens and reset connected state without touching cloud files."""
         with self._token_lock:
-            self._token = None
-            self._refresh_token = None
-            self._token_expires_at = 0.0
-            self._token_scope = None
-            self._discovered_drive_id = None
-            self._drive_type = None
-            self._account_label = None
-            self._tokens_dirty = False
-            self._tokens_revoked = False
+            self._clear_delegated_session_locked(revoked=False)
             self._last_error = None
             self._last_status = "configured" if self.is_oauth_app_configured() else "not_configured"
 
@@ -548,6 +634,13 @@ class OneDriveService:
 
         access_tok = decrypt_oauth_secret(doc.get("access_token_enc"))
         refresh_tok = decrypt_oauth_secret(doc.get("refresh_token_enc"))
+        stored_namespace = doc.get("account_namespace") or None
+        try:
+            namespace_version = int(doc.get("account_namespace_version") or (1 if stored_namespace else 0))
+        except (TypeError, ValueError):
+            namespace_version = 1 if stored_namespace else 0
+        if namespace_version not in {0, 1, 2}:
+            namespace_version = 1 if stored_namespace else 0
         if doc.get("refresh_token_enc") and not refresh_tok:
             with self._token_lock:
                 self._last_status = "error"
@@ -563,6 +656,8 @@ class OneDriveService:
             self._discovered_drive_id = doc.get("drive_id") or None
             self._drive_type = doc.get("drive_type") or None
             self._account_label = doc.get("account_label") or None
+            self._account_namespace = stored_namespace
+            self._account_namespace_version = namespace_version
             self._tokens_dirty = False
             self._tokens_revoked = False
             if self._refresh_token or self._token:
@@ -587,6 +682,8 @@ class OneDriveService:
                 "drive_id": self._discovered_drive_id,
                 "drive_type": self._drive_type,
                 "account_label": self._account_label,
+                "account_namespace": self.account_namespace,
+                "account_namespace_version": self._account_namespace_version if self.account_namespace else 0,
                 "updated_at": datetime.now(timezone.utc),
             }
             if connected_by:

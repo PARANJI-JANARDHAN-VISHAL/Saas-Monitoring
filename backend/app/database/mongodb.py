@@ -185,6 +185,14 @@ INDEX_DEFINITIONS: dict[str, list[IndexModel]] = {
     "system_config": [
         IndexModel([("key", ASCENDING)], unique=True),
     ],
+    "provider_identities": [
+        IndexModel(
+            [("provider", ASCENDING), ("account_namespace", ASCENDING), ("provider_actor_id", ASCENDING)],
+            unique=True,
+            name="provider_identity_scope_unique_idx",
+        ),
+        IndexModel([("user_id", ASCENDING)]),
+    ],
 }
 
 

@@ -5,21 +5,34 @@ Graph ``/root/delta`` links, encrypts persisted delta cursors at rest, prevents
 overlapping runs, and normalizes detected file changes into canonical
 ``EventModel`` records with ``source="provider_api"``.
 
-Security & privacy invariants:
-- Delta links (which carry sensitive opaque tokens) are encrypted at rest via
-  ``encrypt_oauth_secret`` and are NEVER logged or returned in API responses.
-- Never fabricates an actor or claims a delta change proves a file download/view.
-- Never stores raw file contents.
+Phase 2C security & privacy invariants:
+- Account namespaces are derived strictly from immutable Microsoft identities
+  (tenant_id for organizational accounts, Graph user id for personal accounts).
+  Never derived from email, UPN, site_id, or hostname. Fails closed when missing.
+- Unscoped legacy cursors are NEVER auto-claimed by the first connecting account.
+  Migration requires verified ownership provenance or an explicit operator mapping;
+  ambiguous legacy cursors are quarantined non-destructively and sync starts fresh.
+- Cursor migration uses compare-and-set against the exact pre-migration observed
+  destination revision and never overwrites a newer scoped checkpoint.
+- Plaintext legacy cursor cleanup is conditional on exact migrated value match
+  and safely resumes after process restart without touching changed/quarantined docs.
+- Graph event IDs are deterministically scoped to the opaque account namespace
+  (and drive) to prevent cross-account collisions while preserving historical docs.
+- Delta links and OAuth credentials are NEVER logged or returned in API responses.
 """
 
 from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import hashlib
 import logging
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
-from app.core.security import decrypt_oauth_secret, encrypt_oauth_secret
+from pymongo.errors import DuplicateKeyError
+
+from app.core.secret_envelope import SecretDecryptionError, decrypt_versioned_secret, encrypt_versioned_secret
 from app.database.mongodb import get_database
 from app.metadata.vector import vector_service
 from app.models.event import ActionEnum, EventModel
@@ -27,6 +40,7 @@ from app.services.audit import record_audit
 from app.services.monitoring import log_event, persist_files
 from app.services.onedrive import onedrive_service
 from app.services.providers import resolve_microsoft_provider
+from app.services.provider_identity import account_namespace as make_account_namespace
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +51,8 @@ ALLOWED_DELTA_ACTIONS = {
     ActionEnum.DELETE,
     ActionEnum.PERMISSION_CHANGE,
 }
+
+_GENERIC_TENANTS = {"", "common", "consumers", "organizations"}
 
 _sync_lock = asyncio.Lock()
 _scheduler_state: Dict[str, Any] = {
@@ -53,27 +69,436 @@ def get_graph_delta_scheduler_status() -> Dict[str, Any]:
     return dict(_scheduler_state)
 
 
-def _cursor_config_key(drive_id: Optional[str] = None) -> str:
-    resolved = (drive_id or onedrive_service.drive_id or "default").strip() or "default"
+class CursorDecryptionError(RuntimeError):
+    """Stored Graph cursor failed authentication; never silently start a fresh scan."""
+
+
+class CursorRevisionConflictError(RuntimeError):
+    """A newer worker checkpoint won the compare-and-set race."""
+
+
+class MissingImmutableAccountIdentityError(RuntimeError):
+    """Immutable Microsoft account identity (tenant_id or Graph user id) is unavailable."""
+
+
+def _sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _cursor_account_scope(account_id: Optional[str] = None, service=None) -> str:
+    resolved = account_id if account_id is not None else getattr(service or onedrive_service, "account_namespace", None)
+    if not isinstance(resolved, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", resolved):
+        raise MissingImmutableAccountIdentityError("immutable Graph account namespace is required")
+    return resolved
+
+
+def _cursor_config_key(drive_id: Optional[str] = None, account_id: Optional[str] = None, service=None) -> str:
+    """v2 cursor key; no shared/default account key is permitted."""
+    scope = _cursor_account_scope(account_id, service)
+    resolved_drive = (drive_id or getattr(service or onedrive_service, "drive_id", "")).strip()
+    if not resolved_drive:
+        raise ValueError("stable Graph drive identifier is required")
+    digest = hashlib.sha256(f"microsoft_graph\0{scope}\0{resolved_drive}".encode()).hexdigest()
+    return f"onedrive_delta_v2_{digest}"
+
+
+def _legacy_cursor_config_key(drive_id: Optional[str] = None, service=None) -> str:
+    if isinstance(drive_id, str) and drive_id.strip():
+        candidate = drive_id
+    elif service is not None:
+        candidate = getattr(service, "drive_id", "")
+    else:
+        candidate = onedrive_service.drive_id
+    resolved = str(candidate or "default").strip() or "default"
     return f"onedrive_delta_{resolved}"
 
 
-async def load_delta_cursor(db, drive_id: Optional[str] = None) -> Optional[str]:
-    """Load and decrypt the stored Microsoft Graph deltaLink for a drive."""
-    if db is None:
-        return None
-    config_key = _cursor_config_key(drive_id)
-    doc = await db.system_config.find_one({"key": config_key})
-    if not isinstance(doc, dict):
-        return None
-    encrypted = doc.get("delta_link_enc")
-    if isinstance(encrypted, str) and encrypted:
-        return decrypt_oauth_secret(encrypted)
-    # Backward-compatible read of legacy plaintext cursor (upgraded on next save)
-    legacy = doc.get("delta_link")
-    if isinstance(legacy, str) and legacy.strip():
-        return legacy.strip()
+def _legacy_owner_mapping_key(legacy_key: str) -> str:
+    return f"legacy_cursor_owner_{legacy_key}"
+
+
+def build_graph_event_id(
+    *,
+    account_scope: str,
+    provider_file_id: str,
+    action: ActionEnum | str,
+    timestamp: datetime,
+    drive_id: Optional[str] = None,
+) -> str:
+    """Build a deterministic, opaque account-scoped Graph event ID.
+
+    Prevents cross-account and cross-drive collisions on the global unique
+    ``events.event_id`` index while remaining deterministic for same-account
+    replay deduplication. Never embeds raw account IDs, emails, or tokens.
+    """
+    if not isinstance(account_scope, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", account_scope):
+        raise MissingImmutableAccountIdentityError("opaque account_namespace is required for Graph event IDs")
+    action_str = action.value.lower() if isinstance(action, ActionEnum) else str(action).strip().lower()
+    acct_tag = account_scope.split(":", 1)[1][:16]
+    fingerprint = "|".join([
+        account_scope,
+        str(drive_id or "").strip(),
+        str(provider_file_id or "").strip(),
+        action_str,
+        str(int(timestamp.timestamp())),
+    ])
+    digest = _sha256_hex(fingerprint)[:24]
+    return f"msgraph_{acct_tag}_{digest}"
+
+
+def _legacy_graph_event_id(provider_file_id: str, action: ActionEnum | str, timestamp: datetime) -> str:
+    action_str = action.value.lower() if isinstance(action, ActionEnum) else str(action).strip().lower()
+    return f"msgraph_{provider_file_id}_{action_str}_{int(timestamp.timestamp())}"
+
+
+def _resolve_immutable_account_scope(service) -> Optional[str]:
+    """Return immutable account namespace from service ONLY (tenant_id or Graph user id).
+
+    Never derives a namespace from email, UPN, site_id, SharePoint hostname, or webUrl.
+    """
+    scope = getattr(service, "account_namespace", None)
+    if isinstance(scope, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", scope):
+        return scope
+    if not getattr(service, "is_delegated_mode", lambda: False)():
+        tenant_id = str(getattr(service, "tenant_id", "") or "").strip()
+        if tenant_id and tenant_id.lower() not in _GENERIC_TENANTS:
+            return make_account_namespace("microsoft_graph", f"tenant:{tenant_id.lower()}")
     return None
+
+
+async def _legacy_ownership_is_verified(
+    db,
+    legacy_key: str,
+    legacy_doc: Dict[str, Any],
+    scope: str,
+    *,
+    verified_legacy_owner_scope: Optional[str] = None,
+) -> bool:
+    """Return True ONLY when trustworthy provenance or explicit operator mapping proves ownership."""
+    if not isinstance(scope, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", scope):
+        return False
+    if legacy_doc.get("quarantined") is True:
+        return False
+
+    # 1. Explicit trustworthy provenance stored on the legacy document itself
+    doc_scope = legacy_doc.get("account_namespace")
+    if doc_scope is not None:
+        return isinstance(doc_scope, str) and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", doc_scope)) and doc_scope == scope
+
+    raw_doc_tenant = legacy_doc.get("tenant_id")
+    if raw_doc_tenant is not None and not isinstance(raw_doc_tenant, str):
+        return False
+    doc_tenant = (raw_doc_tenant or "").strip()
+    if doc_tenant and doc_tenant.lower() not in _GENERIC_TENANTS:
+        expected_v2 = make_account_namespace("microsoft_graph", f"tenant:{doc_tenant.lower()}")
+        expected_v1 = make_account_namespace("microsoft_graph", doc_tenant)
+        if scope in {expected_v2, expected_v1}:
+            return True
+        return False
+
+    # The optional scope argument is only an expected-scope assertion; it is
+    # never sufficient proof on its own. Operator authorization must be backed
+    # by the validated provenance document below.
+    if verified_legacy_owner_scope is not None and (
+        not isinstance(verified_legacy_owner_scope, str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", verified_legacy_owner_scope)
+        or verified_legacy_owner_scope != scope
+    ):
+        return False
+
+    # Explicit operator-recorded mapping document in system_config
+    mapping_key = _legacy_owner_mapping_key(legacy_key)
+    owner_doc = await db.system_config.find_one({"key": mapping_key})
+    verified_by = owner_doc.get("verified_by") if isinstance(owner_doc, dict) else None
+    provenance = owner_doc.get("ownership_provenance") if isinstance(owner_doc, dict) else None
+    if (
+        isinstance(owner_doc, dict)
+        and owner_doc.get("key") == mapping_key
+        and isinstance(verified_by, str)
+        and bool(verified_by.strip())
+        and owner_doc.get("revoked") is not True
+        and owner_doc.get("active") is not False
+        and isinstance(owner_doc.get("account_namespace"), str)
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", owner_doc["account_namespace"])
+        and owner_doc["account_namespace"] == scope
+        and provenance in {"operator_review", "migration_manifest"}
+    ):
+        return True
+
+    return False
+
+
+async def _quarantine_ambiguous_legacy_cursor(db, legacy_key: str) -> None:
+    """Non-destructively quarantine an ambiguous legacy cursor without modifying its cursor fields."""
+    now = datetime.now(timezone.utc)
+    result = await db.system_config.update_one(
+        {"key": legacy_key, "quarantined": {"$ne": True}},
+        {
+            "$set": {
+                "quarantined": True,
+                "quarantine_reason": "ambiguous_legacy_ownership",
+                "quarantined_at": now,
+            }
+        },
+    )
+    if result.modified_count == 1:
+        logger.warning(
+            "Quarantined ambiguous legacy Graph delta cursor (key=%s, reason=ambiguous_legacy_ownership); "
+            "starting fresh synchronization without claiming legacy state.",
+            legacy_key,
+        )
+
+
+async def _complete_pending_legacy_cleanup(
+    db,
+    *,
+    config_key: str,
+    dest_doc: Dict[str, Any],
+    scope: str,
+) -> None:
+    """Safely finish or resume conditional plaintext cleanup on a verified migrated legacy cursor."""
+    if not dest_doc.get("legacy_cleanup_pending"):
+        return
+    legacy_key = dest_doc.get("migrated_legacy_key")
+    expected_sha = dest_doc.get("migrated_legacy_sha256")
+    if not legacy_key or not expected_sha:
+        await db.system_config.update_one(
+            {"key": config_key, "legacy_cleanup_pending": True},
+            {"$set": {"legacy_cleanup_pending": False}},
+        )
+        return
+
+    legacy_doc = await db.system_config.find_one({"key": legacy_key})
+    if not isinstance(legacy_doc, dict):
+        await db.system_config.update_one(
+            {"key": config_key, "legacy_cleanup_pending": True},
+            {"$set": {"legacy_cleanup_pending": False}},
+        )
+        return
+
+    # Never clean up quarantined records or records owned by another account
+    if legacy_doc.get("quarantined") is True:
+        logger.info("Skipping legacy cursor cleanup for quarantined record (key=%s)", legacy_key)
+        await db.system_config.update_one(
+            {"key": config_key, "legacy_cleanup_pending": True},
+            {"$set": {"legacy_cleanup_pending": False}},
+        )
+        return
+
+    raw_plain = legacy_doc.get("delta_link")
+    if not isinstance(raw_plain, str) or not raw_plain.strip():
+        await db.system_config.update_one(
+            {"key": config_key, "legacy_cleanup_pending": True},
+            {"$set": {"legacy_cleanup_pending": False}},
+        )
+        return
+
+    # Only remove plaintext if the source still matches the exact migrated value
+    if _sha256_hex(raw_plain.strip()) != expected_sha:
+        logger.warning(
+            "Preserving legacy cursor source (key=%s): plaintext value changed before cleanup.",
+            legacy_key,
+        )
+        await db.system_config.update_one(
+            {"key": config_key, "legacy_cleanup_pending": True},
+            {"$set": {"legacy_cleanup_pending": False}},
+        )
+        return
+
+    # Conditional removal: matches exact delta_link value, non-quarantined state,
+    # and the authoritative provenance recorded at migration time.
+    recorded_namespace = dest_doc.get("migrated_legacy_account_namespace")
+    tenant_provenance = dest_doc.get("migrated_legacy_tenant_id")
+    owner_mapping_key = dest_doc.get("migrated_legacy_owner_mapping_key")
+
+    cleanup_filter: Dict[str, Any] = {
+        "key": legacy_key,
+        "quarantined": {"$ne": True},
+        "delta_link": raw_plain,
+    }
+    has_recorded_provenance = False
+    if recorded_namespace is not None:
+        if (
+            not isinstance(recorded_namespace, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", recorded_namespace)
+            or recorded_namespace != scope
+        ):
+            logger.warning(
+                "Preserving legacy cursor source (key=%s): recorded namespace provenance mismatch.",
+                legacy_key,
+            )
+            await db.system_config.update_one(
+                {"key": config_key, "legacy_cleanup_pending": True},
+                {"$set": {"legacy_cleanup_pending": False}},
+            )
+            return
+        cleanup_filter["account_namespace"] = recorded_namespace
+        has_recorded_provenance = True
+
+    if tenant_provenance is not None:
+        if not isinstance(tenant_provenance, str) or not tenant_provenance.strip():
+            await db.system_config.update_one(
+                {"key": config_key, "legacy_cleanup_pending": True},
+                {"$set": {"legacy_cleanup_pending": False}},
+            )
+            return
+        cleanup_filter["tenant_id"] = tenant_provenance
+        has_recorded_provenance = True
+
+    if not has_recorded_provenance and owner_mapping_key is not None:
+        if (
+            owner_mapping_key == _legacy_owner_mapping_key(legacy_key)
+            and await _legacy_ownership_is_verified(db, legacy_key, legacy_doc, scope)
+        ):
+            has_recorded_provenance = True
+
+    if not has_recorded_provenance:
+        logger.warning(
+            "Preserving legacy cursor source (key=%s): recorded migration provenance is missing or invalid.",
+            legacy_key,
+        )
+        await db.system_config.update_one(
+            {"key": config_key, "legacy_cleanup_pending": True},
+            {"$set": {"legacy_cleanup_pending": False}},
+        )
+        return
+
+    res = await db.system_config.update_one(cleanup_filter, {"$unset": {"delta_link": ""}})
+    if res.modified_count == 1:
+        logger.info("Completed conditional plaintext cleanup for migrated legacy cursor (key=%s)", legacy_key)
+    await db.system_config.update_one(
+        {"key": config_key, "legacy_cleanup_pending": True},
+        {"$set": {"legacy_cleanup_pending": False}},
+    )
+
+
+async def _load_delta_cursor_state(
+    db,
+    drive_id: Optional[str] = None,
+    *,
+    account_id: Optional[str] = None,
+    service=None,
+    verified_legacy_owner_scope: Optional[str] = None,
+    simulate_crash_before_cleanup: bool = False,
+) -> Tuple[Optional[str], int]:
+    """Load cursor and its exact revision from one snapshot for compare-and-set.
+
+    - If a scoped v2 checkpoint exists, decrypt and return it (and resume any
+      pending restart-safe legacy plaintext cleanup).
+    - Otherwise, inspect the legacy key ONLY when ownership is verified;
+      ambiguous legacy cursors are quarantined and sync starts fresh at (None, 0).
+    - Migration performs strict compare-and-set against observed_revision=0 so a
+      concurrently created newer checkpoint is NEVER overwritten.
+    """
+    if db is None:
+        return None, 0
+    scope = _cursor_account_scope(account_id, service)
+    config_key = _cursor_config_key(drive_id, scope, service)
+    observed_dest = await db.system_config.find_one({"key": config_key})
+
+    if isinstance(observed_dest, dict):
+        encrypted = observed_dest.get("delta_link_enc")
+        if isinstance(encrypted, str) and encrypted:
+            try:
+                cursor_val = decrypt_versioned_secret(encrypted)
+            except SecretDecryptionError as exc:
+                raise CursorDecryptionError("stored Graph cursor could not be authenticated") from exc
+            # Resume any incomplete plaintext cleanup after a previous restart
+            await _complete_pending_legacy_cleanup(db, config_key=config_key, dest_doc=observed_dest, scope=scope)
+            return cursor_val, int(observed_dest.get("revision") or 0)
+
+    observed_revision = int((observed_dest or {}).get("revision") or 0)
+
+    legacy_key = _legacy_cursor_config_key(drive_id, service)
+    legacy_doc = await db.system_config.find_one({"key": legacy_key})
+    if not isinstance(legacy_doc, dict):
+        return None, observed_revision
+
+    # Strict ownership check — NEVER auto-claim an unscoped legacy cursor
+    verified = await _legacy_ownership_is_verified(
+        db,
+        legacy_key,
+        legacy_doc,
+        scope,
+        verified_legacy_owner_scope=verified_legacy_owner_scope,
+    )
+    if not verified:
+        if not legacy_doc.get("account_namespace") and not legacy_doc.get("tenant_id"):
+            await _quarantine_ambiguous_legacy_cursor(db, legacy_key)
+        return None, observed_revision
+
+    # Extract legacy cursor (encrypted or plaintext)
+    encrypted_legacy = legacy_doc.get("delta_link_enc")
+    legacy_plain = legacy_doc.get("delta_link")
+    is_plaintext = False
+    if isinstance(encrypted_legacy, str) and encrypted_legacy:
+        try:
+            migrated_cursor = decrypt_versioned_secret(encrypted_legacy)
+        except SecretDecryptionError as exc:
+            raise CursorDecryptionError("stored Graph cursor could not be authenticated") from exc
+    elif isinstance(legacy_plain, str) and legacy_plain.strip():
+        migrated_cursor = legacy_plain.strip()
+        is_plaintext = True
+    else:
+        return None, observed_revision
+
+    # Strict CAS migration against the exact pre-migration observed_revision (0).
+    # Never reread a newer revision and overwrite a checkpoint created concurrently.
+    extra_fields: Dict[str, Any] = {}
+    if is_plaintext:
+        extra_fields = {
+            "migrated_legacy_key": legacy_key,
+            "migrated_legacy_sha256": _sha256_hex(migrated_cursor),
+            "legacy_cleanup_pending": True,
+        }
+    source_tenant = legacy_doc.get("tenant_id")
+    if isinstance(source_tenant, str) and source_tenant.strip():
+        extra_fields["migrated_legacy_tenant_id"] = source_tenant
+    source_scope = legacy_doc.get("account_namespace")
+    if isinstance(source_scope, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", source_scope):
+        extra_fields["migrated_legacy_account_namespace"] = source_scope
+    if legacy_doc.get("tenant_id") is None and source_scope is None:
+        extra_fields["migrated_legacy_owner_mapping_key"] = _legacy_owner_mapping_key(legacy_key)
+
+    saved = await save_delta_cursor(
+        db,
+        migrated_cursor,
+        drive_id=drive_id,
+        account_id=scope,
+        service=service,
+        changes_count=int(legacy_doc.get("last_changes_count") or 0),
+        events_ingested=int(legacy_doc.get("last_events_ingested") or 0),
+        expected_revision=observed_revision,
+        extra_fields=extra_fields,
+    )
+    if not saved:
+        # Another writer created or updated the scoped checkpoint concurrently.
+        # Preserve the newer checkpoint and raise a clean conflict without touching legacy.
+        raise CursorRevisionConflictError("Graph cursor migration lost a concurrent update")
+
+    scoped = await db.system_config.find_one({"key": config_key})
+    if is_plaintext and not simulate_crash_before_cleanup and isinstance(scoped, dict):
+        await _complete_pending_legacy_cleanup(db, config_key=config_key, dest_doc=scoped, scope=scope)
+    return migrated_cursor, int((scoped or {}).get("revision") or 1)
+
+
+async def load_delta_cursor(
+    db,
+    drive_id: Optional[str] = None,
+    *,
+    account_id: Optional[str] = None,
+    service=None,
+    verified_legacy_owner_scope: Optional[str] = None,
+) -> Optional[str]:
+    """Load and decrypt cursor; immutable account scope is mandatory and never defaulted."""
+    cursor, _ = await _load_delta_cursor_state(
+        db,
+        drive_id,
+        account_id=account_id,
+        service=service,
+        verified_legacy_owner_scope=verified_legacy_owner_scope,
+    )
+    return cursor
 
 
 async def save_delta_cursor(
@@ -83,26 +508,80 @@ async def save_delta_cursor(
     drive_id: Optional[str] = None,
     changes_count: int = 0,
     events_ingested: int = 0,
-) -> None:
-    """Encrypt and persist a Microsoft Graph deltaLink without storing plaintext."""
+    account_id: Optional[str] = None,
+    service=None,
+    expected_revision: Optional[int] = None,
+    extra_fields: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Encrypt and persist a Microsoft Graph deltaLink with strict compare-and-set."""
     if db is None or not delta_link:
-        return
-    config_key = _cursor_config_key(drive_id)
+        return False
+    scope = _cursor_account_scope(account_id, service)
+    config_key = _cursor_config_key(drive_id, scope, service)
     now = datetime.now(timezone.utc)
-    await db.system_config.update_one(
-        {"key": config_key},
-        {
-            "$set": {
-                "key": config_key,
-                "delta_link_enc": encrypt_oauth_secret(delta_link),
-                "updated_at": now,
-                "last_changes_count": changes_count,
-                "last_events_ingested": events_ingested,
-            },
-            "$unset": {"delta_link": ""},
-        },
-        upsert=True,
+    existing = await db.system_config.find_one({"key": config_key})
+    current_revision = int((existing or {}).get("revision") or 0)
+    expected = current_revision if expected_revision is None else expected_revision
+    next_revision = expected + 1
+
+    fields: Dict[str, Any] = {
+        "account_namespace": scope,
+        "delta_link_enc": encrypt_versioned_secret(delta_link),
+        "updated_at": now,
+        "last_changes_count": changes_count,
+        "last_events_ingested": events_ingested,
+        "revision": next_revision,
+    }
+    if extra_fields:
+        fields.update(extra_fields)
+
+    if existing is None:
+        if expected != 0:
+            return False
+        try:
+            await db.system_config.insert_one({"key": config_key, **fields})
+            return True
+        except DuplicateKeyError:
+            return False
+
+    # Reject stale expected_revision=0 when destination already has a revision >= 1
+    if expected == 0 and "revision" in existing:
+        return False
+
+    filt = (
+        {"key": config_key, "revision": expected}
+        if "revision" in existing
+        else {"key": config_key, "revision": {"$exists": False}}
     )
+    result = await db.system_config.update_one(filt, {"$set": fields})
+    return result.modified_count == 1
+
+
+async def _is_historical_same_account_duplicate(
+    db,
+    *,
+    legacy_event_id: str,
+    account_scope: str,
+    resolved_drive: Optional[str],
+    tenant_id: Optional[str],
+) -> bool:
+    """Check whether a pre-Phase-2C unscoped event already represents this exact account's event.
+
+    Historical events WITHOUT trustworthy account provenance are NEVER assumed to
+    belong to the current account and are never modified.
+    """
+    historical = await db.events.find_one({"event_id": legacy_event_id})
+    if not isinstance(historical, dict):
+        return False
+    meta = historical.get("metadata") or {}
+    hist_drive = str(meta.get("drive_id") or "").strip()
+    if resolved_drive and meta.get("account_namespace") == account_scope and hist_drive == resolved_drive:
+        return True
+    hist_tenant = str(meta.get("tenant_id") or "").strip()
+    if (hist_tenant and tenant_id and hist_tenant.lower() == tenant_id.lower()
+            and resolved_drive and hist_drive == resolved_drive):
+        return True
+    return False
 
 
 async def sync_drive_delta(
@@ -114,25 +593,88 @@ async def sync_drive_delta(
     triggered_by: str = "graph_delta_scheduler",
     actor_role: str = "SERVICE",
     client_ip: Optional[str] = None,
+    verified_legacy_owner_scope: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Run one incremental Microsoft Graph delta sync for a single drive."""
+    """Run one incremental Microsoft Graph delta sync for a single drive.
+
+    Fails closed when immutable Microsoft account identity (tenant_id or Graph
+    user id) is unavailable — never guesses a namespace or ingests events under
+    an unverified scope.
+    """
     svc = service or onedrive_service
     if db is None:
         raise RuntimeError("Database not connected")
 
-    delta_link = await load_delta_cursor(db, drive_id=drive_id)
+    # 1. Resolve immutable account identity BEFORE cursor lookup or event ingestion
+    account_scope = _resolve_immutable_account_scope(svc)
+    is_delegated = getattr(svc, "is_delegated_mode", lambda: False)()
+    namespace_version = int(getattr(svc, "_account_namespace_version", 2) or 0)
+    if is_delegated and (not account_scope or namespace_version < 2):
+        # Never reuse Phase 2B namespaces derived from mutable email/UPN values.
+        account_scope = None
+        if getattr(svc, "is_oauth_connected", lambda: False)():
+            access_token = await asyncio.to_thread(svc.get_access_token)
+            await asyncio.to_thread(svc._discover_personal_drive, access_token)
+            account_scope = _resolve_immutable_account_scope(svc)
+            if account_scope:
+                await svc.sync_token_state_to_db(db)
 
-    # Preserve single-arg signature compatibility for primary drive calls
-    if drive_id:
-        changes, next_delta_link = await asyncio.to_thread(
-            svc.get_delta_events, delta_link, 500, drive_id
+    if not account_scope:
+        logger.warning(
+            "Graph delta sync failed closed: immutable Microsoft account identity is unavailable "
+            "(delegated=%s)",
+            getattr(svc, "is_delegated_mode", lambda: False)(),
+        )
+        raise MissingImmutableAccountIdentityError(
+            "Cannot run Microsoft Graph delta sync without an immutable tenant_id or Graph user id"
+        )
+
+    resolved_drive = (drive_id or getattr(svc, "drive_id", "") or "").strip() or None
+    if resolved_drive:
+        delta_link, cursor_revision = await _load_delta_cursor_state(
+            db,
+            drive_id=resolved_drive,
+            account_id=account_scope,
+            service=svc,
+            verified_legacy_owner_scope=verified_legacy_owner_scope,
         )
     else:
-        changes, next_delta_link = await asyncio.to_thread(
-            svc.get_delta_events, delta_link
-        )
+        delta_link, cursor_revision = None, 0
+
+    # Preserve single-arg signature compatibility for primary drive calls. If
+    # token refresh failed and revoked the in-memory session, persist revocation
+    # before propagating the error so stale credentials cannot rehydrate later.
+    try:
+        if drive_id:
+            changes, next_delta_link = await asyncio.to_thread(
+                svc.get_delta_events, delta_link, 500, drive_id
+            )
+        else:
+            changes, next_delta_link = await asyncio.to_thread(
+                svc.get_delta_events, delta_link
+            )
+    except Exception:
+        await svc.sync_token_state_to_db(db)
+        raise
 
     await svc.sync_token_state_to_db(db)
+
+    # Re-verify immutable account scope after any token refresh during get_delta_events
+    refreshed_scope = _resolve_immutable_account_scope(svc)
+    if not refreshed_scope:
+        raise MissingImmutableAccountIdentityError(
+            "Immutable Microsoft account identity became unavailable after token refresh"
+        )
+    if refreshed_scope != account_scope:
+        logger.warning("Microsoft Graph account identity changed during sync; aborting cursor/event write.")
+        raise CursorRevisionConflictError("Microsoft Graph account identity changed during synchronization")
+
+    resolved_drive = (
+        drive_id
+        or getattr(svc, "drive_id", "")
+        or next((c.get("file_record", {}).get("drive_id") for c in changes if c.get("file_record", {}).get("drive_id")), "")
+        or ""
+    ).strip() or None
 
     active_records = [c["file_record"] for c in changes if not c.get("deleted")]
     deleted_ids = [c["file_id"] for c in changes if c.get("deleted")]
@@ -159,6 +701,11 @@ async def sync_drive_delta(
     ingested_events = 0
     duplicates = 0
     risk_evaluated = 0
+    org_tenant_id = (
+        None
+        if getattr(svc, "is_delegated_mode", lambda: False)()
+        else (str(getattr(svc, "tenant_id", "") or "").strip() or None)
+    )
 
     for change in changes:
         rec = change["file_record"]
@@ -196,11 +743,30 @@ async def sync_drive_delta(
         if isinstance(ts, datetime) and ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
 
-        event_id = f"msgraph_{change['provider_file_id']}_{action_enum.value.lower()}_{int(ts.timestamp())}"
+        item_drive_id = (rec.get("drive_id") or resolved_drive or "").strip() or None
+        legacy_ev_id = _legacy_graph_event_id(change["provider_file_id"], action_enum, ts)
+        if await _is_historical_same_account_duplicate(
+            db,
+            legacy_event_id=legacy_ev_id,
+            account_scope=account_scope,
+            resolved_drive=item_drive_id,
+            tenant_id=rec.get("tenant_id") or org_tenant_id,
+        ):
+            duplicates += 1
+            continue
+
+        event_id = build_graph_event_id(
+            account_scope=account_scope,
+            provider_file_id=change["provider_file_id"],
+            action=action_enum,
+            timestamp=ts,
+            drive_id=item_drive_id,
+        )
         metadata: Dict[str, Any] = {
+            "account_namespace": account_scope,
             "tenant_id": rec.get("tenant_id"),
             "site_id": rec.get("site_id") or site_id,
-            "drive_id": rec.get("drive_id") or drive_id,
+            "drive_id": item_drive_id,
             "container_id": rec.get("container_id"),
             "parent_id": rec.get("parent_id"),
             "parent_path": rec.get("parent_path"),
@@ -236,13 +802,20 @@ async def sync_drive_delta(
             duplicates += 1
 
     if next_delta_link:
-        await save_delta_cursor(
+        if not resolved_drive:
+            raise ValueError("stable Graph drive identifier is required to persist cursor")
+        saved = await save_delta_cursor(
             db,
             next_delta_link,
-            drive_id=drive_id,
+            drive_id=resolved_drive,
             changes_count=len(changes),
             events_ingested=ingested_events,
+            account_id=account_scope,
+            service=svc,
+            expected_revision=cursor_revision,
         )
+        if not saved:
+            raise CursorRevisionConflictError("newer Graph cursor checkpoint already exists")
 
     await record_audit(
         db,
@@ -250,7 +823,7 @@ async def sync_drive_delta(
         actor_role,
         "onedrive.events.ingested",
         "onedrive_drive",
-        drive_id or svc.drive_id or None,
+        resolved_drive,
         "success",
         metadata={
             "changes_count": len(changes),

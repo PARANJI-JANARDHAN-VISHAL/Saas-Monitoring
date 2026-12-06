@@ -213,7 +213,11 @@ async def test_graph_delta_distinguishes_sharepoint_and_preserves_unverified_mis
         }
     ]
 
-    with patch("app.api.files.onedrive_service.get_delta_events", return_value=(delta_changes, "https://graph.microsoft.com/delta?token=next")), \
+    from app.services.provider_identity import account_namespace as make_ns
+
+    with patch("app.api.files.onedrive_service._account_namespace", make_ns("microsoft_graph", "tenant:sp-tenant")), \
+         patch("app.api.files.onedrive_service._account_namespace_version", 2), \
+         patch("app.api.files.onedrive_service.get_delta_events", return_value=(delta_changes, "https://graph.microsoft.com/delta?token=next")), \
          patch("app.api.files.onedrive_service.sync_token_state_to_db"):
         resp = await client.post("/api/files/onedrive/ingest-events", headers=headers)
 

@@ -20,6 +20,8 @@ from app.services.graph_delta_sync import (
     sync_drive_delta,
 )
 from app.services.onedrive import OneDriveService
+from app.services.provider_identity import account_namespace
+from app.services.graph_delta_sync import _cursor_config_key, _legacy_cursor_config_key
 
 
 def _mock_response(status_code: int = 200, payload: dict | None = None, headers: dict | None = None):
@@ -144,17 +146,17 @@ def test_delta_token_refresh_failure_raises_clean_runtime_error():
 async def test_encrypted_cursor_persistence_initial_subsequent_and_deduplication(db):
     """Delta links are encrypted at rest, reused on subsequent syncs, and duplicate events are ignored."""
     secret_cursor = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=SENSITIVE_DELTA_TOKEN_999"
-    await save_delta_cursor(db, secret_cursor, drive_id="drv-enc", changes_count=1, events_ingested=1)
+    scope = account_namespace("microsoft_graph", "tenant-test")
+    await save_delta_cursor(db, secret_cursor, drive_id="drv-enc", account_id=scope, changes_count=1, events_ingested=1)
 
-    raw_doc = await db.system_config.find_one({"key": "onedrive_delta_drv-enc"})
+    raw_doc = await db.system_config.find_one({"key": _cursor_config_key("drv-enc", scope)})
     assert raw_doc is not None
     assert "delta_link_enc" in raw_doc
     assert "delta_link" not in raw_doc
     assert "SENSITIVE_DELTA_TOKEN_999" not in json.dumps(raw_doc, default=str)
 
-    loaded = await load_delta_cursor(db, drive_id="drv-enc")
+    loaded = await load_delta_cursor(db, drive_id="drv-enc", account_id=scope)
     assert loaded == secret_cursor
-
     # Run initial + subsequent sync with same change -> second run deduplicates cleanly
     svc = _configured_service()
     ts = datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc)
@@ -194,6 +196,55 @@ async def test_encrypted_cursor_persistence_initial_subsequent_and_deduplication
     assert res2["events_ingested"] == 0
     assert res2["duplicates"] == 1
     assert await db.events.count_documents({"resource_id": "onedrive_dup_1"}) == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_plaintext_delta_cursor_is_encrypted_on_load(db):
+    legacy_cursor = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=legacy-sensitive"
+    scope = account_namespace("microsoft_graph", "tenant:tenant-legacy")
+    await db.system_config.insert_one({
+        "key": _legacy_cursor_config_key("legacy-drive"),
+        "account_namespace": scope,
+        "delta_link": legacy_cursor,
+        "last_changes_count": 3,
+        "last_events_ingested": 2,
+    })
+    loaded = await load_delta_cursor(db, drive_id="legacy-drive", account_id=scope)
+    stored = await db.system_config.find_one({"key": _legacy_cursor_config_key("legacy-drive")})
+    assert loaded == legacy_cursor
+    assert "delta_link" not in stored
+    scoped = await db.system_config.find_one({"key": _cursor_config_key("legacy-drive", scope)})
+    assert scoped["delta_link_enc"] != legacy_cursor
+    assert "legacy-sensitive" not in json.dumps(scoped, default=str)
+    assert scoped["last_changes_count"] == 3
+    assert scoped["last_events_ingested"] == 2
+
+
+@pytest.mark.asyncio
+async def test_graph_cursor_account_isolation_and_revision_cas(db):
+    first_scope = account_namespace("microsoft_graph", "tenant-one")
+    second_scope = account_namespace("microsoft_graph", "tenant-two")
+    assert await save_delta_cursor(db, "cursor-one", drive_id="shared-drive", account_id=first_scope, expected_revision=0)
+    assert await save_delta_cursor(db, "cursor-two", drive_id="shared-drive", account_id=second_scope, expected_revision=0)
+    assert await load_delta_cursor(db, "shared-drive", account_id=first_scope) == "cursor-one"
+    assert await load_delta_cursor(db, "shared-drive", account_id=second_scope) == "cursor-two"
+    assert not await save_delta_cursor(db, "stale", drive_id="shared-drive", account_id=first_scope, expected_revision=0)
+    assert await load_delta_cursor(db, "shared-drive", account_id=first_scope) == "cursor-one"
+
+
+@pytest.mark.asyncio
+async def test_graph_cursor_concurrent_initial_writes_and_tampered_ciphertext_fail_closed(db):
+    scope = account_namespace("microsoft_graph", "tenant-concurrent")
+    results = await asyncio.gather(*[
+        save_delta_cursor(db, f"cursor-{i}", drive_id="concurrent-drive", account_id=scope, expected_revision=0)
+        for i in range(2)
+    ])
+    assert sorted(results) == [False, True]
+    key = _cursor_config_key("concurrent-drive", scope)
+    await db.system_config.update_one({"key": key}, {"$set": {"delta_link_enc": "v1:tampered"}})
+    from app.services.graph_delta_sync import CursorDecryptionError
+    with pytest.raises(CursorDecryptionError):
+        await load_delta_cursor(db, "concurrent-drive", account_id=scope)
 
 
 @pytest.mark.asyncio

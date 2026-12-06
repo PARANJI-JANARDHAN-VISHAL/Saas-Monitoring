@@ -713,6 +713,13 @@ async def test_onedrive_delta_ingestion_vector_and_risk_pipeline(client, db, mon
         }
     ]
 
+    from app.services.provider_identity import account_namespace as make_ns
+
+    monkeypatch.setattr(
+        "app.api.files.onedrive_service._account_namespace",
+        make_ns("microsoft_graph", "tenant:t-1"),
+    )
+    monkeypatch.setattr("app.api.files.onedrive_service._account_namespace_version", 2)
     monkeypatch.setattr(
         "app.api.files.onedrive_service.get_delta_events",
         lambda delta_link=None: (delta_changes, "https://graph.microsoft.com/v1.0/drives/drv-1/root/delta?token=next123"),
@@ -797,6 +804,7 @@ def test_delegated_oauth_pkce_url_and_token_encryption():
 
 
 def test_delegated_oauth_token_refresh_rotation_and_revocation():
+    from app.services.provider_identity import account_namespace
     service = OneDriveService(
         client_id="entra-client-id",
         client_secret="entra-client-secret",
@@ -814,10 +822,16 @@ def test_delegated_oauth_token_refresh_rotation_and_revocation():
         "refresh_token": "rotated-refresh-token",
         "expires_in": 3600,
     }
-    with patch("app.services.onedrive.requests.post", return_value=rotate_resp) as post_mock:
+    me_resp = MagicMock(status_code=200)
+    me_resp.raise_for_status = MagicMock()
+    me_resp.json.return_value = {"id": "graph-user-unchanged"}
+    with patch("app.services.onedrive.requests.post", return_value=rotate_resp) as post_mock, \
+         patch("app.services.onedrive.requests.get", return_value=me_resp):
         token = service.get_access_token()
     assert token == "new-access-token"
     assert service._refresh_token == "rotated-refresh-token"
+    assert service.account_namespace == account_namespace("microsoft_graph", "user:graph-user-unchanged")
+    assert service._account_namespace_version == 2
     assert service.has_dirty_tokens() is True
     assert "login.microsoftonline.com/consumers/oauth2/v2.0/token" in post_mock.call_args[0][0]
     assert post_mock.call_args[1]["data"]["grant_type"] == "refresh_token"
@@ -833,6 +847,110 @@ def test_delegated_oauth_token_refresh_rotation_and_revocation():
     assert service._refresh_token is None
     assert service.get_status()["state"] == "ERROR"
     assert service.get_status()["needs_reconnect"] is True
+
+
+def test_disconnect_clears_account_a_before_account_b_connects_and_discovery_failure():
+    import requests
+    from app.services.provider_identity import account_namespace
+
+    service = OneDriveService(client_id="cid", client_secret="csec", auth_mode="delegated", authority="consumers")
+    scope_a = account_namespace("microsoft_graph", "user:graph-user-a")
+    service._token = "account-a-access"
+    service._refresh_token = "account-a-refresh"
+    service._discovered_drive_id = "drive-a"
+    service._drive_type = "personal"
+    service._account_label = "a***@example.test"
+    service._account_namespace = scope_a
+    service._account_namespace_version = 2
+
+    service.disconnect()
+    assert service._token is None and service._refresh_token is None
+    assert service._discovered_drive_id is None and service._account_label is None
+    assert service._account_namespace is None
+
+    token_resp = MagicMock(status_code=200)
+    token_resp.raise_for_status = MagicMock()
+    token_resp.json.return_value = {"access_token": "account-b-access", "refresh_token": "account-b-refresh", "expires_in": 3600}
+    drive_resp = MagicMock(status_code=200)
+    drive_resp.raise_for_status = MagicMock()
+    drive_resp.json.return_value = {"id": "drive-b", "driveType": "personal", "owner": {"user": {"id": "graph-user-b", "email": "b@example.test"}}}
+    with patch("app.services.onedrive.requests.post", return_value=token_resp), \
+         patch("app.services.onedrive.requests.get", return_value=drive_resp):
+        service.exchange_code_for_tokens("fake-auth-code", "fake-verifier")
+    assert service.account_namespace == account_namespace("microsoft_graph", "user:graph-user-b")
+    assert service.account_namespace != scope_a
+    assert service.drive_id == "drive-b"
+
+    service.disconnect()
+    failed_token_resp = MagicMock(status_code=200)
+    failed_token_resp.raise_for_status = MagicMock()
+    failed_token_resp.json.return_value = {"access_token": "temporary-access", "refresh_token": "temporary-refresh"}
+    with patch("app.services.onedrive.requests.post", return_value=failed_token_resp), \
+         patch("app.services.onedrive.requests.get", side_effect=requests.ConnectionError("discovery failed")):
+        with pytest.raises(RuntimeError):
+            service.exchange_code_for_tokens("fake-auth-code", "fake-verifier")
+    assert service._account_namespace is None
+    assert service._token is None and service._refresh_token is None
+    assert service._discovered_drive_id is None
+
+
+@pytest.mark.parametrize("returned_id", ["graph-user-same", "graph-user-other", None])
+def test_refresh_requires_verified_immutable_me_identity(returned_id):
+    from app.services.provider_identity import account_namespace
+
+    service = OneDriveService(client_id="cid", client_secret="csec", auth_mode="delegated", authority="consumers")
+    scope_a = account_namespace("microsoft_graph", "user:graph-user-same")
+    service._token = "expired-access"
+    service._refresh_token = "refresh-before"
+    service._token_expires_at = 0
+    service._account_namespace = scope_a
+    service._account_namespace_version = 2
+    token_resp = MagicMock(status_code=200)
+    token_resp.raise_for_status = MagicMock()
+    token_resp.json.return_value = {"access_token": "rotated-access", "refresh_token": "rotated-refresh", "expires_in": 3600}
+    me_resp = MagicMock(status_code=200)
+    me_resp.raise_for_status = MagicMock()
+    me_resp.json.return_value = {"id": returned_id} if returned_id else {"mail": "mutable@example.test"}
+
+    with patch("app.services.onedrive.requests.post", return_value=token_resp), \
+         patch("app.services.onedrive.requests.get", return_value=me_resp):
+        if returned_id == "graph-user-same":
+            assert service.get_access_token() == "rotated-access"
+            assert service.account_namespace == scope_a
+            assert service._refresh_token == "rotated-refresh"
+        else:
+            with pytest.raises(RuntimeError):
+                service.get_access_token()
+            assert service._token is None and service._refresh_token is None
+            assert service._account_namespace is None
+            assert service._tokens_revoked is True
+
+
+def test_refresh_upgrades_legacy_email_namespace_only_after_me_id_verification():
+    from app.services.provider_identity import account_namespace
+
+    service = OneDriveService(client_id="cid", client_secret="csec", auth_mode="delegated", authority="consumers")
+    service._token = "expired"
+    service._refresh_token = "legacy-refresh"
+    service._token_expires_at = 0
+    service._account_namespace = account_namespace("microsoft_graph", "alice@example.test")
+    service._account_namespace_version = 1
+    service._discovered_drive_id = "possibly-stale-drive"
+    service._drive_type = "personal"
+    token_resp = MagicMock(status_code=200)
+    token_resp.raise_for_status = MagicMock()
+    token_resp.json.return_value = {"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600}
+    me_resp = MagicMock(status_code=200)
+    me_resp.raise_for_status = MagicMock()
+    me_resp.json.return_value = {"id": "immutable-user-7"}
+
+    with patch("app.services.onedrive.requests.post", return_value=token_resp), \
+         patch("app.services.onedrive.requests.get", return_value=me_resp):
+        assert service.get_access_token() == "new-access"
+    assert service.account_namespace == account_namespace("microsoft_graph", "user:immutable-user-7")
+    assert service._account_namespace_version == 2
+    assert service._discovered_drive_id is None
+    assert service._drive_type is None
 
 
 def test_delegated_personal_onedrive_me_drive_sync_and_download():

@@ -137,6 +137,11 @@ class MockCollection:
             if any(existing.get("user_id") == d["user_id"] for existing in self.docs):
                 from pymongo.errors import DuplicateKeyError
                 raise DuplicateKeyError("E11000 duplicate key error collection: users index: user_id")
+        if self.name == "provider_identities":
+            identity = (d.get("provider"), d.get("account_namespace"), d.get("provider_actor_id"))
+            if any((existing.get("provider"), existing.get("account_namespace"), existing.get("provider_actor_id")) == identity for existing in self.docs):
+                from pymongo.errors import DuplicateKeyError
+                raise DuplicateKeyError("E11000 duplicate key error collection: provider_identities scope")
 
         self.docs.append(d)
         res = type("InsertResult", (), {"inserted_id": d["_id"]})()
@@ -182,6 +187,14 @@ class MockCollection:
 
         if "$set" in update:
             matched.update(copy.deepcopy(update["$set"]))
+        if "$setOnInsert" in update:
+            pass
+        if "$inc" in update:
+            for key, amount in update["$inc"].items():
+                matched[key] = matched.get(key, 0) + amount
+        if "$unset" in update:
+            for key in update["$unset"]:
+                matched.pop(key, None)
         if "$addToSet" in update:
             for k, val in update["$addToSet"].items():
                 lst = matched.setdefault(k, [])

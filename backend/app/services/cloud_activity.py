@@ -1,0 +1,102 @@
+"""Idempotent mapping from collector contract to the existing event pipeline."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from typing import Any, Optional
+
+from app.models.cloud_activity import CloudActivityEvent
+from app.models.event import EventModel
+from app.services import monitoring
+from app.services.monitoring import sanitize_metadata
+from app.services.provider_identity import resolve_provider_identity
+
+
+def provider_event_identifier(event: CloudActivityEvent) -> str:
+    """Create deterministic provider/account-scoped IDs without raw IDs.
+
+    Without a provider event ID, identical normalized same-second events can
+    coalesce. Adapters should pass provider-issued IDs whenever available.
+    Historical event documents and their IDs are never rewritten. Since the
+    old unscoped IDs cannot identify an account safely, this version starts a
+    new ID namespace; historical rows remain readable under their stored IDs.
+    """
+    if event.provider_event_id:
+        identity: Any = {"provider_event_id": event.provider_event_id}
+    else:
+        identity = {
+            "event_type": event.event_type,
+            "action": event.action.value,
+            "source": event.source,
+            "resource_id": event.resource_id,
+            "resource_type": event.resource_type,
+            "actor_id": event.actor_id,
+            "occurred_at": event.occurred_at.isoformat(),
+            "metadata": sanitize_metadata(event.metadata),
+        }
+    canonical = json.dumps(
+        {
+            "provider": event.provider,
+            "account_namespace": event.account_namespace,
+            "identity": identity,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"cloud_{event.provider[:48]}_{digest}"
+
+
+def _to_event_model(event: CloudActivityEvent, resolved_user_id: Optional[str] = None) -> EventModel:
+    """Map an event after trusted, account-scoped identity resolution."""
+    verified = bool(resolved_user_id)
+    metadata = dict(event.metadata)
+    metadata.update({
+        "provider_event_id": event.provider_event_id,
+        "account_namespace": event.account_namespace,
+        "resource_type": event.resource_type,
+        "actor_id": event.actor_id,
+        "identity_verified": verified,
+        "identity_status": "VERIFIED" if verified else "UNVERIFIED",
+        "identity_reason": "explicit_provider_mapping" if verified else (
+            "missing_provider_actor" if not event.actor_id else "unmapped_provider_actor"
+        ),
+        "collection_method": event.collection_method.value,
+    })
+    metadata = {key: value for key, value in metadata.items() if value is not None}
+    return EventModel(
+        event_id=provider_event_identifier(event),
+        event_type=event.event_type,
+        user_id=resolved_user_id if verified else None,
+        source=event.source,
+        saas_app=event.provider,
+        action=event.action,
+        resource_id=event.resource_id,
+        timestamp=event.occurred_at,
+        ingestion_timestamp=event.received_at,
+        correlation_id=event.correlation_id or str(uuid.uuid4()),
+        metadata=metadata,
+    )
+
+
+def to_event_model(event: CloudActivityEvent) -> EventModel:
+    """Safe adapter-only preview; caller assertions never create verified identity."""
+    return _to_event_model(event, None)
+
+
+async def persist_cloud_activity(event: CloudActivityEvent) -> bool:
+    """Resolve actors only through trusted mappings, then persist idempotently."""
+    db = monitoring.get_database()
+    resolved_user_id = await resolve_provider_identity(
+        db,
+        provider=event.provider,
+        account_namespace_value=event.account_namespace,
+        provider_actor_id=event.actor_id,
+    )
+    return await monitoring.log_event(
+        _to_event_model(event, resolved_user_id),
+        preserve_ingestion_timestamp=True,
+    )

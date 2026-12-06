@@ -1,0 +1,48 @@
+"""Opaque account namespaces and explicit provider-actor identity mappings."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from typing import Optional
+
+from app.services.providers import normalize_provider
+
+
+def account_namespace(provider: str, stable_account_id: str) -> str:
+    """Return a stable opaque namespace without retaining the raw account ID."""
+    if not isinstance(provider, str) or not isinstance(stable_account_id, str):
+        raise ValueError("provider and stable account ID are required")
+    provider_key = provider.strip().lower().replace(" ", "_")
+    canonical = normalize_provider(provider_key)
+    if canonical != "unknown_saas":
+        provider_key = canonical
+    elif not re.fullmatch(r"[a-z][a-z0-9_]{1,63}", provider_key):
+        raise ValueError("provider must be a bounded identifier")
+    account_id = stable_account_id.strip()
+    if not account_id or len(account_id) > 256 or any(ord(c) < 32 for c in account_id):
+        raise ValueError("stable account ID must be bounded")
+    digest = hashlib.sha256(f"{provider_key}\0{account_id}".encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
+
+
+async def resolve_provider_identity(
+    db,
+    *,
+    provider: str,
+    account_namespace_value: str,
+    provider_actor_id: Optional[str],
+) -> Optional[str]:
+    """Resolve only an explicit account-scoped mapping to an active app user."""
+    if db is None or not provider_actor_id:
+        return None
+    mapping = await db.provider_identities.find_one({
+        "provider": normalize_provider(provider),
+        "account_namespace": account_namespace_value,
+        "provider_actor_id": provider_actor_id,
+        "active": {"$ne": False},
+    })
+    if not isinstance(mapping, dict) or not mapping.get("user_id"):
+        return None
+    user = await db.users.find_one({"user_id": mapping["user_id"], "is_active": {"$ne": False}})
+    return str(user["user_id"]) if isinstance(user, dict) and user.get("user_id") else None
