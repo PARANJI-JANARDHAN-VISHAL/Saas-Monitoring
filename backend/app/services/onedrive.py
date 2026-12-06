@@ -1108,6 +1108,7 @@ class OneDriveService:
         changes: List[Dict[str, Any]] = []
         next_delta_link: Optional[str] = delta_link
         reset_attempted = False
+        self._last_delta_resynced = False
 
         while url and len(changes) < max_items:
             try:
@@ -1179,6 +1180,7 @@ class OneDriveService:
         self._last_status = "connected"
         self._last_error = None
         self._last_sync_at = datetime.now(timezone.utc)
+        self._last_delta_resynced = reset_attempted
         return changes, next_delta_link
 
     def download_file(self, file_id: str, drive_id: Optional[str] = None) -> Tuple[io.BytesIO, str]:

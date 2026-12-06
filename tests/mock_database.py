@@ -52,9 +52,123 @@ class MockCursor:
             raise StopAsyncIteration
 
 
+def _bson_type_matches(val, expected_type):
+    if isinstance(expected_type, list):
+        return any(_bson_type_matches(val, t) for t in expected_type)
+    if expected_type == "date":
+        return isinstance(val, datetime)
+    if expected_type in ("int", "long"):
+        return type(val) is int
+    if expected_type == "double":
+        return type(val) is float
+    if expected_type == "string":
+        return isinstance(val, str)
+    if expected_type == "bool":
+        return type(val) is bool
+    return False
+
+
+def _eval_expr(doc, expr, server_now):
+    if expr == "$$NOW":
+        return server_now
+    if isinstance(expr, str) and expr.startswith("$"):
+        return doc.get(expr[1:])
+    if isinstance(expr, dict):
+        if "$literal" in expr:
+            return copy.deepcopy(expr["$literal"])
+        if "$type" in expr:
+            v = _eval_expr(doc, expr["$type"], server_now)
+            if isinstance(v, datetime):
+                return "date"
+            if type(v) is int:
+                return "int"
+            if type(v) is float:
+                return "double"
+            if type(v) is bool:
+                return "bool"
+            if isinstance(v, str):
+                return "string"
+            return "missing" if v is None else type(v).__name__
+        if "$and" in expr:
+            return all(_eval_expr(doc, sub, server_now) for sub in expr["$and"])
+        if "$or" in expr:
+            return any(_eval_expr(doc, sub, server_now) for sub in expr["$or"])
+        if "$eq" in expr:
+            a, b = expr["$eq"]
+            return _eval_expr(doc, a, server_now) == _eval_expr(doc, b, server_now)
+        if "$gt" in expr:
+            a, b = expr["$gt"]
+            va, vb = _eval_expr(doc, a, server_now), _eval_expr(doc, b, server_now)
+            return va is not None and vb is not None and va > vb
+        if "$lte" in expr:
+            a, b = expr["$lte"]
+            va, vb = _eval_expr(doc, a, server_now), _eval_expr(doc, b, server_now)
+            return va is not None and vb is not None and va <= vb
+        if "$ifNull" in expr:
+            a, b = expr["$ifNull"]
+            va = _eval_expr(doc, a, server_now)
+            return va if va is not None else _eval_expr(doc, b, server_now)
+        if "$add" in expr:
+            from datetime import timedelta
+            parts = [_eval_expr(doc, p, server_now) for p in expr["$add"]]
+            acc = parts[0]
+            for p in parts[1:]:
+                if isinstance(acc, datetime) and isinstance(p, (int, float)):
+                    acc = acc + timedelta(milliseconds=p)
+                else:
+                    acc = acc + p
+            return acc
+    return copy.deepcopy(expr)
+
+
+def _seed_from_filter(query):
+    seeded = {}
+    for k, v in (query or {}).items():
+        if k.startswith("$"):
+            continue
+        if isinstance(v, dict) and any(sk.startswith("$") for sk in v):
+            continue
+        seeded[k] = copy.deepcopy(v)
+    return seeded
+
+
+def _apply_update(doc, update):
+    server_now = datetime.now(timezone.utc)
+    if isinstance(update, list):
+        for stage in update:
+            if "$set" in stage:
+                evaluated = {k: _eval_expr(doc, v, server_now) for k, v in stage["$set"].items()}
+                doc.update(evaluated)
+            if "$unset" in stage:
+                fields = stage["$unset"]
+                for k in ([fields] if isinstance(fields, str) else fields):
+                    doc.pop(k, None)
+        return
+    if "$set" in update:
+        doc.update(copy.deepcopy(update["$set"]))
+    if "$setOnInsert" in update:
+        pass
+    if "$inc" in update:
+        for key, amount in update["$inc"].items():
+            doc[key] = doc.get(key, 0) + amount
+    if "$unset" in update:
+        for key in update["$unset"]:
+            doc.pop(key, None)
+    if "$addToSet" in update:
+        for k, val in update["$addToSet"].items():
+            lst = doc.setdefault(k, [])
+            if val not in lst:
+                lst.append(copy.deepcopy(val))
+    if "$push" in update:
+        for k, val in update["$push"].items():
+            lst = doc.setdefault(k, [])
+            lst.append(copy.deepcopy(val))
+
+
 def _matches(doc, query):
     if not query:
         return True
+    server_now = datetime.now(timezone.utc)
     for key, expected in query.items():
         if key == "$or":
             if not any(_matches(doc, sub) for sub in expected):
@@ -62,6 +176,10 @@ def _matches(doc, query):
             continue
         if key == "$and":
             if not all(_matches(doc, sub) for sub in expected):
+                return False
+            continue
+        if key == "$expr":
+            if not _eval_expr(doc, expected, server_now):
                 return False
             continue
 
@@ -105,6 +223,8 @@ def _matches(doc, query):
                     return False
                 elif op == "$gte" and not (actual is not None and actual >= val):
                     return False
+                elif op == "$type" and not (exists and _bson_type_matches(actual, val)):
+                    return False
                 elif op == "$regex":
                     flags = re.IGNORECASE if "i" in expected.get("$options", "") else 0
                     if not (actual is not None and re.search(val, str(actual), flags)):
@@ -142,6 +262,10 @@ class MockCollection:
             if any((existing.get("provider"), existing.get("account_namespace"), existing.get("provider_actor_id")) == identity for existing in self.docs):
                 from pymongo.errors import DuplicateKeyError
                 raise DuplicateKeyError("E11000 duplicate key error collection: provider_identities scope")
+        if self.name == "system_config" and "key" in d and d["key"] is not None:
+            if any(existing.get("key") == d["key"] for existing in self.docs):
+                from pymongo.errors import DuplicateKeyError
+                raise DuplicateKeyError("E11000 duplicate key error collection: system_config index: key")
 
         self.docs.append(d)
         res = type("InsertResult", (), {"inserted_id": d["_id"]})()
@@ -178,32 +302,13 @@ class MockCollection:
                 break
         if not matched:
             if upsert:
-                new_doc = copy.deepcopy(query)
-                if "$set" in update:
-                    new_doc.update(update["$set"])
+                new_doc = _seed_from_filter(query)
+                _apply_update(new_doc, update)
                 await self.insert_one(new_doc)
                 return type("UpdateResult", (), {"matched_count": 0, "modified_count": 1, "upserted_id": True})()
             return type("UpdateResult", (), {"matched_count": 0, "modified_count": 0, "upserted_id": None})()
 
-        if "$set" in update:
-            matched.update(copy.deepcopy(update["$set"]))
-        if "$setOnInsert" in update:
-            pass
-        if "$inc" in update:
-            for key, amount in update["$inc"].items():
-                matched[key] = matched.get(key, 0) + amount
-        if "$unset" in update:
-            for key in update["$unset"]:
-                matched.pop(key, None)
-        if "$addToSet" in update:
-            for k, val in update["$addToSet"].items():
-                lst = matched.setdefault(k, [])
-                if val not in lst:
-                    lst.append(copy.deepcopy(val))
-        if "$push" in update:
-            for k, val in update["$push"].items():
-                lst = matched.setdefault(k, [])
-                lst.append(copy.deepcopy(val))
+        _apply_update(matched, update)
         return type("UpdateResult", (), {"matched_count": 1, "modified_count": 1, "upserted_id": None})()
 
     async def find_one_and_update(self, filter, update, return_document=False, upsert=False, *args, **kwargs):
@@ -214,25 +319,14 @@ class MockCollection:
                 break
         if not matched:
             if upsert:
-                new_doc = copy.deepcopy(filter)
-                if "$set" in update:
-                    new_doc.update(update["$set"])
+                new_doc = _seed_from_filter(filter)
+                _apply_update(new_doc, update)
                 await self.insert_one(new_doc)
                 return copy.deepcopy(new_doc)
             return None
 
         old_doc = copy.deepcopy(matched)
-        if "$set" in update:
-            matched.update(copy.deepcopy(update["$set"]))
-        if "$addToSet" in update:
-            for k, val in update["$addToSet"].items():
-                lst = matched.setdefault(k, [])
-                if val not in lst:
-                    lst.append(copy.deepcopy(val))
-        if "$push" in update:
-            for k, val in update["$push"].items():
-                lst = matched.setdefault(k, [])
-                lst.append(copy.deepcopy(val))
+        _apply_update(matched, update)
         if return_document:
             return copy.deepcopy(matched)
         return old_doc

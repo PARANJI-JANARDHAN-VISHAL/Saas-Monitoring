@@ -84,13 +84,24 @@ async def lifespan(app: FastAPI):
     logger.info("API startup complete for environment '%s'", settings.APP_ENV)
     yield
     scheduler_stop.set()
-    for bg_task in (scheduler_task, graph_delta_task):
-        if bg_task is not None:
-            bg_task.cancel()
+    if graph_delta_task is not None:
+        try:
+            await asyncio.wait_for(graph_delta_task, timeout=10.0)
+        except asyncio.TimeoutError:
+            logger.warning("Graph delta collector did not finish within drain window; cancelling.")
+            graph_delta_task.cancel()
             try:
-                await bg_task
+                await graph_delta_task
             except asyncio.CancelledError:
                 pass
+        except asyncio.CancelledError:
+            pass
+    if scheduler_task is not None:
+        scheduler_task.cancel()
+        try:
+            await scheduler_task
+        except asyncio.CancelledError:
+            pass
     await close_mongo_connection()
     logger.info("API shutdown complete")
 

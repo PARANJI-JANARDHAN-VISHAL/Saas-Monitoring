@@ -14,6 +14,7 @@ from app.core.secret_envelope import SecretDecryptionError, decrypt_versioned_se
 from app.services.provider_identity import account_namespace
 
 STATE_STATUSES = {"not_configured", "idle", "running", "healthy", "degraded", "error"}
+RESYNC_STATUSES = {"none", "resync_required", "resync_completed"}
 MAX_RETRY_INCREMENT = 100
 
 
@@ -29,12 +30,21 @@ class CollectorStateUpdate(BaseModel):
     last_event_received: Optional[datetime] = None
     last_error_category: Optional[str] = Field(default=None, max_length=64)
     subscription_expires_at: Optional[datetime] = None
+    resync_status: Optional[str] = Field(default=None, max_length=32)
+    last_resync_at: Optional[datetime] = None
 
     @field_validator("status")
     @classmethod
     def validate_status(cls, value: Optional[str]) -> Optional[str]:
         if value is not None and value not in STATE_STATUSES:
             raise ValueError("unsupported collector status")
+        return value
+
+    @field_validator("resync_status")
+    @classmethod
+    def validate_resync_status(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and value not in RESYNC_STATUSES:
+            raise ValueError("unsupported resync status")
         return value
 
     @field_validator("last_error_category")
@@ -241,6 +251,19 @@ async def load_collector_state(
 
 async def get_cursor_checkpoint(db, provider: str, account_id: str, resource_scope: str = "default") -> Optional[str]:
     return await _get_secret(db, provider, account_id, "cursor_checkpoint_enc", resource_scope)
+
+
+async def get_cursor_checkpoint_by_key(db, config_key: str) -> Optional[str]:
+    """Decrypt and return the cursor checkpoint from an exact co-located state key."""
+    if db is None or not config_key:
+        return None
+    document = await db.system_config.find_one({"key": config_key})
+    if not isinstance(document, dict) or not document.get("cursor_checkpoint_enc"):
+        return None
+    try:
+        return decrypt_versioned_secret(document["cursor_checkpoint_enc"])
+    except SecretDecryptionError as exc:
+        raise CollectorStateDecryptionError("cursor_checkpoint_enc") from exc
 
 
 async def get_subscription_secret(db, provider: str, account_id: str, resource_scope: str = "default") -> Optional[str]:

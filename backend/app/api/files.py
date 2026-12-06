@@ -22,7 +22,7 @@ from app.models.file import FileModel
 from app.models.user import UserModel
 from app.models.event import ActionEnum, EventModel
 from app.services.google_drive import drive_service
-from app.services.graph_delta_sync import sync_drive_delta
+from app.services.graph_delta_sync import CollectorLeaseConflictError, sync_drive_delta
 from app.services.onedrive import onedrive_service
 from app.services.monitoring import log_event, persist_files
 from app.services.audit import record_audit
@@ -423,8 +423,28 @@ async def ingest_onedrive_delta_events(
             "risk_evaluated": result["risk_evaluated"],
             "deleted": result["deleted_files"],
             "delta_cursor_saved": result["delta_cursor_saved"],
+            "resynced": result.get("resynced", False),
             "analysis": analysis_summary,
         }
+    except CollectorLeaseConflictError as lerr:
+        status_code = 409 if lerr.reason == "held_by_other" else 503
+        safe_detail = (
+            "Microsoft Graph synchronization is already in progress for this target"
+            if lerr.reason == "held_by_other"
+            else "Microsoft Graph collector lease unavailable"
+        )
+        await record_audit(
+            db,
+            current_user.user_id,
+            current_user.role,
+            "onedrive.events.ingested",
+            "onedrive_drive",
+            onedrive_service.drive_id or None,
+            "conflict" if status_code == 409 else "failure",
+            reason=lerr.reason,
+            client_ip=request.client.host if request.client else None,
+        )
+        raise HTTPException(status_code=status_code, detail=safe_detail) from lerr
     except RuntimeError as rerr:
         await onedrive_service.sync_token_state_to_db(db)
         logger.warning("Microsoft Graph event ingestion failed: %s", rerr)

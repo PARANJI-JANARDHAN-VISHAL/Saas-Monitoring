@@ -16,6 +16,7 @@ from app.privacy.ocr import get_ocr_status
 from app.privacy.presidio_analyzer import get_privacy_engine_status
 from app.services.audit import record_audit, verify_audit_chain
 from app.services.google_drive import drive_service
+from app.services.graph_delta_sync import get_graph_collector_health
 from app.services.integration_health import get_google_drive_health, probe_google_drive
 from app.services.jira import get_jira_status, is_jira_configured, probe_jira_connection
 from app.services.onedrive import onedrive_service
@@ -71,6 +72,7 @@ async def system_health(current_user: UserModel = Depends(get_current_admin_user
     # console can never display AVAILABLE without a successful engine build.
     pii_status = await asyncio.to_thread(get_privacy_engine_status, True)
     google_drive_status = await get_google_drive_health(db)
+    graph_collector_status = await get_graph_collector_health(db)
 
     return {
         "version": APP_VERSION,
@@ -117,6 +119,7 @@ async def system_health(current_user: UserModel = Depends(get_current_admin_user
             "onedrive": onedrive_service.get_status(),
             "pinecone": vector_service.get_status(),
         },
+        "graph_collector": graph_collector_status,
         "runtime": {
             "python": platform.python_version(),
             "platform": platform.platform(),

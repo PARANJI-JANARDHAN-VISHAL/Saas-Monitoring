@@ -443,7 +443,13 @@ async def test_immutable_identity_rejects_email_upn_site_hostname_and_detects_re
             await sync_drive_delta(db, service=personal)
     mock_delta.assert_not_called()
     assert await db.events.count_documents({}) == 0
-    assert await db.system_config.count_documents({}) == 0
+    assert await db.system_config.count_documents({
+        "$or": [
+            {"delta_link": {"$exists": True}},
+            {"delta_link_enc": {"$exists": True}},
+            {"cursor_checkpoint_enc": {"$exists": True}},
+        ]
+    }) == 0
 
     # 3. Identity changing mid-sync during token refresh aborts cursor & event write
     svc_shift = _org_service("tenant-before", drive_id="drv-shift")
@@ -457,7 +463,13 @@ async def test_immutable_identity_rejects_email_upn_site_hostname_and_detects_re
         with pytest.raises(CursorRevisionConflictError):
             await sync_drive_delta(db, service=svc_shift)
     assert await db.events.count_documents({}) == 0
-    assert await db.system_config.count_documents({}) == 0
+    assert await db.system_config.count_documents({
+        "$or": [
+            {"delta_link": {"$exists": True}},
+            {"delta_link_enc": {"$exists": True}},
+            {"cursor_checkpoint_enc": {"$exists": True}},
+        ]
+    }) == 0
 
 
 @pytest.mark.asyncio
@@ -489,7 +501,13 @@ async def test_refresh_identity_mismatch_writes_no_events_or_cursor(db):
             await sync_drive_delta(db, service=service)
 
     assert await db.events.count_documents({}) == 0
-    assert await db.system_config.count_documents({}) == 0
+    assert await db.system_config.count_documents({
+        "$or": [
+            {"delta_link": {"$exists": True}},
+            {"delta_link_enc": {"$exists": True}},
+            {"cursor_checkpoint_enc": {"$exists": True}},
+        ]
+    }) == 0
     assert service._account_namespace is None
 
 

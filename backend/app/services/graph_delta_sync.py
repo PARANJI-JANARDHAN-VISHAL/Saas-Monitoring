@@ -27,6 +27,7 @@ import asyncio
 from datetime import datetime, timezone
 import hashlib
 import logging
+import random
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -37,6 +38,24 @@ from app.database.mongodb import get_database
 from app.metadata.vector import vector_service
 from app.models.event import ActionEnum, EventModel
 from app.services.audit import record_audit
+from app.services.cloud_collector_state import (
+    CollectorStateDecryptionError,
+    CollectorStateUpdate,
+    get_cursor_checkpoint_by_key,
+)
+from app.services.collector_lease import (
+    DEFAULT_LEASE_TTL_SECONDS,
+    LEASE_RECORD_TYPE,
+    LEASE_STATE_ACTIVE,
+    CollectorLease,
+    CollectorLeaseTarget,
+    acquire_lease,
+    commit_fenced_collector_state_for_namespace,
+    generate_worker_id,
+    inspect_lease,
+    release_lease,
+    renew_lease,
+)
 from app.services.monitoring import log_event, persist_files
 from app.services.onedrive import onedrive_service
 from app.services.providers import resolve_microsoft_provider
@@ -53,14 +72,18 @@ ALLOWED_DELTA_ACTIONS = {
 }
 
 _GENERIC_TENANTS = {"", "common", "consumers", "organizations"}
+DEFAULT_GRAPH_LEASE_TTL_SECONDS = DEFAULT_LEASE_TTL_SECONDS
 
 _sync_lock = asyncio.Lock()
+_process_worker_id = generate_worker_id("graph_collector")
 _scheduler_state: Dict[str, Any] = {
     "running": False,
     "last_cycle_at": None,
     "last_cycle_status": None,
     "last_error": None,
     "cycles_completed": 0,
+    "consecutive_failures": 0,
+    "drives_skipped_locked": 0,
 }
 
 
@@ -74,11 +97,58 @@ class CursorDecryptionError(RuntimeError):
 
 
 class CursorRevisionConflictError(RuntimeError):
-    """A newer worker checkpoint won the compare-and-set race."""
+    """A newer worker checkpoint won the compare-and-set or fencing race."""
 
 
 class MissingImmutableAccountIdentityError(RuntimeError):
     """Immutable Microsoft account identity (tenant_id or Graph user id) is unavailable."""
+
+
+class CollectorLeaseConflictError(RuntimeError):
+    """Distributed collector lease could not be acquired for this target."""
+
+    def __init__(self, reason: str, error_category: Optional[str] = None):
+        self.reason = reason
+        self.error_category = error_category
+        detail = (
+            "Microsoft Graph synchronization is already in progress for this target"
+            if reason == "held_by_other"
+            else f"Collector lease unavailable ({reason})"
+        )
+        super().__init__(detail)
+
+
+def _safe_error_category(exc: BaseException) -> str:
+    raw = type(exc).__name__
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", raw)[:64]
+    return cleaned or "CollectorError"
+
+
+async def _lease_renewal_loop(
+    db,
+    lease_holder: List[CollectorLease],
+    ttl_seconds: float,
+    stop_event: asyncio.Event,
+    lease_lost_event: asyncio.Event,
+) -> None:
+    interval = max(0.5, float(ttl_seconds) / 3.0)
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            return
+        except asyncio.TimeoutError:
+            pass
+        res = await renew_lease(db, lease_holder[0], ttl_seconds=ttl_seconds)
+        if res.renewed and res.lease is not None:
+            lease_holder[0] = res.lease
+        else:
+            logger.warning(
+                "Graph collector lease renewal failed (reason=%s, error=%s); marking lease lost.",
+                res.reason,
+                res.error_category,
+            )
+            lease_lost_event.set()
+            return
 
 
 def _sha256_hex(value: str) -> str:
@@ -594,18 +664,27 @@ async def sync_drive_delta(
     actor_role: str = "SERVICE",
     client_ip: Optional[str] = None,
     verified_legacy_owner_scope: Optional[str] = None,
+    worker_id: Optional[str] = None,
+    lease_ttl_seconds: float = DEFAULT_GRAPH_LEASE_TTL_SECONDS,
+    lease_now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Run one incremental Microsoft Graph delta sync for a single drive.
+    """Run one lease-coordinated, fenced Microsoft Graph delta sync for a single drive.
 
-    Fails closed when immutable Microsoft account identity (tenant_id or Graph
-    user id) is unavailable — never guesses a namespace or ingests events under
-    an unverified scope.
+    - Fails closed when immutable Microsoft account identity is unavailable.
+    - Acquires a distributed atomic lease per ``(microsoft_graph, account_scope, drive)``
+      target before calling Graph or mutating checkpoints.
+    - Renews the lease while work is in progress and releases only its own lease.
+    - Commits durable collector status and encrypted cursor checkpoints atomically
+      with the active lease generation only after event persistence succeeds.
+    - Preserves Phase 2C cursor migration, historical deduplication, and EventModel
+      compatibility (marking events as ``delta_metadata_state_change``, never
+      download or view audit proofs).
     """
     svc = service or onedrive_service
     if db is None:
         raise RuntimeError("Database not connected")
 
-    # 1. Resolve immutable account identity BEFORE cursor lookup or event ingestion
+    # 1. Resolve immutable account identity BEFORE lease acquisition, cursor lookup, or ingestion
     account_scope = _resolve_immutable_account_scope(svc)
     is_delegated = getattr(svc, "is_delegated_mode", lambda: False)()
     namespace_version = int(getattr(svc, "_account_namespace_version", 2) or 0)
@@ -630,230 +709,384 @@ async def sync_drive_delta(
         )
 
     resolved_drive = (drive_id or getattr(svc, "drive_id", "") or "").strip() or None
-    if resolved_drive:
-        delta_link, cursor_revision = await _load_delta_cursor_state(
-            db,
-            drive_id=resolved_drive,
-            account_id=account_scope,
-            service=svc,
-            verified_legacy_owner_scope=verified_legacy_owner_scope,
-        )
-    else:
-        delta_link, cursor_revision = None, 0
-
-    # Preserve single-arg signature compatibility for primary drive calls. If
-    # token refresh failed and revoked the in-memory session, persist revocation
-    # before propagating the error so stale credentials cannot rehydrate later.
-    try:
-        if drive_id:
-            changes, next_delta_link = await asyncio.to_thread(
-                svc.get_delta_events, delta_link, 500, drive_id
-            )
-        else:
-            changes, next_delta_link = await asyncio.to_thread(
-                svc.get_delta_events, delta_link
-            )
-    except Exception:
-        await svc.sync_token_state_to_db(db)
-        raise
-
-    await svc.sync_token_state_to_db(db)
-
-    # Re-verify immutable account scope after any token refresh during get_delta_events
-    refreshed_scope = _resolve_immutable_account_scope(svc)
-    if not refreshed_scope:
-        raise MissingImmutableAccountIdentityError(
-            "Immutable Microsoft account identity became unavailable after token refresh"
-        )
-    if refreshed_scope != account_scope:
-        logger.warning("Microsoft Graph account identity changed during sync; aborting cursor/event write.")
-        raise CursorRevisionConflictError("Microsoft Graph account identity changed during synchronization")
-
-    resolved_drive = (
-        drive_id
-        or getattr(svc, "drive_id", "")
-        or next((c.get("file_record", {}).get("drive_id") for c in changes if c.get("file_record", {}).get("drive_id")), "")
-        or ""
-    ).strip() or None
-
-    active_records = [c["file_record"] for c in changes if not c.get("deleted")]
-    deleted_ids = [c["file_id"] for c in changes if c.get("deleted")]
-
-    if active_records:
-        await persist_files(active_records)
-        vector_items = [
-            (rec["id"], {**rec, "mime_type": rec.get("mimeType") or ""})
-            for rec in active_records
-            if rec.get("id")
-        ]
-        if vector_items:
-            await asyncio.to_thread(vector_service.index_files_batch, vector_items)
-
-    for del_id in deleted_ids:
-        await db.files.update_one(
-            {"file_id": del_id, "source": "onedrive"},
-            {"$set": {"available": False}},
-        )
-        await asyncio.to_thread(vector_service.delete_file, del_id)
-
-    from app.services.risk_pipeline import evaluate_persisted_endpoint_event
-
-    ingested_events = 0
-    duplicates = 0
-    risk_evaluated = 0
-    org_tenant_id = (
-        None
-        if getattr(svc, "is_delegated_mode", lambda: False)()
-        else (str(getattr(svc, "tenant_id", "") or "").strip() or None)
+    resource_scope = resolved_drive or "default"
+    lease_target = CollectorLeaseTarget(
+        provider="microsoft_graph",
+        account_namespace=account_scope,
+        resource_scope=resource_scope,
     )
+    owner_id = worker_id or _process_worker_id
 
-    for change in changes:
-        rec = change["file_record"]
-        raw_action = str(change.get("action") or "MODIFY").upper()
-        try:
-            action_enum = ActionEnum(raw_action)
-        except ValueError:
-            action_enum = ActionEnum.MODIFY
-        if action_enum not in ALLOWED_DELTA_ACTIONS:
-            action_enum = ActionEnum.MODIFY
-
-        actor_email = (change.get("actor_email") or "").strip().lower()
-        resolved_user_id: Optional[str] = None
-        identity_verified = False
-        identity_status = "UNVERIFIED"
-        identity_reason = "missing_graph_actor"
-
-        # Strict identity rule: only bind user_id when actor_email explicitly
-        # matches a registered user in db.users. Never fabricate an actor.
-        if actor_email:
-            identity_reason = "unmapped_graph_actor"
-            user_doc = await db.users.find_one({"email": actor_email})
-            if user_doc and user_doc.get("user_id"):
-                resolved_user_id = str(user_doc["user_id"])
-                identity_verified = True
-                identity_status = "VERIFIED"
-                identity_reason = "verified_graph_delta_actor"
-
-        resolved_provider = resolve_microsoft_provider(
-            site_id=rec.get("site_id") or site_id,
-            web_url=rec.get("webUrl"),
-        )
-
-        ts = change.get("timestamp") or datetime.now(timezone.utc)
-        if isinstance(ts, datetime) and ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
-
-        item_drive_id = (rec.get("drive_id") or resolved_drive or "").strip() or None
-        legacy_ev_id = _legacy_graph_event_id(change["provider_file_id"], action_enum, ts)
-        if await _is_historical_same_account_duplicate(
-            db,
-            legacy_event_id=legacy_ev_id,
-            account_scope=account_scope,
-            resolved_drive=item_drive_id,
-            tenant_id=rec.get("tenant_id") or org_tenant_id,
-        ):
-            duplicates += 1
-            continue
-
-        event_id = build_graph_event_id(
-            account_scope=account_scope,
-            provider_file_id=change["provider_file_id"],
-            action=action_enum,
-            timestamp=ts,
-            drive_id=item_drive_id,
-        )
-        metadata: Dict[str, Any] = {
-            "account_namespace": account_scope,
-            "tenant_id": rec.get("tenant_id"),
-            "site_id": rec.get("site_id") or site_id,
-            "drive_id": item_drive_id,
-            "container_id": rec.get("container_id"),
-            "parent_id": rec.get("parent_id"),
-            "parent_path": rec.get("parent_path"),
-            "shared": bool(change.get("shared")),
-            "deleted": bool(change.get("deleted")),
-            "identity_verified": identity_verified,
-            "identity_status": identity_status,
-            "identity_reason": identity_reason,
-        }
-        metadata = {k: v for k, v in metadata.items() if v is not None}
-
-        event = EventModel(
-            event_id=event_id,
-            event_type=f"{resolved_provider}.delta_{action_enum.value.lower()}",
-            user_id=resolved_user_id,
-            source="provider_api",
-            saas_app=resolved_provider,
-            action=action_enum,
-            resource_id=change["file_id"],
-            resource_name=str(rec.get("name") or "")[:256] or None,
-            timestamp=ts,
-            metadata=metadata,
-        )
-        inserted = await log_event(event)
-        if inserted:
-            ingested_events += 1
-            if resolved_user_id:
-                ev_doc = await db.events.find_one({"event_id": event_id})
-                if ev_doc:
-                    await evaluate_persisted_endpoint_event(db, ev_doc)
-                    risk_evaluated += 1
-        else:
-            duplicates += 1
-
-    if next_delta_link:
-        if not resolved_drive:
-            raise ValueError("stable Graph drive identifier is required to persist cursor")
-        saved = await save_delta_cursor(
-            db,
-            next_delta_link,
-            drive_id=resolved_drive,
-            changes_count=len(changes),
-            events_ingested=ingested_events,
-            account_id=account_scope,
-            service=svc,
-            expected_revision=cursor_revision,
-        )
-        if not saved:
-            raise CursorRevisionConflictError("newer Graph cursor checkpoint already exists")
-
-    await record_audit(
+    # 2. Acquire distributed atomic lease for this exact target
+    acq = await acquire_lease(
         db,
-        triggered_by,
-        actor_role,
-        "onedrive.events.ingested",
-        "onedrive_drive",
-        resolved_drive,
-        "success",
-        metadata={
-            "changes_count": len(changes),
+        lease_target,
+        owner_id,
+        ttl_seconds=lease_ttl_seconds,
+        now=lease_now,
+    )
+    if not acq.acquired or acq.lease is None:
+        raise CollectorLeaseConflictError(acq.reason, acq.error_category)
+
+    lease_holder: List[CollectorLease] = [acq.lease]
+    renewal_stop = asyncio.Event()
+    lease_lost = asyncio.Event()
+    renewal_task: Optional[asyncio.Task] = None
+    if lease_now is None:
+        renewal_task = asyncio.create_task(
+            _lease_renewal_loop(db, lease_holder, lease_ttl_seconds, renewal_stop, lease_lost)
+        )
+
+    attempt_ts = lease_now or datetime.now(timezone.utc)
+    if attempt_ts.tzinfo is None:
+        attempt_ts = attempt_ts.replace(tzinfo=timezone.utc)
+
+    state_meta = await inspect_lease(db, lease_target)
+    state_revision = int((state_meta or {}).get("revision") or 0)
+
+    try:
+        # Record collection attempt atomically under the active lease
+        attempt_res = await commit_fenced_collector_state_for_namespace(
+            db,
+            lease_holder[0],
+            CollectorStateUpdate(
+                status="running",
+                last_attempted_collection=attempt_ts,
+            ),
+            expected_revision=state_revision,
+            now=lease_now,
+        )
+        if not attempt_res.committed or attempt_res.revision is None:
+            raise CursorRevisionConflictError(
+                f"collector lease lost before sync attempt ({attempt_res.reason})"
+            )
+        state_revision = attempt_res.revision
+
+        # 3. Load cursor: prefer co-located fenced checkpoint; fall back to Phase 2C cursor/migration
+        try:
+            fenced_cursor = await get_cursor_checkpoint_by_key(db, lease_holder[0].key)
+        except CollectorStateDecryptionError as exc:
+            raise CursorDecryptionError("stored Graph cursor could not be authenticated") from exc
+
+        cursor_revision = 0
+        if fenced_cursor is not None:
+            delta_link: Optional[str] = fenced_cursor
+            if resolved_drive:
+                v2_doc = await db.system_config.find_one(
+                    {"key": _cursor_config_key(resolved_drive, account_scope, svc)}
+                )
+                cursor_revision = int((v2_doc or {}).get("revision") or 0)
+        elif resolved_drive:
+            delta_link, cursor_revision = await _load_delta_cursor_state(
+                db,
+                drive_id=resolved_drive,
+                account_id=account_scope,
+                service=svc,
+                verified_legacy_owner_scope=verified_legacy_owner_scope,
+            )
+        else:
+            delta_link, cursor_revision = None, 0
+
+        # Preserve single-arg signature compatibility for primary drive calls. If
+        # token refresh failed and revoked the in-memory session, persist revocation
+        # before propagating the error so stale credentials cannot rehydrate later.
+        if hasattr(svc, "_last_delta_resynced"):
+            svc._last_delta_resynced = False
+        try:
+            if drive_id:
+                changes, next_delta_link = await asyncio.to_thread(
+                    svc.get_delta_events, delta_link, 500, drive_id
+                )
+            else:
+                changes, next_delta_link = await asyncio.to_thread(
+                    svc.get_delta_events, delta_link
+                )
+        except Exception:
+            await svc.sync_token_state_to_db(db)
+            raise
+
+        await svc.sync_token_state_to_db(db)
+        resynced = bool(getattr(svc, "_last_delta_resynced", False))
+
+        # Re-verify immutable account scope after any token refresh during get_delta_events
+        refreshed_scope = _resolve_immutable_account_scope(svc)
+        if not refreshed_scope:
+            raise MissingImmutableAccountIdentityError(
+                "Immutable Microsoft account identity became unavailable after token refresh"
+            )
+        if refreshed_scope != account_scope:
+            logger.warning("Microsoft Graph account identity changed during sync; aborting cursor/event write.")
+            raise CursorRevisionConflictError("Microsoft Graph account identity changed during synchronization")
+
+        resolved_drive = (
+            drive_id
+            or getattr(svc, "drive_id", "")
+            or next((c.get("file_record", {}).get("drive_id") for c in changes if c.get("file_record", {}).get("drive_id")), "")
+            or ""
+        ).strip() or None
+
+        active_records = [c["file_record"] for c in changes if not c.get("deleted")]
+        deleted_ids = [c["file_id"] for c in changes if c.get("deleted")]
+
+        if active_records:
+            await persist_files(active_records)
+            vector_items = [
+                (rec["id"], {**rec, "mime_type": rec.get("mimeType") or ""})
+                for rec in active_records
+                if rec.get("id")
+            ]
+            if vector_items:
+                await asyncio.to_thread(vector_service.index_files_batch, vector_items)
+
+        for del_id in deleted_ids:
+            await db.files.update_one(
+                {"file_id": del_id, "source": "onedrive"},
+                {"$set": {"available": False}},
+            )
+            await asyncio.to_thread(vector_service.delete_file, del_id)
+
+        from app.services.risk_pipeline import evaluate_persisted_endpoint_event
+
+        ingested_events = 0
+        duplicates = 0
+        risk_evaluated = 0
+        latest_event_occurred: Optional[datetime] = None
+        org_tenant_id = (
+            None
+            if getattr(svc, "is_delegated_mode", lambda: False)()
+            else (str(getattr(svc, "tenant_id", "") or "").strip() or None)
+        )
+
+        for change in changes:
+            rec = change["file_record"]
+            raw_action = str(change.get("action") or "MODIFY").upper()
+            try:
+                action_enum = ActionEnum(raw_action)
+            except ValueError:
+                action_enum = ActionEnum.MODIFY
+            if action_enum not in ALLOWED_DELTA_ACTIONS:
+                action_enum = ActionEnum.MODIFY
+
+            actor_email = (change.get("actor_email") or "").strip().lower()
+            resolved_user_id: Optional[str] = None
+            identity_verified = False
+            identity_status = "UNVERIFIED"
+            identity_reason = "missing_graph_actor"
+
+            # Strict identity rule: only bind user_id when actor_email explicitly
+            # matches a registered user in db.users. Never fabricate an actor.
+            if actor_email:
+                identity_reason = "unmapped_graph_actor"
+                user_doc = await db.users.find_one({"email": actor_email})
+                if user_doc and user_doc.get("user_id"):
+                    resolved_user_id = str(user_doc["user_id"])
+                    identity_verified = True
+                    identity_status = "VERIFIED"
+                    identity_reason = "verified_graph_delta_actor"
+
+            resolved_provider = resolve_microsoft_provider(
+                site_id=rec.get("site_id") or site_id,
+                web_url=rec.get("webUrl"),
+            )
+
+            ts = change.get("timestamp") or datetime.now(timezone.utc)
+            if isinstance(ts, datetime) and ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if isinstance(ts, datetime) and (latest_event_occurred is None or ts > latest_event_occurred):
+                latest_event_occurred = ts
+
+            item_drive_id = (rec.get("drive_id") or resolved_drive or "").strip() or None
+            legacy_ev_id = _legacy_graph_event_id(change["provider_file_id"], action_enum, ts)
+            if await _is_historical_same_account_duplicate(
+                db,
+                legacy_event_id=legacy_ev_id,
+                account_scope=account_scope,
+                resolved_drive=item_drive_id,
+                tenant_id=rec.get("tenant_id") or org_tenant_id,
+            ):
+                duplicates += 1
+                continue
+
+            event_id = build_graph_event_id(
+                account_scope=account_scope,
+                provider_file_id=change["provider_file_id"],
+                action=action_enum,
+                timestamp=ts,
+                drive_id=item_drive_id,
+            )
+            metadata: Dict[str, Any] = {
+                "account_namespace": account_scope,
+                "tenant_id": rec.get("tenant_id"),
+                "site_id": rec.get("site_id") or site_id,
+                "drive_id": item_drive_id,
+                "container_id": rec.get("container_id"),
+                "parent_id": rec.get("parent_id"),
+                "parent_path": rec.get("parent_path"),
+                "shared": bool(change.get("shared")),
+                "deleted": bool(change.get("deleted")),
+                "identity_verified": identity_verified,
+                "identity_status": identity_status,
+                "identity_reason": identity_reason,
+                "event_origin": "delta_metadata_state_change",
+                "collection_method": "delta_polling",
+            }
+            metadata = {k: v for k, v in metadata.items() if v is not None}
+
+            event = EventModel(
+                event_id=event_id,
+                event_type=f"{resolved_provider}.delta_{action_enum.value.lower()}",
+                user_id=resolved_user_id,
+                source="provider_api",
+                saas_app=resolved_provider,
+                action=action_enum,
+                resource_id=change["file_id"],
+                resource_name=str(rec.get("name") or "")[:256] or None,
+                timestamp=ts,
+                metadata=metadata,
+            )
+            inserted = await log_event(event)
+            if inserted:
+                ingested_events += 1
+                if resolved_user_id:
+                    ev_doc = await db.events.find_one({"event_id": event_id})
+                    if ev_doc:
+                        await evaluate_persisted_endpoint_event(db, ev_doc)
+                        risk_evaluated += 1
+            else:
+                duplicates += 1
+
+        if lease_lost.is_set():
+            raise CursorRevisionConflictError("collector lease expired during synchronization")
+
+        finish_ts = lease_now or datetime.now(timezone.utc)
+        if finish_ts.tzinfo is None:
+            finish_ts = finish_ts.replace(tzinfo=timezone.utc)
+
+        if next_delta_link and not resolved_drive:
+            raise ValueError("stable Graph drive identifier is required to persist cursor")
+
+        # 4. Atomically commit encrypted checkpoint + durable state under the active lease
+        commit_update = CollectorStateUpdate(
+            status="healthy",
+            last_attempted_collection=attempt_ts,
+            last_successful_collection=finish_ts,
+            last_event_occurred=latest_event_occurred,
+            last_event_received=finish_ts if latest_event_occurred is not None else None,
+            last_error_category=None,
+            resync_status="resync_completed" if resynced else "none",
+            last_resync_at=finish_ts if resynced else None,
+        )
+        commit_res = await commit_fenced_collector_state_for_namespace(
+            db,
+            lease_holder[0],
+            commit_update,
+            expected_revision=state_revision,
+            cursor_checkpoint=next_delta_link or None,
+            reset_retry_count=True,
+            now=lease_now,
+        )
+        if not commit_res.committed or commit_res.revision is None:
+            raise CursorRevisionConflictError(
+                f"fenced checkpoint commit rejected ({commit_res.reason})"
+            )
+        state_revision = commit_res.revision
+
+        # Mirror to Phase 2C scoped cursor key for backward compatibility after fenced commit
+        if next_delta_link and resolved_drive:
+            saved = await save_delta_cursor(
+                db,
+                next_delta_link,
+                drive_id=resolved_drive,
+                changes_count=len(changes),
+                events_ingested=ingested_events,
+                account_id=account_scope,
+                service=svc,
+                expected_revision=cursor_revision,
+            )
+            if not saved:
+                raise CursorRevisionConflictError("newer Graph cursor checkpoint already exists")
+
+        await record_audit(
+            db,
+            triggered_by,
+            actor_role,
+            "onedrive.events.ingested",
+            "onedrive_drive",
+            resolved_drive,
+            "success",
+            metadata={
+                "changes_count": len(changes),
+                "events_ingested": ingested_events,
+                "duplicates": duplicates,
+                "risk_evaluated": risk_evaluated,
+                "resynced": resynced,
+                "fencing_token": lease_holder[0].fencing_token,
+            },
+            client_ip=client_ip,
+        )
+
+        return {
+            "changes": len(changes),
             "events_ingested": ingested_events,
             "duplicates": duplicates,
+            "deleted_files": len(deleted_ids),
             "risk_evaluated": risk_evaluated,
-        },
-        client_ip=client_ip,
-    )
-
-    return {
-        "changes": len(changes),
-        "events_ingested": ingested_events,
-        "duplicates": duplicates,
-        "deleted_files": len(deleted_ids),
-        "risk_evaluated": risk_evaluated,
-        "delta_cursor_saved": bool(next_delta_link),
-        "active_file_ids": [r["id"] for r in active_records if r.get("id")],
-    }
+            "delta_cursor_saved": bool(next_delta_link),
+            "resynced": resynced,
+            "fencing_token": lease_holder[0].fencing_token,
+            "active_file_ids": [r["id"] for r in active_records if r.get("id")],
+        }
+    except asyncio.CancelledError:
+        logger.info("Graph delta sync cancelled for target; checkpoint was not advanced.")
+        raise
+    except Exception as exc:
+        if not lease_lost.is_set() and not isinstance(exc, (CursorRevisionConflictError, CollectorLeaseConflictError)):
+            err_cat = _safe_error_category(exc)
+            err_str = str(exc).lower()
+            is_resync_err = "410" in err_str or "resync" in err_str
+            try:
+                await commit_fenced_collector_state_for_namespace(
+                    db,
+                    lease_holder[0],
+                    CollectorStateUpdate(
+                        status="error",
+                        last_attempted_collection=attempt_ts,
+                        last_error_category=err_cat,
+                        resync_status="resync_required" if is_resync_err else None,
+                    ),
+                    expected_revision=state_revision,
+                    retry_increment=1,
+                    now=lease_now,
+                )
+            except Exception:
+                logger.warning("Failed to record durable failure state for Graph collector: %s", err_cat)
+        raise
+    finally:
+        renewal_stop.set()
+        if renewal_task is not None:
+            renewal_task.cancel()
+            try:
+                await renewal_task
+            except asyncio.CancelledError:
+                pass
+        await release_lease(db, lease_holder[0], now=lease_now)
 
 
 async def run_graph_delta_sync_cycle(
     db=None,
     *,
     service=None,
+    worker_id: Optional[str] = None,
+    stop_event: Optional[asyncio.Event] = None,
+    lease_ttl_seconds: float = DEFAULT_GRAPH_LEASE_TTL_SECONDS,
 ) -> Dict[str, Any]:
-    """Execute one non-overlapping delta sync cycle across configured OneDrive & SharePoint drives."""
+    """Execute one non-overlapping, lease-coordinated delta sync cycle across configured drives."""
     svc = service or onedrive_service
     if _sync_lock.locked():
         return {"status": "skipped_in_progress", "drives_synced": 0}
+
+    if stop_event is not None and stop_event.is_set():
+        return {"status": "skipped_shutting_down", "drives_synced": 0}
 
     if not svc.is_configured():
         return {"status": "skipped_not_configured", "drives_synced": 0}
@@ -862,32 +1095,47 @@ async def run_graph_delta_sync_cycle(
     if target_db is None:
         return {"status": "skipped_no_database", "drives_synced": 0}
 
+    cycle_worker_id = worker_id or _process_worker_id
+
     async with _sync_lock:
         drives_synced = 0
+        drives_skipped_locked = 0
         total_changes = 0
         total_ingested = 0
         errors: List[str] = []
 
         # 1. Primary configured drive (delegated personal OneDrive or configured drive_id)
         primary_drive_id = svc.drive_id or None
-        try:
-            res = await sync_drive_delta(
-                target_db,
-                drive_id=None,
-                site_id=None,
-                service=svc,
-            )
-            drives_synced += 1
-            total_changes += res["changes"]
-            total_ingested += res["events_ingested"]
-        except Exception as exc:
-            err_name = type(exc).__name__
-            errors.append(f"primary:{err_name}")
-            logger.warning("Scheduled Graph delta sync failed for primary drive: %s", err_name)
+        if stop_event is None or not stop_event.is_set():
+            try:
+                res = await sync_drive_delta(
+                    target_db,
+                    drive_id=None,
+                    site_id=None,
+                    service=svc,
+                    worker_id=cycle_worker_id,
+                    lease_ttl_seconds=lease_ttl_seconds,
+                )
+                drives_synced += 1
+                total_changes += res["changes"]
+                total_ingested += res["events_ingested"]
+            except CollectorLeaseConflictError as exc:
+                if exc.reason == "held_by_other":
+                    drives_skipped_locked += 1
+                    logger.info("Scheduled Graph delta sync skipped primary drive: lease held by another worker")
+                else:
+                    errors.append(f"primary:lease_{exc.reason}")
+                    logger.warning("Scheduled Graph delta sync lease error for primary drive: %s", exc.reason)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                err_name = type(exc).__name__
+                errors.append(f"primary:{err_name}")
+                logger.warning("Scheduled Graph delta sync failed for primary drive: %s", err_name)
 
         # 2. Optional SharePoint site drives (only when ONEDRIVE_SITE_ID is configured;
         # gracefully skipped if account lacks SharePoint site permissions)
-        if getattr(svc, "site_id", ""):
+        if getattr(svc, "site_id", "") and (stop_event is None or not stop_event.is_set()):
             try:
                 site_drives = await asyncio.to_thread(svc.list_site_drives)
             except Exception as exc:
@@ -897,6 +1145,8 @@ async def run_graph_delta_sync_cycle(
                 site_drives = []
 
             for entry in site_drives:
+                if stop_event is not None and stop_event.is_set():
+                    break
                 sp_drive_id = entry.get("drive_id")
                 if not sp_drive_id or sp_drive_id == primary_drive_id:
                     continue
@@ -906,10 +1156,21 @@ async def run_graph_delta_sync_cycle(
                         drive_id=sp_drive_id,
                         site_id=entry.get("site_id") or svc.site_id,
                         service=svc,
+                        worker_id=cycle_worker_id,
+                        lease_ttl_seconds=lease_ttl_seconds,
                     )
                     drives_synced += 1
                     total_changes += res["changes"]
                     total_ingested += res["events_ingested"]
+                except CollectorLeaseConflictError as exc:
+                    if exc.reason == "held_by_other":
+                        drives_skipped_locked += 1
+                        logger.info("Scheduled Graph delta sync skipped SharePoint drive: lease held by another worker")
+                    else:
+                        errors.append(f"drive:lease_{exc.reason}")
+                        logger.warning("Scheduled Graph delta sync lease error for SharePoint drive: %s", exc.reason)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
                     err_name = type(exc).__name__
                     errors.append(f"drive:{err_name}")
@@ -918,20 +1179,36 @@ async def run_graph_delta_sync_cycle(
         now = datetime.now(timezone.utc)
         _scheduler_state["last_cycle_at"] = now
         _scheduler_state["cycles_completed"] = int(_scheduler_state.get("cycles_completed", 0)) + 1
+        _scheduler_state["drives_skipped_locked"] = drives_skipped_locked
         if errors and drives_synced == 0:
             _scheduler_state["last_cycle_status"] = "error"
             _scheduler_state["last_error"] = "; ".join(errors[:3])
+            _scheduler_state["consecutive_failures"] = int(_scheduler_state.get("consecutive_failures", 0)) + 1
+        elif drives_synced == 0 and drives_skipped_locked > 0 and not errors:
+            _scheduler_state["last_cycle_status"] = "skipped_locked"
+            _scheduler_state["last_error"] = None
         else:
             _scheduler_state["last_cycle_status"] = "ok" if not errors else "partial"
             _scheduler_state["last_error"] = "; ".join(errors[:3]) if errors else None
+            _scheduler_state["consecutive_failures"] = 0
 
         return {
             "status": _scheduler_state["last_cycle_status"],
             "drives_synced": drives_synced,
+            "drives_skipped_locked": drives_skipped_locked,
             "changes": total_changes,
             "events_ingested": total_ingested,
             "errors": errors,
         }
+
+
+def _compute_cycle_wait_seconds(interval_seconds: int, consecutive_failures: int) -> float:
+    base_interval = float(max(30, int(interval_seconds)))
+    if consecutive_failures <= 0:
+        return base_interval
+    backoff = min(base_interval, 5.0 * (2 ** min(consecutive_failures - 1, 5)))
+    jittered = backoff * random.uniform(0.85, 1.15)
+    return min(base_interval, max(1.0, jittered))
 
 
 async def periodic_graph_delta_scheduler(
@@ -939,30 +1216,98 @@ async def periodic_graph_delta_scheduler(
     stop_event: Optional[asyncio.Event] = None,
     service=None,
     db=None,
+    worker_id: Optional[str] = None,
+    lease_ttl_seconds: float = DEFAULT_GRAPH_LEASE_TTL_SECONDS,
 ) -> None:
     """Gracefully run Microsoft Graph delta sync on a fixed interval until stop_event is set."""
     wait_seconds = max(30, int(interval_seconds))
+    sched_worker_id = worker_id or generate_worker_id("graph_collector")
     _scheduler_state["running"] = True
     logger.info("Microsoft Graph delta scheduler started (interval=%ds)", wait_seconds)
     try:
         while True:
             if stop_event is not None and stop_event.is_set():
                 break
+            cycle_status = "ok"
             try:
-                await run_graph_delta_sync_cycle(db=db, service=service)
+                summary = await run_graph_delta_sync_cycle(
+                    db=db,
+                    service=service,
+                    worker_id=sched_worker_id,
+                    stop_event=stop_event,
+                    lease_ttl_seconds=lease_ttl_seconds,
+                )
+                cycle_status = str(summary.get("status") or "ok")
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
+                cycle_status = "error"
+                _scheduler_state["consecutive_failures"] = int(_scheduler_state.get("consecutive_failures", 0)) + 1
                 logger.warning("Microsoft Graph delta scheduler cycle error: %s", type(exc).__name__)
+
+            sleep_for = (
+                _compute_cycle_wait_seconds(wait_seconds, int(_scheduler_state.get("consecutive_failures", 0)))
+                if cycle_status == "error"
+                else float(wait_seconds)
+            )
             if stop_event is not None:
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=wait_seconds)
+                    await asyncio.wait_for(stop_event.wait(), timeout=sleep_for)
                     break
                 except asyncio.TimeoutError:
                     continue
             else:
-                await asyncio.sleep(wait_seconds)
+                await asyncio.sleep(sleep_for)
     except asyncio.CancelledError:
         logger.info("Microsoft Graph delta scheduler cancelled")
         raise
     finally:
         _scheduler_state["running"] = False
         logger.info("Microsoft Graph delta scheduler stopped")
+
+
+async def get_graph_collector_health(db) -> Dict[str, Any]:
+    """Return strictly non-secret durable health for Microsoft Graph collector targets."""
+    scheduler = get_graph_delta_scheduler_status()
+    targets: List[Dict[str, Any]] = []
+    if db is not None:
+        now = datetime.now(timezone.utc)
+        try:
+            cursor = db.system_config.find(
+                {"record_type": LEASE_RECORD_TYPE, "provider": "microsoft_graph"}
+            )
+            docs = await cursor.to_list(length=100)
+            for doc in docs:
+                if not isinstance(doc, dict):
+                    continue
+                raw_state = doc.get("state") or "unknown"
+                expires_at = doc.get("expires_at")
+                if raw_state == LEASE_STATE_ACTIVE and isinstance(expires_at, datetime):
+                    exp_utc = expires_at.replace(tzinfo=timezone.utc) if expires_at.tzinfo is None else expires_at.astimezone(timezone.utc)
+                    lease_state = "expired" if exp_utc <= now else "active"
+                else:
+                    lease_state = raw_state
+                key = str(doc.get("key") or "")
+                targets.append({
+                    "target_id": key[:28] if key else "unknown",
+                    "status": doc.get("status") or "idle",
+                    "lease_state": lease_state,
+                    "fencing_token": doc.get("fencing_token"),
+                    "revision": int(doc.get("revision") or 0),
+                    "retry_count": int(doc.get("retry_count") or 0),
+                    "collection_lag_seconds": doc.get("collection_lag_seconds"),
+                    "resync_status": doc.get("resync_status") or "none",
+                    "last_resync_at": doc.get("last_resync_at"),
+                    "last_attempted_collection": doc.get("last_attempted_collection"),
+                    "last_successful_collection": doc.get("last_successful_collection"),
+                    "last_event_occurred": doc.get("last_event_occurred"),
+                    "last_event_received": doc.get("last_event_received"),
+                    "last_error_category": doc.get("last_error_category"),
+                    "cursor_checkpoint_reference": doc.get("cursor_checkpoint_reference"),
+                })
+        except Exception as exc:
+            logger.warning("Could not read durable Graph collector health: %s", type(exc).__name__)
+    return {
+        "scheduler": scheduler,
+        "targets": targets,
+    }

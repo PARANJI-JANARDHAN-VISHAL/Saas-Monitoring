@@ -647,15 +647,28 @@ async def _classify_commit_failure(
     return "stale_lease"
 
 
-def _commit_update(payload: Dict[str, Any], retry_increment: int, now: Optional[datetime]) -> Any:
+def _commit_update(
+    payload: Dict[str, Any],
+    retry_increment: int,
+    now: Optional[datetime],
+    *,
+    reset_retry_count: bool = False,
+) -> Any:
+    if reset_retry_count and retry_increment:
+        raise ValueError("cannot both increment and reset retry_count")
     if now is not None:
-        update: Dict[str, Any] = {"$set": {**payload, "updated_at": _utc(now)}}
+        set_fields: Dict[str, Any] = {**payload, "updated_at": _utc(now)}
+        if reset_retry_count:
+            set_fields["retry_count"] = 0
+        update: Dict[str, Any] = {"$set": set_fields}
         if retry_increment:
             update["$inc"] = {"retry_count": retry_increment}
         return update
     fields = {key: {"$literal": value} for key, value in payload.items()}
     fields["updated_at"] = "$$NOW"
-    if retry_increment:
+    if reset_retry_count:
+        fields["retry_count"] = {"$literal": 0}
+    elif retry_increment:
         fields["retry_count"] = {"$add": [{"$ifNull": ["$retry_count", 0]}, retry_increment]}
     return [{"$set": fields}]
 
@@ -666,24 +679,24 @@ def _commit_filter(lease: CollectorLease, expected_revision: int, now: Optional[
     return filt
 
 
-async def commit_fenced_collector_state(
+async def commit_fenced_collector_state_for_namespace(
     db,
     lease: CollectorLease,
-    account_id: str,
     update: CollectorStateUpdate,
     *,
     expected_revision: int,
     cursor_checkpoint: Optional[str] = None,
     subscription_secret: Optional[str] = None,
     retry_increment: int = 0,
+    reset_retry_count: bool = False,
     now: Optional[datetime] = None,
     operation_timeout_seconds: Optional[float] = DEFAULT_OPERATION_TIMEOUT_SECONDS,
 ) -> FencedCommitResult:
+    """Atomically commit collector state using the lease's verified opaque namespace."""
     if isinstance(expected_revision, bool) or not _nonnegative_integer(expected_revision):
         raise ValueError("expected_revision must be a non-negative integer")
-    expected_ns = make_account_namespace(lease.target.provider, account_id)
-    if expected_ns != lease.target.account_namespace:
-        raise ValueError("lease target account_namespace does not match state account_id")
+    if reset_retry_count and retry_increment:
+        raise ValueError("cannot both increment and reset retry_count")
     if db is None:
         return FencedCommitResult(False, lease.fencing_token, reason="backend_error", error_category="DatabaseNotConnected")
 
@@ -704,7 +717,7 @@ async def commit_fenced_collector_state(
         result = await _await_with_timeout(
             db.system_config.update_one(
                 _commit_filter(lease, expected_revision, now),
-                _commit_update(payload, retry_increment, now),
+                _commit_update(payload, retry_increment, now, reset_retry_count=reset_retry_count),
             ),
             operation_timeout_seconds,
         )
@@ -718,6 +731,39 @@ async def commit_fenced_collector_state(
     except (TypeError, ValueError, KeyError) as exc:
         logger.warning("Fenced collector state rejected invalid state: %s", type(exc).__name__)
         return FencedCommitResult(False, lease.fencing_token, reason="invalid_state", error_category=type(exc).__name__)
+
+
+async def commit_fenced_collector_state(
+    db,
+    lease: CollectorLease,
+    account_id: str,
+    update: CollectorStateUpdate,
+    *,
+    expected_revision: int,
+    cursor_checkpoint: Optional[str] = None,
+    subscription_secret: Optional[str] = None,
+    retry_increment: int = 0,
+    reset_retry_count: bool = False,
+    now: Optional[datetime] = None,
+    operation_timeout_seconds: Optional[float] = DEFAULT_OPERATION_TIMEOUT_SECONDS,
+) -> FencedCommitResult:
+    if isinstance(expected_revision, bool) or not _nonnegative_integer(expected_revision):
+        raise ValueError("expected_revision must be a non-negative integer")
+    expected_ns = make_account_namespace(lease.target.provider, account_id)
+    if expected_ns != lease.target.account_namespace:
+        raise ValueError("lease target account_namespace does not match state account_id")
+    return await commit_fenced_collector_state_for_namespace(
+        db,
+        lease,
+        update,
+        expected_revision=expected_revision,
+        cursor_checkpoint=cursor_checkpoint,
+        subscription_secret=subscription_secret,
+        retry_increment=retry_increment,
+        reset_retry_count=reset_retry_count,
+        now=now,
+        operation_timeout_seconds=operation_timeout_seconds,
+    )
 
 
 async def commit_fenced_document(
