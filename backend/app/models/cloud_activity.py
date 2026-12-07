@@ -13,18 +13,47 @@ from app.models.event import ActionEnum
 from app.services.providers import normalize_provider
 
 
+class EventOrigin(str, Enum):
+    """Canonical provenance classification stored in ``EventModel.metadata['event_origin']``."""
+
+    PROVIDER_AUDIT = "provider_audit"
+    PROVIDER_ACTIVITY = "provider_activity"
+    DELTA_METADATA_STATE_CHANGE = "delta_metadata_state_change"
+    PROVIDER_WEBHOOK = "provider_webhook"
+    APP_MEDIATED_ACTION = "app_mediated_action"
+    PROXY_OBSERVED_ACTION = "proxy_observed_action"
+
+
 class CollectionMethod(str, Enum):
     PROVIDER_AUDIT_RECORD = "provider_audit_record"
+    PROVIDER_ACTIVITY = "provider_activity"
     WEBHOOK_NOTIFICATION = "webhook_notification"
     DELTA_STATE_CHANGE = "delta_state_change"
+    # Explicit Graph polling label already present on persisted Graph events.
+    # DELTA_STATE_CHANGE remains supported for existing adapters and documents.
+    DELTA_POLLING = "delta_polling"
     APPLICATION_MEDIATED_ACTION = "application_mediated_action"
+    PROXY_OBSERVED_ACTION = "proxy_observed_action"
 
 
 COLLECTION_SOURCE = {
     CollectionMethod.PROVIDER_AUDIT_RECORD: "provider_audit",
+    CollectionMethod.PROVIDER_ACTIVITY: "provider_api",
     CollectionMethod.WEBHOOK_NOTIFICATION: "provider_webhook",
     CollectionMethod.DELTA_STATE_CHANGE: "provider_api",
+    CollectionMethod.DELTA_POLLING: "provider_api",
     CollectionMethod.APPLICATION_MEDIATED_ACTION: "application_action",
+    CollectionMethod.PROXY_OBSERVED_ACTION: "saas_proxy",
+}
+
+COLLECTION_EVENT_ORIGIN = {
+    CollectionMethod.PROVIDER_AUDIT_RECORD: EventOrigin.PROVIDER_AUDIT,
+    CollectionMethod.PROVIDER_ACTIVITY: EventOrigin.PROVIDER_ACTIVITY,
+    CollectionMethod.WEBHOOK_NOTIFICATION: EventOrigin.PROVIDER_WEBHOOK,
+    CollectionMethod.DELTA_STATE_CHANGE: EventOrigin.DELTA_METADATA_STATE_CHANGE,
+    CollectionMethod.DELTA_POLLING: EventOrigin.DELTA_METADATA_STATE_CHANGE,
+    CollectionMethod.APPLICATION_MEDIATED_ACTION: EventOrigin.APP_MEDIATED_ACTION,
+    CollectionMethod.PROXY_OBSERVED_ACTION: EventOrigin.PROXY_OBSERVED_ACTION,
 }
 
 
@@ -85,7 +114,7 @@ class CloudActivityEvent(BaseModel):
     @classmethod
     def validate_source(cls, value: str) -> str:
         value = value.strip().lower()
-        if value not in {"provider_audit", "provider_webhook", "provider_api", "application_action"}:
+        if value not in {"provider_audit", "provider_webhook", "provider_api", "application_action", "saas_proxy"}:
             raise ValueError("unsupported cloud collection source")
         return value
 

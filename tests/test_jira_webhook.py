@@ -175,6 +175,8 @@ async def test_jira_webhook_issue_comment_dedupe_sanitization_and_live_activity(
     assert stored["user_id"] is None
     assert stored["metadata"]["identity_verified"] is False
     assert stored["metadata"]["identity_status"] == "UNVERIFIED"
+    assert stored["metadata"]["event_origin"] == "provider_webhook"
+    assert stored["metadata"]["collection_method"] == "webhook_notification"
     assert stored["metadata"]["provider_label"] == "Jira"
     assert stored["metadata"]["source_label"] == "Provider Webhook"
     assert stored["metadata"]["project_key"] == "KAN"

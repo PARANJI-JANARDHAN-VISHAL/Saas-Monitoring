@@ -28,6 +28,7 @@ import httpx
 from mitmproxy import http, tls
 
 from app.core.config import settings
+from app.models.cloud_activity import CollectionMethod, EventOrigin
 from app.models.event import EventModel
 from app.proxy.event_mapper import EventMapper
 from app.services.inline_enforcement import (
@@ -185,6 +186,9 @@ class APIMonitorProxy:
         method = flow.request.method
         url = flow.request.url
         parsed_url = urlparse(url)
+        # Keep query credentials out of paths and enforcement log fields; the
+        # separately stored query is passed through the shared redactor.
+        path = parsed_url.path
         query_str = parsed_url.query
         headers = dict(flow.request.headers)
 
@@ -310,6 +314,8 @@ class APIMonitorProxy:
                     "enforcement_reason": enforcement_result.reason,
                     "enforcement_policy_id": enforcement_result.policy_id,
                     "blocked_before_upstream": True,
+                    "collection_method": CollectionMethod.PROXY_OBSERVED_ACTION.value,
+                    "event_origin": EventOrigin.PROXY_OBSERVED_ACTION.value,
                 },
             )
             await self.send_event(blocked_event.model_dump(mode="json"))

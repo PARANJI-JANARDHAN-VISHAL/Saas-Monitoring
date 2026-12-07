@@ -56,6 +56,7 @@ from app.services.collector_lease import (
     release_lease,
     renew_lease,
 )
+from app.services.event_metadata_sanitizer import sanitize_event_field
 from app.services.monitoring import log_event, persist_files
 from app.services.onedrive import onedrive_service
 from app.services.providers import resolve_microsoft_provider
@@ -963,8 +964,10 @@ async def sync_drive_delta(
                 source="provider_api",
                 saas_app=resolved_provider,
                 action=action_enum,
-                resource_id=change["file_id"],
-                resource_name=str(rec.get("name") or "")[:256] or None,
+                resource_id=sanitize_event_field(change["file_id"], "resource_id"),
+                resource_name=sanitize_event_field(
+                    str(rec.get("name") or "")[:256] or None, "resource_name"
+                ),
                 timestamp=ts,
                 metadata=metadata,
             )

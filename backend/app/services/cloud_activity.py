@@ -7,9 +7,10 @@ import json
 import uuid
 from typing import Any, Optional
 
-from app.models.cloud_activity import CloudActivityEvent
+from app.models.cloud_activity import COLLECTION_EVENT_ORIGIN, CloudActivityEvent
 from app.models.event import EventModel
 from app.services import monitoring
+from app.services.event_metadata_sanitizer import sanitize_event_field, sanitize_event_metadata
 from app.services.monitoring import sanitize_metadata
 from app.services.provider_identity import resolve_provider_identity
 
@@ -53,7 +54,7 @@ def provider_event_identifier(event: CloudActivityEvent) -> str:
 def _to_event_model(event: CloudActivityEvent, resolved_user_id: Optional[str] = None) -> EventModel:
     """Map an event after trusted, account-scoped identity resolution."""
     verified = bool(resolved_user_id)
-    metadata = dict(event.metadata)
+    metadata = sanitize_event_metadata(event.metadata, strip_provenance=True)
     metadata.update({
         "provider_event_id": event.provider_event_id,
         "account_namespace": event.account_namespace,
@@ -65,6 +66,7 @@ def _to_event_model(event: CloudActivityEvent, resolved_user_id: Optional[str] =
             "missing_provider_actor" if not event.actor_id else "unmapped_provider_actor"
         ),
         "collection_method": event.collection_method.value,
+        "event_origin": COLLECTION_EVENT_ORIGIN[event.collection_method].value,
     })
     metadata = {key: value for key, value in metadata.items() if value is not None}
     return EventModel(
@@ -74,10 +76,12 @@ def _to_event_model(event: CloudActivityEvent, resolved_user_id: Optional[str] =
         source=event.source,
         saas_app=event.provider,
         action=event.action,
-        resource_id=event.resource_id,
+        resource_id=sanitize_event_field(event.resource_id, "resource_id"),
         timestamp=event.occurred_at,
         ingestion_timestamp=event.received_at,
-        correlation_id=event.correlation_id or str(uuid.uuid4()),
+        correlation_id=sanitize_event_field(
+            event.correlation_id or str(uuid.uuid4()), "correlation_id"
+        ),
         metadata=metadata,
     )
 

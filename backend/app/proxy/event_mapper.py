@@ -1,9 +1,11 @@
 import uuid
 from pathlib import PurePosixPath
 from typing import Dict, Any, Optional
+from app.models.cloud_activity import CollectionMethod, EventOrigin
 from app.models.event import EventModel, ActionEnum
 from app.services.token_validator import IdentityValidationStatus, SaaSTokenValidator
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse
+from urllib.parse import urlsplit, urlunsplit
 import logging
 import hashlib
 import re
@@ -32,6 +34,19 @@ class EventMapper:
         "signature",
         "tempauth",
     })
+
+    _SENSITIVE_NAME_EXACT = frozenset({
+        "auth", "authcode", "code", "key", "sig", "token", "secret",
+        "password", "passwd", "credential", "cookie", "session",
+    })
+    _SENSITIVE_NAME_MARKERS = (
+        "authorization", "proxyauthorization", "authentication", "xauth", "authtoken",
+        "accesstoken",
+        "refreshtoken", "token", "apikey", "accesskey", "secret",
+        "password", "passwd", "credential", "signature", "cookie",
+        "session", "privatekey", "securitytoken", "resourcekey", "tempauth",
+        "authkey", "authcode",
+    )
 
     # Dedicated Google Drive / Workspace file hosts
     GOOGLE_DRIVE_DEDICATED_HOSTS = frozenset({
@@ -97,14 +112,21 @@ class EventMapper:
 
     @classmethod
     def sanitize_headers(cls, headers: Dict[str, str]) -> Dict[str, str]:
-        """Redacts sensitive headers."""
+        """Redact common credential header names independent of case/separators."""
         sanitized = {}
         for k, v in headers.items():
-            if k.lower() in cls.SENSITIVE_HEADERS:
+            if cls._is_sensitive_name(k):
                 sanitized[k] = "[REDACTED]"
             else:
                 sanitized[k] = v
         return sanitized
+
+    @classmethod
+    def _is_sensitive_name(cls, name: str) -> bool:
+        normalized = re.sub(r"[^a-z0-9]", "", str(name).casefold())
+        if normalized in cls._SENSITIVE_NAME_EXACT:
+            return True
+        return any(marker in normalized for marker in cls._SENSITIVE_NAME_MARKERS)
 
     @classmethod
     def identify_saas(cls, host: str, path: Optional[str] = None) -> str:
@@ -223,25 +245,25 @@ class EventMapper:
         return ActionEnum.ACCESS
 
     @classmethod
-    def sanitize_query(cls, query: str) -> str:
+    def sanitize_query(cls, query: str, *, _nested: bool = False) -> str:
         """Redact sensitive query parameters and strip personal account slugs from SourceUrl."""
         if not query or not isinstance(query, str):
             return ""
         sanitized_pairs = []
         for k, v in parse_qsl(query, keep_blank_values=True):
-            lower_k = k.lower()
+            lower_k = k.casefold()
             if (
-                lower_k in cls.SENSITIVE_QUERY_PARAMS
-                or "token" in lower_k
-                or "secret" in lower_k
-                or "password" in lower_k
-                or "authkey" in lower_k
-                or "resourcekey" in lower_k
+                cls._is_sensitive_name(k)
+                or lower_k in cls.SENSITIVE_QUERY_PARAMS
+                or "resourcekey" in re.sub(r"[^a-z0-9]", "", lower_k)
             ):
                 sanitized_pairs.append((k, "[REDACTED]"))
-            elif lower_k == "sourceurl":
+            elif lower_k == "sourceurl" and not _nested:
                 decoded = unquote(v)
-                cleaned = re.sub(r"(?i)/personal/[^/]+/", "/personal/[REDACTED]/", decoded)
+                parsed = urlsplit(decoded)
+                safe_path = re.sub(r"(?i)/personal/[^/]+/", "/personal/[REDACTED]/", parsed.path)
+                safe_query = cls.sanitize_query(parsed.query, _nested=True) if parsed.query else ""
+                cleaned = urlunsplit((parsed.scheme, parsed.netloc, safe_path, safe_query, parsed.fragment))
                 sanitized_pairs.append((k, cleaned))
             else:
                 sanitized_pairs.append((k, v))
@@ -394,6 +416,8 @@ class EventMapper:
             "identity_verified": validation.status == IdentityValidationStatus.VERIFIED,
             "identity_claims": validation.claims_summary,
             "identity_proof": validation.evidence_proof,
+            "collection_method": CollectionMethod.PROXY_OBSERVED_ACTION.value,
+            "event_origin": EventOrigin.PROXY_OBSERVED_ACTION.value,
         }
         
         device_info = {

@@ -1,5 +1,7 @@
+import hashlib
 import logging
 import re
+import traceback
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
@@ -11,16 +13,41 @@ from app.core.dependencies import (
     require_ingestion_key,
 )
 from app.database.mongodb import get_database
+from app.models.cloud_activity import CollectionMethod, EventOrigin
 from app.models.event import EventModel
 from app.models.user import UserModel
-from app.proxy.event_mapper import EventMapper
 from app.services.audit import record_audit
+from app.services.event_metadata_sanitizer import (
+    is_safe_event_id,
+    sanitize_event_field,
+    sanitize_event_metadata,
+)
 from app.services.monitoring import log_event
 from app.services.providers import normalize_provider
 from app.services.token_validator import IdentityValidationStatus, verify_identity_proof
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+class _DuplicateEventIdRedactionFilter(logging.Filter):
+    """Keep duplicate diagnostics useful without writing caller IDs to logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if (
+            record.name == "app.services.monitoring"
+            and record.msg == "Duplicate event delivery ignored: %s"
+        ):
+            args = record.args if isinstance(record.args, tuple) else (record.args,)
+            if args:
+                digest = hashlib.sha256(str(args[0]).encode("utf-8")).hexdigest()[:12]
+                record.args = (f"event-digest:{digest}",)
+        return True
+
+
+_monitoring_logger = logging.getLogger("app.services.monitoring")
+if not any(isinstance(item, _DuplicateEventIdRedactionFilter) for item in _monitoring_logger.filters):
+    _monitoring_logger.addFilter(_DuplicateEventIdRedactionFilter())
 
 
 async def _correlate_file_resource(db, event: EventModel) -> None:
@@ -131,6 +158,8 @@ async def create_event(
     The proxy session identity is explicitly marked unverified. ``user_id`` is
     cleared regardless of the payload so a proxy cannot impersonate a user.
     """
+    if not is_safe_event_id(event.event_id):
+        raise HTTPException(status_code=400, detail="Invalid event identifier")
     now = datetime.now(timezone.utc)
     timestamp = event.timestamp
     if timestamp.tzinfo is None:
@@ -161,21 +190,25 @@ async def create_event(
         identity_status = IdentityValidationStatus.VERIFIED.value
         identity_verified = True
         identity_reason = meta.get("identity_reason", "verified_provider_jwt")
+        identity_reason_from_input = "identity_reason" in meta
     else:
         # If client attempted to forge VERIFIED status or identity_verified=True without valid proof
         if raw_status == IdentityValidationStatus.VERIFIED.value or meta.get("identity_verified") is True:
             logger.warning(
-                "Security alert: Client submitted forged or unverified identity evidence for event %s",
-                event.event_id,
+                "Security alert: Client submitted forged or unverified identity evidence for event digest %s",
+                hashlib.sha256(event.event_id.encode("utf-8")).hexdigest()[:12],
             )
             identity_status = IdentityValidationStatus.INVALID.value
             identity_reason = "forged_or_untrusted_identity_evidence"
+            identity_reason_from_input = False
         elif raw_status in IdentityValidationStatus.__members__:
             identity_status = raw_status
             identity_reason = meta.get("identity_reason", "unverified_identity")
+            identity_reason_from_input = "identity_reason" in meta
         else:
             identity_status = IdentityValidationStatus.UNVERIFIED.value
             identity_reason = meta.get("identity_reason", "unverified_identity")
+            identity_reason_from_input = "identity_reason" in meta
 
         verified_user_id = None
         identity_verified = False
@@ -184,13 +217,31 @@ async def create_event(
     event.saas_app = normalize_provider(event.saas_app)
     event.user_id = verified_user_id
     event.device_id = None
+    event.session_id = sanitize_event_field(event.session_id, "session_id")
+    event.resource_id = sanitize_event_field(event.resource_id, "resource_id")
+    event.resource_name = sanitize_event_field(event.resource_name, "resource_name")
+    event.correlation_id = sanitize_event_field(event.correlation_id, "correlation_id")
     event.schema_version = "1.0"
     event.timestamp = timestamp
-    sanitized_meta = dict(event.metadata or {})
-    if isinstance(sanitized_meta.get("query"), str):
-        sanitized_meta["query"] = EventMapper.sanitize_query(sanitized_meta["query"])
+    sanitized_meta = sanitize_event_metadata(event.metadata, strip_provenance=True)
+    # If this reason came from input, use only its sanitized form. A server
+    # decision such as forged-identity rejection retains its server reason.
+    if identity_reason_from_input:
+        identity_reason = sanitized_meta.get("identity_reason", identity_reason)
+    event.application = (
+        sanitize_event_metadata(event.application, strip_provenance=True)
+        if event.application is not None else None
+    )
+    event.device_info = (
+        sanitize_event_metadata(event.device_info, strip_provenance=True)
+        if event.device_info is not None else None
+    )
     event.metadata = {
         **sanitized_meta,
+        # Provenance describes this authenticated ingestion path; never trust
+        # the client-supplied metadata value (including proxy-generated JSON).
+        "collection_method": CollectionMethod.PROXY_OBSERVED_ACTION.value,
+        "event_origin": EventOrigin.PROXY_OBSERVED_ACTION.value,
         "identity_status": identity_status,
         "identity_verified": identity_verified,
         "identity_reason": identity_reason,
@@ -198,6 +249,10 @@ async def create_event(
     try:
         db = get_database()
         await _correlate_file_resource(db, event)
+        # Correlation can enrich resource fields from synchronized file data;
+        # sanitize those final values too before persistence.
+        event.resource_id = sanitize_event_field(event.resource_id, "resource_id")
+        event.resource_name = sanitize_event_field(event.resource_name, "resource_name")
         inserted = await log_event(event)
         if db is not None:
             await record_audit(
@@ -219,7 +274,14 @@ async def create_event(
                     if event_doc:
                         await evaluate_persisted_endpoint_event(db, event_doc)
                 except Exception as auto_risk_exc:
-                    logger.warning("Auto risk evaluation failed for proxy event %s: %s", event.event_id, auto_risk_exc)
+                    frames = traceback.extract_tb(auto_risk_exc.__traceback__)
+                    location = f"{frames[-1].name}:{frames[-1].lineno}" if frames else "unknown"
+                    logger.warning(
+                        "Auto risk evaluation failed for proxy event digest %s (%s at %s)",
+                        hashlib.sha256(event.event_id.encode("utf-8")).hexdigest()[:12],
+                        type(auto_risk_exc).__name__,
+                        location,
+                    )
         return {
             "status": "success" if inserted else "duplicate",
             "event_id": event.event_id,
@@ -228,8 +290,16 @@ async def create_event(
             "identity_verified": identity_verified,
             "user_id": verified_user_id,
         }
-    except Exception:
-        logger.exception("SaaS proxy event ingestion failed")
+    except Exception as exc:
+        # Exception messages can contain driver URLs or provider-controlled
+        # input. Keep the failure class while avoiding raw exception text.
+        frames = traceback.extract_tb(exc.__traceback__)
+        location = f"{frames[-1].name}:{frames[-1].lineno}" if frames else "unknown"
+        logger.error(
+            "SaaS proxy event ingestion failed (%s at %s)",
+            type(exc).__name__,
+            location,
+        )
         raise HTTPException(status_code=500, detail="Event ingestion failed")
 
 

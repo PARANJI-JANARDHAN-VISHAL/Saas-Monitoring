@@ -21,6 +21,7 @@ from app.metadata.vector import vector_service
 from app.models.file import FileModel
 from app.models.user import UserModel
 from app.models.event import ActionEnum, EventModel
+from app.services.event_metadata_sanitizer import sanitize_event_field
 from app.services.google_drive import drive_service
 from app.services.graph_delta_sync import CollectorLeaseConflictError, sync_drive_delta
 from app.services.onedrive import onedrive_service
@@ -612,9 +613,12 @@ async def download_cloud_file(
     event = EventModel(
         event_id=event_id, event_type="file.download", user_id=current_user.user_id,
         source="sensitive_files", saas_app=source, action=ActionEnum.DOWNLOAD,
-        resource_id=file_id, resource_name=str(file.get("name", ""))[:256],
+        resource_id=sanitize_event_field(file_id, "resource_id"),
+        resource_name=sanitize_event_field(str(file.get("name", ""))[:256], "resource_name"),
         timestamp=timestamp, metadata={"file_type": file.get("mime_type"), "outcome": "success",
-                                       "endpoint": "/api/files/{file_id}/download", "source": source},
+                                       "endpoint": "/api/files/{file_id}/download", "source": source,
+                                       "event_origin": "app_mediated_action",
+                                       "collection_method": "application_mediated_action"},
     )
     try:
         inserted = await log_event(event)

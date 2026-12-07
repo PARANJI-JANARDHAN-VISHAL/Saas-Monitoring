@@ -1,4 +1,6 @@
+import hashlib
 import logging
+import traceback
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
@@ -32,6 +34,11 @@ from app.services.devices import (
     consume_enrollment_token,
     issue_enrollment_token,
     revoke_device,
+)
+from app.services.event_metadata_sanitizer import (
+    is_safe_event_id,
+    sanitize_event_field,
+    sanitize_event_metadata,
 )
 from app.services.monitoring import log_event
 from app.services.risk_pipeline import evaluate_persisted_endpoint_event
@@ -220,6 +227,9 @@ async def ingest_endpoint_events(
     created_events = []
 
     for index, item in enumerate(events):
+        if not is_safe_event_id(item.event_id):
+            rejected.append({"index": index, "reason": "unsafe event identifier"})
+            continue
         if item.event_type not in ALLOWED_ENDPOINT_EVENTS:
             rejected.append({"index": index, "reason": "unsupported event_type"})
             continue
@@ -244,22 +254,32 @@ async def ingest_endpoint_events(
             session_id=None,
             source="endpoint_agent",
             saas_app="endpoint",
-            resource_id=item.resource_id,
-            resource_name=item.resource_name,
-            application=item.application,
+            resource_id=sanitize_event_field(item.resource_id, "resource_id"),
+            resource_name=sanitize_event_field(item.resource_name, "resource_name"),
+            application=(
+                sanitize_event_metadata(item.application, strip_provenance=True)
+                if item.application is not None else None
+            ),
             device_info={
                 "device_id": principal.device_id,
                 "hostname": principal.device.get("hostname", ""),
                 "os_version": principal.device.get("os_version", ""),
                 "agent_version": principal.device.get("agent_version", ""),
             },
-            metadata=item.metadata,
-            correlation_id=item.correlation_id,
+            metadata=sanitize_event_metadata(item.metadata, strip_provenance=True),
+            correlation_id=sanitize_event_field(item.correlation_id, "correlation_id"),
         )
         try:
             inserted = await log_event(event)
-        except Exception:
-            logger.exception("Failed to persist endpoint event %s", item.event_id)
+        except Exception as exc:
+            frames = traceback.extract_tb(exc.__traceback__)
+            location = f"{frames[-1].name}:{frames[-1].lineno}" if frames else "unknown"
+            logger.error(
+                "Failed to persist endpoint event digest %s (%s at %s)",
+                hashlib.sha256(item.event_id.encode("utf-8")).hexdigest()[:12],
+                type(exc).__name__,
+                location,
+            )
             rejected.append({"index": index, "reason": "persistence failure"})
             continue
         if inserted:

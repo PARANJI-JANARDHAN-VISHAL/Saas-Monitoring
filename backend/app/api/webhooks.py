@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import traceback
 from typing import Any, Dict
 from uuid import uuid4
 
@@ -471,7 +473,14 @@ async def receive_jira_webhook(request: Request):
             if ev_doc:
                 await evaluate_persisted_endpoint_event(db, ev_doc)
         except Exception as exc:
-            logger.warning("Auto risk evaluation failed for Jira webhook event %s: %s", event.event_id, exc)
+            frames = traceback.extract_tb(exc.__traceback__)
+            location = f"{frames[-1].name}:{frames[-1].lineno}" if frames else "unknown"
+            logger.warning(
+                "Auto risk evaluation failed for Jira webhook event digest %s (%s at %s)",
+                hashlib.sha256(event.event_id.encode("utf-8")).hexdigest()[:12],
+                type(exc).__name__,
+                location,
+            )
 
     return {
         "status": "ingested" if inserted else "duplicate",

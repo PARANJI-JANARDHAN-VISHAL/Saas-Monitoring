@@ -27,7 +27,9 @@ import time
 from typing import Any, Dict, Optional, Tuple
 
 from app.core.config import settings
+from app.models.cloud_activity import CollectionMethod, EventOrigin
 from app.models.event import ActionEnum, EventModel
+from app.services.event_metadata_sanitizer import sanitize_event_field
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +280,8 @@ async def normalize_jira_webhook_payload(
         "identity_verified": identity_verified,
         "identity_status": identity_status,
         "identity_reason": identity_reason,
+        "collection_method": CollectionMethod.WEBHOOK_NOTIFICATION.value,
+        "event_origin": EventOrigin.PROVIDER_WEBHOOK.value,
     }
     metadata = {k: v for k, v in metadata.items() if v is not None}
 
@@ -290,8 +294,8 @@ async def normalize_jira_webhook_payload(
         source="provider_webhook",
         saas_app="jira",
         action=action,
-        resource_id=resource_id,
-        resource_name=resource_name,
+        resource_id=sanitize_event_field(resource_id, "resource_id"),
+        resource_name=sanitize_event_field(resource_name, "resource_name"),
         timestamp=event_timestamp,
         metadata=metadata,
     )

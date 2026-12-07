@@ -5,7 +5,9 @@ timestamps are used for baseline updates, so a compromised endpoint cannot move
 its own baseline backwards or forwards.
 """
 
+import hashlib
 import logging
+import traceback
 from typing import Any
 
 from app.behavior.schemas import BehaviorAnalysisRequest
@@ -79,7 +81,16 @@ async def evaluate_persisted_endpoint_event(db, event: dict[str, Any]) -> None:
             access_score=access_score,
         )
         await create_alerts_from_risk(db, assessment.model_dump())
-    except Exception:
-        # Ingestion must not fail because analytics failed; the failure is
-        # logged for operators instead of being silently swallowed.
-        logger.exception("Risk pipeline failed for event %s", event_id)
+    except Exception as exc:
+        # Ingestion must not fail because analytics failed; log safe digest
+        # and failure class without raw event IDs or exception text.
+        frames = traceback.extract_tb(exc.__traceback__)
+        location = f"{frames[-1].name}:{frames[-1].lineno}" if frames else "unknown"
+        digest = hashlib.sha256(str(event_id).encode("utf-8")).hexdigest()[:12]
+        logger.error(
+            "Risk pipeline failed for event digest %s (source=%s, %s at %s)",
+            digest,
+            str(event.get("source") or "unknown")[:32],
+            type(exc).__name__,
+            location,
+        )
