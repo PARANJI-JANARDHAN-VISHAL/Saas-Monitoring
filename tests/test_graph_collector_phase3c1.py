@@ -368,9 +368,9 @@ async def test_cursor_expiry_produces_visible_resynchronization_state(db):
     svc = _org_service("tenant-resync", "drv-resync")
     target = _lease_target("tenant-resync", "drv-resync")
 
-    # Simulate 410 Gone -> OneDriveService sets _last_delta_resynced = True and returns fresh baseline
+    # Simulate 410 Gone -> OneDriveService sets per-drive resync flag and returns fresh baseline
     def resync_delta(delta_link=None):
-        svc._last_delta_resynced = True
+        svc._set_delta_resynced("drv-resync", True)
         return [_make_change(drive_id="drv-resync")], "https://graph.microsoft.com/delta?token=FRESH_BASE"
 
     with patch.object(svc, "get_delta_events", side_effect=resync_delta), \

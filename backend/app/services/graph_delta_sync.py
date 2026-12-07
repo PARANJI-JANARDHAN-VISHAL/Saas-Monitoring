@@ -684,31 +684,51 @@ async def sync_drive_delta(
     if db is None:
         raise RuntimeError("Database not connected")
 
-    # 1. Resolve immutable account identity BEFORE lease acquisition, cursor lookup, or ingestion
+    # 1. Resolve immutable account identity and delegated drive BEFORE lease acquisition
     account_scope = _resolve_immutable_account_scope(svc)
     is_delegated = getattr(svc, "is_delegated_mode", lambda: False)()
     namespace_version = int(getattr(svc, "_account_namespace_version", 2) or 0)
-    if is_delegated and (not account_scope or namespace_version < 2):
-        # Never reuse Phase 2B namespaces derived from mutable email/UPN values.
-        account_scope = None
+    resolved_drive = (drive_id or getattr(svc, "drive_id", "") or "").strip() or None
+
+    if is_delegated and (not account_scope or namespace_version < 2 or not resolved_drive):
+        if not account_scope or namespace_version < 2:
+            # Never reuse Phase 2B namespaces derived from mutable email/UPN values.
+            account_scope = None
         if getattr(svc, "is_oauth_connected", lambda: False)():
             access_token = await asyncio.to_thread(svc.get_access_token)
             await asyncio.to_thread(svc._discover_personal_drive, access_token)
-            account_scope = _resolve_immutable_account_scope(svc)
+            discovered_scope = _resolve_immutable_account_scope(svc)
+            if account_scope and discovered_scope and discovered_scope != account_scope:
+                logger.warning(
+                    "Microsoft Graph delegated account identity changed during drive discovery; aborting."
+                )
+                raise CursorRevisionConflictError(
+                    "Microsoft Graph account identity changed during drive discovery"
+                )
+            account_scope = discovered_scope
             if account_scope:
                 await svc.sync_token_state_to_db(db)
+            resolved_drive = (drive_id or getattr(svc, "drive_id", "") or "").strip() or None
 
     if not account_scope:
         logger.warning(
             "Graph delta sync failed closed: immutable Microsoft account identity is unavailable "
             "(delegated=%s)",
-            getattr(svc, "is_delegated_mode", lambda: False)(),
+            is_delegated,
         )
         raise MissingImmutableAccountIdentityError(
             "Cannot run Microsoft Graph delta sync without an immutable tenant_id or Graph user id"
         )
 
-    resolved_drive = (drive_id or getattr(svc, "drive_id", "") or "").strip() or None
+    if is_delegated and getattr(svc, "is_oauth_connected", lambda: False)() and not resolved_drive:
+        logger.warning(
+            "Graph delta sync failed closed: delegated drive identifier could not be resolved "
+            "before lease acquisition"
+        )
+        raise RuntimeError(
+            "Cannot run delegated Microsoft Graph delta sync without a resolved drive identifier"
+        )
+
     resource_scope = resolved_drive or "default"
     lease_target = CollectorLeaseTarget(
         provider="microsoft_graph",
@@ -790,8 +810,8 @@ async def sync_drive_delta(
         # Preserve single-arg signature compatibility for primary drive calls. If
         # token refresh failed and revoked the in-memory session, persist revocation
         # before propagating the error so stale credentials cannot rehydrate later.
-        if hasattr(svc, "_last_delta_resynced"):
-            svc._last_delta_resynced = False
+        if hasattr(svc, "_set_delta_resynced"):
+            svc._set_delta_resynced(resolved_drive, False)
         try:
             if drive_id:
                 changes, next_delta_link = await asyncio.to_thread(
@@ -806,7 +826,11 @@ async def sync_drive_delta(
             raise
 
         await svc.sync_token_state_to_db(db)
-        resynced = bool(getattr(svc, "_last_delta_resynced", False))
+        resynced = (
+            bool(svc.consume_delta_resynced(resolved_drive))
+            if hasattr(svc, "consume_delta_resynced")
+            else False
+        )
 
         # Re-verify immutable account scope after any token refresh during get_delta_events
         refreshed_scope = _resolve_immutable_account_scope(svc)
@@ -991,20 +1015,34 @@ async def sync_drive_delta(
             )
         state_revision = commit_res.revision
 
-        # Mirror to Phase 2C scoped cursor key for backward compatibility after fenced commit
+        # Best-effort mirror to Phase 2C scoped cursor key after authoritative fenced commit.
+        # Mirror failures never invalidate the committed authoritative checkpoint or healthy state.
+        mirror_synced = True
         if next_delta_link and resolved_drive:
-            saved = await save_delta_cursor(
-                db,
-                next_delta_link,
-                drive_id=resolved_drive,
-                changes_count=len(changes),
-                events_ingested=ingested_events,
-                account_id=account_scope,
-                service=svc,
-                expected_revision=cursor_revision,
-            )
-            if not saved:
-                raise CursorRevisionConflictError("newer Graph cursor checkpoint already exists")
+            try:
+                saved = await save_delta_cursor(
+                    db,
+                    next_delta_link,
+                    drive_id=resolved_drive,
+                    changes_count=len(changes),
+                    events_ingested=ingested_events,
+                    account_id=account_scope,
+                    service=svc,
+                    expected_revision=cursor_revision,
+                )
+                if not saved:
+                    mirror_synced = False
+                    logger.warning(
+                        "Compatibility cursor mirror skipped (revision_conflict) after authoritative "
+                        "fenced checkpoint commit; mirror will self-heal on next sync."
+                    )
+            except Exception as mirror_exc:
+                mirror_synced = False
+                logger.warning(
+                    "Compatibility cursor mirror failed safely (%s) after authoritative "
+                    "fenced checkpoint commit; mirror will self-heal on next sync.",
+                    _safe_error_category(mirror_exc),
+                )
 
         await record_audit(
             db,
@@ -1021,6 +1059,7 @@ async def sync_drive_delta(
                 "risk_evaluated": risk_evaluated,
                 "resynced": resynced,
                 "fencing_token": lease_holder[0].fencing_token,
+                "cursor_mirror_synced": mirror_synced,
             },
             client_ip=client_ip,
         )
@@ -1032,6 +1071,7 @@ async def sync_drive_delta(
             "deleted_files": len(deleted_ids),
             "risk_evaluated": risk_evaluated,
             "delta_cursor_saved": bool(next_delta_link),
+            "cursor_mirror_synced": mirror_synced,
             "resynced": resynced,
             "fencing_token": lease_holder[0].fencing_token,
             "active_file_ids": [r["id"] for r in active_records if r.get("id")],

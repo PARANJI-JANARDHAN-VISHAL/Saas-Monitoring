@@ -117,6 +117,22 @@ class OneDriveService:
         self._last_error: Optional[str] = None
         self._last_sync_at: Optional[datetime] = None
         self._last_delivery_at: Optional[datetime] = None
+        self._delta_resync_lock = threading.Lock()
+        self._delta_resync_by_drive: Dict[str, bool] = {}
+
+    def _resync_scope_key(self, drive_id: Optional[str] = None) -> str:
+        return (drive_id or self.drive_id or "default").strip() or "default"
+
+    def _set_delta_resynced(self, drive_id: Optional[str], resynced: bool) -> None:
+        key = self._resync_scope_key(drive_id)
+        with self._delta_resync_lock:
+            self._delta_resync_by_drive[key] = bool(resynced)
+
+    def consume_delta_resynced(self, drive_id: Optional[str] = None) -> bool:
+        """Atomically read and clear per-drive delta resynchronization state."""
+        key = self._resync_scope_key(drive_id)
+        with self._delta_resync_lock:
+            return bool(self._delta_resync_by_drive.pop(key, False))
 
     def _raw_drive_id_setting(self) -> str:
         return (self._drive_id or os.environ.get("ONEDRIVE_DRIVE_ID") or getattr(settings, "ONEDRIVE_DRIVE_ID", "")).strip()
@@ -1108,7 +1124,7 @@ class OneDriveService:
         changes: List[Dict[str, Any]] = []
         next_delta_link: Optional[str] = delta_link
         reset_attempted = False
-        self._last_delta_resynced = False
+        self._set_delta_resynced(effective_drive_id, False)
 
         while url and len(changes) < max_items:
             try:
@@ -1180,7 +1196,7 @@ class OneDriveService:
         self._last_status = "connected"
         self._last_error = None
         self._last_sync_at = datetime.now(timezone.utc)
-        self._last_delta_resynced = reset_attempted
+        self._set_delta_resynced(effective_drive_id, reset_attempted)
         return changes, next_delta_link
 
     def download_file(self, file_id: str, drive_id: Optional[str] = None) -> Tuple[io.BytesIO, str]:
