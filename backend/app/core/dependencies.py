@@ -212,8 +212,8 @@ async def require_admin_mfa_if_enabled(
     x_mfa_code: Optional[str] = Header(default=None, alias="X-MFA-Code"),
     current_user: UserModel = Depends(get_current_admin_user),
 ) -> UserModel:
-    """Enforce RFC 6238 TOTP MFA on critical admin operations whenever the admin has MFA enabled."""
-    if not getattr(current_user, "mfa_enabled", False):
+    """Enforce RFC 6238 TOTP MFA on critical admin operations whenever the admin has MFA enabled and configured."""
+    if not getattr(current_user, "mfa_enabled", False) or not getattr(current_user, "mfa_secret_enc", None):
         return current_user
 
     from app.core.mfa import decrypt_mfa_secret, verify_totp

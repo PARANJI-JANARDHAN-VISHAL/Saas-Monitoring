@@ -515,3 +515,80 @@ async def test_google_drive_sync_endpoint_and_scheduler_clean_shutdown(client, d
     monkeypatch.setattr(collector, "run_collector_cycle", fake_cycle)
     await collector.periodic_google_drive_scheduler(interval_seconds=60, stop_event=stop_event)
     assert len(cycles) == 1
+
+
+@pytest.mark.asyncio
+async def test_oauth_start_enforces_admin_csrf_and_conditional_mfa(client, db, monkeypatch):
+    from app.core.mfa import compute_totp, encrypt_mfa_secret, generate_totp_secret
+
+    monkeypatch.setattr(collector.settings, "GOOGLE_DRIVE_OAUTH_CLIENT_ID", "client-id")
+    monkeypatch.setattr(collector.settings, "GOOGLE_DRIVE_OAUTH_CLIENT_SECRET", "client-secret")
+    monkeypatch.setattr(collector.settings, "GOOGLE_DRIVE_OAUTH_REDIRECT_URI", "https://backend.test/api/google-drive/oauth/callback")
+    monkeypatch.setattr(collector.settings, "GOOGLE_DRIVE_OAUTH_ACCOUNT_EMAIL", "allowed@gmail.com")
+    monkeypatch.setattr(collector.settings, "GOOGLE_DRIVE_WEBHOOK_URL", "https://backend.test/api/google-drive/webhooks/changes")
+
+    # 1. Unauthenticated request is rejected
+    unauth = await client.post("/api/google-drive/oauth/start")
+    assert unauth.status_code == 401
+
+    # 2. Non-admin user is rejected
+    await create_user("gdrive-regular-user", email="gdrive-regular@example.com", role="USER")
+    user_login = await login(client, "gdrive-regular-user")
+    non_admin = await client.post("/api/google-drive/oauth/start", headers=bearer(user_login["access_token"]))
+    assert non_admin.status_code == 403
+
+    # 3. Admin with MFA disabled succeeds without X-MFA-Code
+    await create_user("gdrive-no-mfa-admin", email="gdrive-nomfa@example.com", role="ADMIN")
+    no_mfa_login = await login(client, "gdrive-no-mfa-admin")
+    ok_no_mfa = await client.post("/api/google-drive/oauth/start", headers=bearer(no_mfa_login["access_token"]))
+    assert ok_no_mfa.status_code == 200, ok_no_mfa.text
+    assert "authorization_url" in ok_no_mfa.json()
+
+    # 4. Cookie-authenticated Admin still requires valid CSRF token
+    csrf_fail = await client.post(
+        "/api/google-drive/oauth/start",
+        cookies={"access_token": no_mfa_login["access_token"], "csrf_token": "csrf-expected"},
+    )
+    assert csrf_fail.status_code == 403
+    assert "CSRF" in csrf_fail.json()["detail"]
+
+    csrf_ok = await client.post(
+        "/api/google-drive/oauth/start",
+        cookies={"access_token": no_mfa_login["access_token"], "csrf_token": "csrf-expected"},
+        headers={"X-CSRF-Token": "csrf-expected"},
+    )
+    assert csrf_ok.status_code == 200, csrf_ok.text
+
+    # 5. Admin with mfa_enabled=True but no configured secret is not locked out
+    await db.users.update_one(
+        {"user_id": "gdrive-no-mfa-admin"},
+        {"$set": {"mfa_enabled": True, "mfa_secret_enc": None}},
+    )
+    ok_unconfigured = await client.post("/api/google-drive/oauth/start", headers=bearer(no_mfa_login["access_token"]))
+    assert ok_unconfigured.status_code == 200, ok_unconfigured.text
+
+    # 6. Admin with MFA enabled and configured requires a valid TOTP X-MFA-Code
+    raw_secret = generate_totp_secret()
+    await db.users.update_one(
+        {"user_id": "gdrive-no-mfa-admin"},
+        {"$set": {"mfa_enabled": True, "mfa_secret_enc": encrypt_mfa_secret(raw_secret)}},
+    )
+    missing_mfa = await client.post("/api/google-drive/oauth/start", headers=bearer(no_mfa_login["access_token"]))
+    assert missing_mfa.status_code == 403
+    assert "MFA" in missing_mfa.json()["detail"]
+
+    bad_mfa = await client.post(
+        "/api/google-drive/oauth/start",
+        headers={**bearer(no_mfa_login["access_token"]), "X-MFA-Code": "000000"},
+    )
+    assert bad_mfa.status_code == 403
+
+    valid_code = compute_totp(raw_secret)
+    ok_mfa = await client.post(
+        "/api/google-drive/oauth/start",
+        headers={**bearer(no_mfa_login["access_token"]), "X-MFA-Code": valid_code},
+    )
+    assert ok_mfa.status_code == 200, ok_mfa.text
+    query = parse_qs(urlparse(ok_mfa.json()["authorization_url"]).query)
+    assert query["code_challenge_method"] == ["S256"]
+    assert "state" in query and "nonce" in query
