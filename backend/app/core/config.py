@@ -36,6 +36,16 @@ class Settings(BaseSettings):
     GOOGLE_APPLICATION_CREDENTIALS: str = ""
     GOOGLE_DRIVE_FOLDER_ID: str = ""
 
+    # Separate user-authorized Google Drive activity collector. The account
+    # email is only an OAuth allowlist guard; stable storage keys use OIDC sub.
+    GOOGLE_DRIVE_OAUTH_CLIENT_ID: str = ""
+    GOOGLE_DRIVE_OAUTH_CLIENT_SECRET: str = ""
+    GOOGLE_DRIVE_OAUTH_REDIRECT_URI: str = ""
+    GOOGLE_DRIVE_OAUTH_ACCOUNT_EMAIL: str = ""
+    GOOGLE_DRIVE_WEBHOOK_URL: str = ""
+    GOOGLE_DRIVE_ACTIVITY_ENABLED: bool = False
+    GOOGLE_DRIVE_ACTIVITY_INTERVAL_SECONDS: int = 300
+
     # Microsoft OneDrive / SharePoint (Microsoft Graph API integration)
     # Supports delegated OAuth 2.0 (personal Microsoft accounts via 'common'/'consumers')
     # and app-only Client Credentials (Entra ID organization tenants with Files.Read.All).

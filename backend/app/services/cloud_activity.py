@@ -69,6 +69,12 @@ def _to_event_model(event: CloudActivityEvent, resolved_user_id: Optional[str] =
         "event_origin": COLLECTION_EVENT_ORIGIN[event.collection_method].value,
     })
     metadata = {key: value for key, value in metadata.items() if value is not None}
+    raw_resource_name = metadata.get("resource_name")
+    resource_name = (
+        sanitize_event_field(str(raw_resource_name)[:256], "resource_name")
+        if isinstance(raw_resource_name, str) and raw_resource_name.strip()
+        else None
+    )
     return EventModel(
         event_id=provider_event_identifier(event),
         event_type=event.event_type,
@@ -77,6 +83,7 @@ def _to_event_model(event: CloudActivityEvent, resolved_user_id: Optional[str] =
         saas_app=event.provider,
         action=event.action,
         resource_id=sanitize_event_field(event.resource_id, "resource_id"),
+        resource_name=resource_name,
         timestamp=event.occurred_at,
         ingestion_timestamp=event.received_at,
         correlation_id=sanitize_event_field(

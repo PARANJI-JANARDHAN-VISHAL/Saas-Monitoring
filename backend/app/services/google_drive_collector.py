@@ -1,0 +1,800 @@
+"""User-authorized Google Drive Activity and Changes collector.
+
+This collector is intentionally separate from ``google_drive.py``: that module
+continues to own the service-account file synchronization feature. OAuth
+credentials, channel verification values, and page tokens are encrypted in the
+existing ``system_config`` store. Change notifications only wake this durable
+poller; event data is always fetched from Google's APIs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import secrets
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
+from urllib.parse import urlencode, urlsplit, urlunsplit
+
+import httpx
+
+from app.core.config import settings
+from app.core.secret_envelope import (
+    SecretDecryptionError,
+    decrypt_versioned_secret,
+    encrypt_versioned_secret,
+)
+from app.database.mongodb import get_database
+from app.models.cloud_activity import CloudActivityEvent, CollectionMethod
+from app.models.event import ActionEnum
+from app.services.cloud_activity import persist_cloud_activity, provider_event_identifier
+from app.services.risk_pipeline import evaluate_persisted_endpoint_event
+from app.services.collector_lease import (
+    CollectorLeaseTarget,
+    acquire_lease,
+    commit_fenced_collector_state_for_namespace,
+    commit_fenced_document,
+    generate_worker_id,
+    release_lease,
+)
+from app.services.cloud_collector_state import (
+    CollectorStateDecryptionError,
+    CollectorStateUpdate,
+    get_cursor_checkpoint_by_key,
+)
+from app.services.provider_identity import account_namespace
+
+logger = logging.getLogger(__name__)
+_notification_wakeup = asyncio.Event()
+
+
+class _HttpxQueryRedaction(logging.Filter):
+    """Prevent HTTPX's request summary from logging OAuth codes or page tokens."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(record.msg, str) and record.msg.startswith("HTTP Request:") and isinstance(args, tuple) and len(args) >= 2:
+            method, raw_url, *tail = args
+            try:
+                parsed = urlsplit(str(raw_url))
+                safe_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+                record.args = (method, safe_url, *tail)
+            except Exception:
+                record.args = (method, "[URL REDACTED]", *tail)
+        return True
+
+
+logging.getLogger("httpx").addFilter(_HttpxQueryRedaction())
+
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+DRIVE_API = "https://www.googleapis.com/drive/v3"
+ACTIVITY_API = "https://driveactivity.googleapis.com/v2/activity:query"
+PROVIDER = "google_drive"
+MAX_CHANNEL_SECONDS = 6 * 24 * 60 * 60
+CHANNEL_RENEW_BEFORE = timedelta(hours=24)
+ACTIVITY_OVERLAP = timedelta(minutes=10)
+HTTP_TIMEOUT = 20.0
+
+
+class GoogleDriveCollectorError(RuntimeError):
+    """Safe category for collector failures; never includes provider response bodies."""
+
+
+def _utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _oauth_key(namespace: str) -> str:
+    return "google_drive_oauth_" + namespace.split(":", 1)[1]
+
+
+def _channel_key(channel_id: str) -> str:
+    return "google_drive_channel_" + channel_id
+
+
+def _scope_string() -> str:
+    return "openid email https://www.googleapis.com/auth/drive.activity.readonly https://www.googleapis.com/auth/drive.metadata.readonly"
+
+
+def is_oauth_configured() -> bool:
+    return bool(
+        settings.GOOGLE_DRIVE_OAUTH_CLIENT_ID
+        and settings.GOOGLE_DRIVE_OAUTH_CLIENT_SECRET
+        and settings.GOOGLE_DRIVE_OAUTH_REDIRECT_URI
+        and settings.GOOGLE_DRIVE_OAUTH_ACCOUNT_EMAIL
+        and settings.GOOGLE_DRIVE_WEBHOOK_URL.startswith("https://")
+    )
+
+
+def build_authorization_request() -> dict[str, str]:
+    if not is_oauth_configured():
+        raise GoogleDriveCollectorError("Google Drive user OAuth or HTTPS webhook configuration is incomplete")
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    state = secrets.token_urlsafe(32)
+    nonce = secrets.token_urlsafe(32)
+    query = urlencode({
+        "client_id": settings.GOOGLE_DRIVE_OAUTH_CLIENT_ID,
+        "redirect_uri": settings.GOOGLE_DRIVE_OAUTH_REDIRECT_URI,
+        "response_type": "code",
+        "scope": _scope_string(),
+        "access_type": "offline",
+        "prompt": "consent",
+        "include_granted_scopes": "true",
+        "state": state,
+        "nonce": nonce,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    })
+    return {"authorization_url": f"{GOOGLE_AUTH_URL}?{query}", "state": state, "nonce": nonce, "code_verifier": verifier}
+
+
+async def exchange_authorization_code(code: str, code_verifier: str) -> dict[str, Any]:
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+        response = await client.post(GOOGLE_TOKEN_URL, data={
+            "code": code,
+            "client_id": settings.GOOGLE_DRIVE_OAUTH_CLIENT_ID,
+            "client_secret": settings.GOOGLE_DRIVE_OAUTH_CLIENT_SECRET,
+            "redirect_uri": settings.GOOGLE_DRIVE_OAUTH_REDIRECT_URI,
+            "grant_type": "authorization_code",
+            "code_verifier": code_verifier,
+        })
+    if response.status_code != 200:
+        raise GoogleDriveCollectorError("Google OAuth code exchange failed")
+    try:
+        return response.json()
+    except (ValueError, TypeError) as exc:
+        raise GoogleDriveCollectorError("Google OAuth returned an invalid response") from exc
+
+
+def verify_identity_token(id_token: str, nonce: str) -> dict[str, str]:
+    """Verify signature, issuer, audience and nonce using Google's certs."""
+    try:
+        from google.auth.transport.requests import Request as GoogleRequest
+        from google.oauth2 import id_token as google_id_token
+
+        claims = google_id_token.verify_oauth2_token(
+            id_token,
+            GoogleRequest(),
+            audience=settings.GOOGLE_DRIVE_OAUTH_CLIENT_ID,
+        )
+    except Exception as exc:
+        raise GoogleDriveCollectorError("Google identity token verification failed") from exc
+    if claims.get("nonce") != nonce:
+        raise GoogleDriveCollectorError("Google identity token nonce did not match")
+    if not claims.get("sub") or not claims.get("email_verified"):
+        raise GoogleDriveCollectorError("Google identity token lacks a verified account identity")
+    expected_email = settings.GOOGLE_DRIVE_OAUTH_ACCOUNT_EMAIL.strip().casefold()
+    if str(claims.get("email") or "").casefold() != expected_email:
+        raise GoogleDriveCollectorError("Authorized Google account did not match configured account")
+    return {"sub": str(claims["sub"]), "email": str(claims.get("email") or "")}
+
+
+async def save_oauth_account(db, *, subject: str, refresh_token: str, connected_by: str) -> str:
+    """Persist only the opaque subject namespace and encrypted refresh token."""
+    if not subject or not refresh_token or not connected_by:
+        raise ValueError("Google OAuth account fields are required")
+    namespace = account_namespace(PROVIDER, subject)
+    key = _oauth_key(namespace)
+    existing = await db.system_config.find_one({"key": key})
+    revision = int((existing or {}).get("revision") or 0)
+    fields = {
+        "key": key,
+        "record_type": "google_drive_oauth_account",
+        "provider": PROVIDER,
+        "account_namespace": namespace,
+        "refresh_token_enc": encrypt_versioned_secret(refresh_token),
+        "connected_by": connected_by,
+        "connected_at": datetime.now(timezone.utc),
+        "revision": revision + 1,
+        "status": "configured",
+        "sync_request_seq": int((existing or {}).get("sync_request_seq") or 0),
+    }
+    if existing is None:
+        from pymongo.errors import DuplicateKeyError
+        try:
+            await db.system_config.insert_one(fields)
+        except DuplicateKeyError:
+            raise GoogleDriveCollectorError("Google OAuth account changed concurrently")
+    else:
+        result = await db.system_config.update_one({"key": key, "revision": revision}, {"$set": fields})
+        if result.modified_count != 1:
+            raise GoogleDriveCollectorError("Google OAuth account changed concurrently")
+    return namespace
+
+
+async def get_access_token(db, account_doc: dict) -> str:
+    try:
+        refresh_token = decrypt_versioned_secret(account_doc.get("refresh_token_enc"))
+    except SecretDecryptionError as exc:
+        await db.system_config.update_one({"key": account_doc.get("key")}, {"$set": {"status": "credential_error"}})
+        raise GoogleDriveCollectorError("Stored Google refresh token could not be authenticated") from exc
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+        response = await client.post(GOOGLE_TOKEN_URL, data={
+            "client_id": settings.GOOGLE_DRIVE_OAUTH_CLIENT_ID,
+            "client_secret": settings.GOOGLE_DRIVE_OAUTH_CLIENT_SECRET,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        })
+    if response.status_code != 200:
+        await db.system_config.update_one({"key": account_doc.get("key")}, {"$set": {"status": "token_refresh_error"}})
+        raise GoogleDriveCollectorError("Google access token refresh failed")
+    payload = response.json()
+    access_token = payload.get("access_token")
+    if not isinstance(access_token, str) or not access_token:
+        raise GoogleDriveCollectorError("Google token response did not include an access token")
+    # Google normally retains the original refresh token. If it rotates, CAS the
+    # encrypted replacement; a concurrent token writer cannot be overwritten.
+    rotated = payload.get("refresh_token")
+    if isinstance(rotated, str) and rotated and rotated != refresh_token:
+        result = await db.system_config.update_one(
+            {"key": account_doc["key"], "revision": account_doc.get("revision", 0)},
+            {"$set": {"refresh_token_enc": encrypt_versioned_secret(rotated), "revision": int(account_doc.get("revision", 0)) + 1}},
+        )
+        if result.modified_count != 1:
+            raise GoogleDriveCollectorError("Rotated Google refresh token could not be saved safely")
+    return access_token
+
+
+async def _google_request(method: str, url: str, access_token: str, *, params=None, json_body=None) -> dict[str, Any]:
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+        response = await client.request(
+            method,
+            url,
+            params=params,
+            json=json_body,
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+    if response.status_code >= 400:
+        if response.status_code == 410:
+            raise GoogleDriveCollectorError("Google Drive change cursor expired; operator rebaseline is required")
+        raise GoogleDriveCollectorError(f"Google API request failed with HTTP {response.status_code}")
+    try:
+        payload = response.json()
+    except (ValueError, TypeError) as exc:
+        raise GoogleDriveCollectorError("Google API returned an invalid response") from exc
+    if not isinstance(payload, dict):
+        raise GoogleDriveCollectorError("Google API returned an invalid response")
+    return payload
+
+
+async def _ensure_start_token(access_token: str) -> str:
+    result = await _google_request(
+        "GET",
+        f"{DRIVE_API}/changes/startPageToken",
+        access_token,
+        params={"fields": "startPageToken", "supportsAllDrives": "true"},
+    )
+    token = result.get("startPageToken")
+    if not isinstance(token, str) or not token:
+        raise GoogleDriveCollectorError("Google Drive did not return a start page token")
+    return token
+
+
+def _change_event(change: dict[str, Any], namespace: str) -> Optional[CloudActivityEvent]:
+    file = change.get("file") if isinstance(change.get("file"), dict) else {}
+    file_id = change.get("fileId") or file.get("id")
+    if not isinstance(file_id, str) or not file_id:
+        return None
+    occurred = change.get("time")
+    if not isinstance(occurred, str):
+        return None
+    try:
+        occurred_at = datetime.fromisoformat(occurred.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    event_type = "google_drive.file_modified"
+    action = ActionEnum.MODIFY
+    if file.get("trashed") is True:
+        event_type, action = "google_drive.file_deleted", ActionEnum.DELETE
+    elif change.get("removed") is True:
+        # "removed" can mean access loss, not deletion. Do not claim a delete.
+        event_type, action = "google_drive.file_removed", ActionEnum.SYSTEM
+    elif file.get("createdTime"):
+        try:
+            created_at = datetime.fromisoformat(str(file["createdTime"]).replace("Z", "+00:00"))
+            if abs((_utc(created_at) - _utc(occurred_at)).total_seconds()) <= 1:
+                event_type = "google_drive.file_created"
+        except ValueError:
+            pass
+    elif change.get("removedParents") and file.get("parents"):
+        event_type = "google_drive.file_moved"
+    metadata: dict[str, Any] = {"change_id": str(change.get("id") or "")}
+    if file.get("name"):
+        metadata["resource_name"] = str(file["name"])
+    if file.get("mimeType"):
+        metadata["mime_type"] = str(file["mimeType"])
+    if file.get("modifiedTime"):
+        metadata["modified_time"] = str(file["modifiedTime"])
+    return CloudActivityEvent(
+        provider=PROVIDER,
+        account_namespace=namespace,
+        provider_event_id=str(change.get("id") or "") or None,
+        event_type=event_type,
+        action=action,
+        source="provider_api",
+        resource_id=file_id,
+        resource_type="drive_file",
+        actor_id=None,
+        occurred_at=occurred_at,
+        metadata=metadata,
+        collection_method=CollectionMethod.DELTA_STATE_CHANGE,
+    )
+
+
+def _activity_event(activity: dict[str, Any], namespace: str) -> Optional[CloudActivityEvent]:
+    actions = activity.get("actions") if isinstance(activity.get("actions"), list) else []
+    detail = None
+    detail_key = None
+    for action_record in actions:
+        if not isinstance(action_record, dict):
+            continue
+        candidate = action_record.get("detail")
+        if isinstance(candidate, dict):
+            supported = next((key for key in ("upload", "create", "edit", "rename", "move", "delete", "restore", "permissionChange") if key in candidate), None)
+            if supported:
+                detail, detail_key = candidate[supported], supported
+                break
+    if detail_key is None:
+        primary = activity.get("primaryActionDetail")
+        if isinstance(primary, dict):
+            detail_key = next((key for key in ("upload", "create", "edit", "rename", "move", "delete", "restore", "permissionChange") if key in primary), None)
+            detail = primary.get(detail_key) if detail_key else None
+    mapping = {
+        "upload": ("google_drive.file_uploaded", ActionEnum.UPLOAD),
+        "create": ("google_drive.file_created", ActionEnum.MODIFY),
+        "edit": ("google_drive.file_modified", ActionEnum.MODIFY),
+        "rename": ("google_drive.file_renamed", ActionEnum.MODIFY),
+        "move": ("google_drive.file_moved", ActionEnum.MODIFY),
+        "delete": ("google_drive.file_deleted", ActionEnum.DELETE),
+        "restore": ("google_drive.file_restored", ActionEnum.MODIFY),
+        "permissionChange": ("google_drive.permission_changed", ActionEnum.PERMISSION_CHANGE),
+    }
+    if detail_key not in mapping:
+        return None
+    occurred = activity.get("timestamp")
+    range_timestamp = False
+    if not occurred and isinstance(activity.get("timeRange"), dict):
+        occurred = activity["timeRange"].get("endTime")
+        range_timestamp = True
+    if isinstance(occurred, dict):
+        occurred = occurred.get("timestamp") or occurred.get("range", {}).get("endTime")
+        range_timestamp = True
+    if not isinstance(occurred, str):
+        return None
+    try:
+        occurred_at = datetime.fromisoformat(occurred.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    target = next((item for item in activity.get("targets", []) if isinstance(item, dict) and isinstance(item.get("driveItem"), dict)), {})
+    drive_item = target.get("driveItem", {})
+    resource_name = drive_item.get("title") or drive_item.get("name")
+    resource_id = str(drive_item.get("name") or "").rsplit("/", 1)[-1] or None
+    actor_id = None
+    for actor in activity.get("actors", []):
+        if not isinstance(actor, dict):
+            continue
+        user = actor.get("user") or {}
+        known = user.get("knownUser") if isinstance(user, dict) else None
+        if isinstance(known, dict) and known.get("personName"):
+            actor_id = str(known["personName"])
+            break
+    identity = {
+        "timestamp": occurred_at.isoformat(),
+        "action": detail_key,
+        "detail": detail,
+        "targets": activity.get("targets", []),
+        "actors": activity.get("actors", []),
+    }
+    event_hash = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+    event_type, action = mapping[detail_key]
+    metadata: dict[str, Any] = {"activity_action": detail_key}
+    if range_timestamp:
+        metadata["timestamp_precision"] = "provider_time_range_end"
+    if detail_key == "create" and isinstance(detail, dict) and isinstance(detail.get("upload"), dict):
+        event_type, action = "google_drive.file_uploaded", ActionEnum.UPLOAD
+    if resource_name:
+        metadata["resource_name"] = str(resource_name).rsplit("/", 1)[-1]
+    if detail_key == "permissionChange" and isinstance(detail, dict) and detail.get("addedPermissions"):
+        event_type = "google_drive.file_shared"
+        action = ActionEnum.SHARE
+    return CloudActivityEvent(
+        provider=PROVIDER,
+        account_namespace=namespace,
+        provider_event_id="activity:" + event_hash,
+        event_type=event_type,
+        action=action,
+        source="provider_api",
+        resource_id=resource_id,
+        resource_type="drive_file" if resource_id else None,
+        actor_id=actor_id,
+        occurred_at=occurred_at,
+        metadata=metadata,
+        collection_method=CollectionMethod.PROVIDER_ACTIVITY,
+    )
+
+
+async def _persist_page(events: list[CloudActivityEvent]) -> int:
+    persisted = 0
+    db = get_database()
+    for event in events:
+        inserted = await persist_cloud_activity(event)
+        persisted += 1
+        if inserted and settings.AUTO_RISK_ENABLED and db is not None:
+            event_id = provider_event_identifier(event)
+            try:
+                ev_doc = await db.events.find_one({"event_id": event_id})
+                if ev_doc:
+                    await evaluate_persisted_endpoint_event(db, ev_doc)
+            except Exception as exc:
+                digest = hashlib.sha256(event_id.encode("utf-8")).hexdigest()[:12]
+                logger.warning(
+                    "Auto risk evaluation failed for Google Drive event digest %s (%s)",
+                    digest,
+                    type(exc).__name__[:64],
+                )
+    return persisted
+
+
+async def _create_or_renew_channel(db, account: dict, access_token: str, *, lease) -> None:
+    namespace = account["account_namespace"]
+    now = datetime.now(timezone.utc)
+    channels = await db.system_config.find({"record_type": "google_drive_channel", "account_namespace": namespace}).to_list(length=20)
+    active = [item for item in channels if isinstance(item.get("expiration_at"), datetime) and _utc(item["expiration_at"]) > now]
+    if any(_utc(item["expiration_at"]) - now > CHANNEL_RENEW_BEFORE for item in active):
+        return
+    page_token = await get_cursor_checkpoint_by_key(db, _state_key(namespace, "changes"))
+    if not page_token:
+        current = await db.system_config.find_one({"key": lease.key}) or {}
+        revision = int(current.get("revision") or 0)
+        page_token = await _ensure_start_token(access_token)
+        initialized = await commit_fenced_collector_state_for_namespace(
+            db,
+            lease,
+            CollectorStateUpdate(status="running", last_attempted_collection=now),
+            expected_revision=revision,
+            cursor_checkpoint=page_token,
+        )
+        if not initialized.committed:
+            raise GoogleDriveCollectorError("Initial Google Drive checkpoint lost its lease or revision")
+    channel_id = str(uuid.uuid4())
+    channel_token = secrets.token_urlsafe(32)
+    doc = {
+        "key": _channel_key(channel_id),
+        "record_type": "google_drive_channel",
+        "provider": PROVIDER,
+        "account_namespace": namespace,
+        "channel_id": channel_id,
+        "channel_token_enc": encrypt_versioned_secret(channel_token),
+        "state": "pending",
+        "created_at": now,
+    }
+    await db.system_config.insert_one(doc)
+    expiration_ms = int((now + timedelta(seconds=MAX_CHANNEL_SECONDS)).timestamp() * 1000)
+    try:
+        payload = await _google_request(
+            "POST",
+            f"{DRIVE_API}/changes/watch",
+            access_token,
+            params={
+                "pageToken": page_token,
+                "includeRemoved": "true",
+                "includeItemsFromAllDrives": "true",
+                "supportsAllDrives": "true",
+                "fields": "id,resourceId,expiration",
+            },
+            json_body={"id": channel_id, "type": "web_hook", "address": settings.GOOGLE_DRIVE_WEBHOOK_URL, "token": channel_token, "expiration": expiration_ms},
+        )
+    except Exception:
+        await db.system_config.update_one({"key": doc["key"], "state": "pending"}, {"$set": {"state": "failed"}})
+        raise
+    if payload.get("id") != channel_id or not payload.get("resourceId"):
+        await db.system_config.update_one({"key": doc["key"]}, {"$set": {"state": "invalid"}})
+        raise GoogleDriveCollectorError("Google Drive returned an invalid watch response")
+    expiry = payload.get("expiration")
+    try:
+        expiration_at = datetime.fromtimestamp(int(expiry) / 1000, tz=timezone.utc)
+    except (TypeError, ValueError, OSError):
+        expiration_at = now + timedelta(seconds=MAX_CHANNEL_SECONDS)
+    await db.system_config.update_one(
+        {"key": doc["key"], "state": "pending"},
+        {"$set": {"state": "active", "resource_id": payload["resourceId"], "expiration_at": expiration_at}},
+    )
+
+
+def _state_key(namespace: str, scope: str) -> str:
+    return CollectorLeaseTarget(PROVIDER, namespace, scope).lease_key
+
+
+async def _run_changes(db, account: dict, access_token: str, *, lease, scope: str) -> tuple[int, int]:
+    namespace = account["account_namespace"]
+    key = lease.key
+    current_doc = await db.system_config.find_one({"key": key}) or {}
+    revision = int(current_doc.get("revision") or 0)
+    try:
+        page_token = await get_cursor_checkpoint_by_key(db, key)
+    except CollectorStateDecryptionError as exc:
+        raise GoogleDriveCollectorError("Stored Google Drive change cursor is unreadable; operator recovery is required") from exc
+    if not page_token:
+        page_token = await _ensure_start_token(access_token)
+        result = await commit_fenced_collector_state_for_namespace(
+            db, lease, CollectorStateUpdate(status="running"), expected_revision=revision, cursor_checkpoint=page_token
+        )
+        if not result.committed:
+            raise GoogleDriveCollectorError("Initial Google Drive checkpoint lost its lease or revision")
+        revision = result.revision or revision + 1
+    total = 0
+    pages = 0
+    while True:
+        payload = await _google_request(
+            "GET", f"{DRIVE_API}/changes", access_token,
+            params={
+                "pageToken": page_token,
+                "includeRemoved": "true",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+                "fields": "nextPageToken,newStartPageToken,changes(id,fileId,removed,time,changeType,driveId,removedParents,file(id,name,mimeType,createdTime,modifiedTime,trashed,parents,webViewLink))",
+                "pageSize": 100,
+            },
+        )
+        changes = payload.get("changes") if isinstance(payload.get("changes"), list) else []
+        events = [event for raw in changes if isinstance(raw, dict) and (event := _change_event(raw, namespace)) is not None]
+        # Inserts are idempotent. A crash before checkpoint commit replays safely.
+        await _persist_page(events)
+        next_token = payload.get("nextPageToken") or payload.get("newStartPageToken")
+        if not isinstance(next_token, str) or not next_token:
+            raise GoogleDriveCollectorError("Google Drive changes page omitted its continuation token")
+        latest_event = max((event.occurred_at for event in events), default=current_doc.get("last_event_occurred"))
+        received_at = datetime.now(timezone.utc) if events else None
+        result = await commit_fenced_collector_state_for_namespace(
+            db,
+            lease,
+            CollectorStateUpdate(
+                status="running",
+                last_attempted_collection=datetime.now(timezone.utc),
+                **({"last_event_occurred": latest_event, "last_event_received": received_at} if received_at else {}),
+            ),
+            expected_revision=revision,
+            cursor_checkpoint=next_token,
+        )
+        if not result.committed:
+            raise GoogleDriveCollectorError("Google Drive checkpoint lost its lease or revision")
+        revision = result.revision or revision + 1
+        total += len(events)
+        pages += 1
+        page_token = next_token
+        if not payload.get("nextPageToken"):
+            break
+    return total, pages
+
+
+async def _run_activity(db, account: dict, access_token: str, *, lease, scope: str) -> int:
+    key = lease.key
+    state_doc = await db.system_config.find_one({"key": key}) or {}
+    revision = int(state_doc.get("revision") or 0)
+    now = datetime.now(timezone.utc)
+    watermark = state_doc.get("activity_watermark")
+    since = _utc(watermark) - ACTIVITY_OVERLAP if isinstance(watermark, datetime) else now - timedelta(days=1)
+    page_token = None
+    total = 0
+    latest_event: Optional[datetime] = None
+    while True:
+        query = {
+            "filter": f'time >= "{since.isoformat()}" AND time <= "{now.isoformat()}"',
+            "pageSize": 100,
+            "consolidationStrategy": {"none": {}},
+        }
+        if page_token:
+            query["pageToken"] = page_token
+        payload = await _google_request("POST", ACTIVITY_API, access_token, json_body=query)
+        activities = payload.get("activities") if isinstance(payload.get("activities"), list) else []
+        events = [event for item in activities if isinstance(item, dict) and (event := _activity_event(item, account["account_namespace"])) is not None]
+        await _persist_page(events)
+        total += len(events)
+        page_latest = max((event.occurred_at for event in events), default=None)
+        if page_latest is not None and (latest_event is None or page_latest > latest_event):
+            latest_event = page_latest
+        page_token = payload.get("nextPageToken")
+        if not page_token:
+            break
+    state_fields: dict[str, Any] = {"activity_watermark": now}
+    if latest_event is not None:
+        current_latest = state_doc.get("last_event_occurred")
+        if isinstance(current_latest, datetime) and _utc(current_latest) > _utc(latest_event):
+            latest_event = _utc(current_latest)
+        received_at = datetime.now(timezone.utc)
+        state_fields.update({
+            "last_event_occurred": latest_event,
+            "last_event_received": received_at,
+            "collection_lag_seconds": max(0.0, (received_at - _utc(latest_event)).total_seconds()),
+        })
+    result = await commit_fenced_document(db, lease, key, state_fields, expected_revision=revision)
+    if not result.committed:
+        raise GoogleDriveCollectorError("Google Drive Activity checkpoint lost its lease or revision")
+    return total
+
+
+async def _process_account(db, account: dict) -> dict[str, Any]:
+    namespace = account["account_namespace"]
+    target = CollectorLeaseTarget(PROVIDER, namespace, "changes")
+    acquired = await acquire_lease(db, target, generate_worker_id("gdrive_collector"), ttl_seconds=120)
+    if not acquired.acquired or acquired.lease is None:
+        return {"status": "locked"}
+    lease = acquired.lease
+    try:
+        access_token = await get_access_token(db, account)
+        await _create_or_renew_channel(db, account, access_token, lease=lease)
+        change_count, pages = await _run_changes(db, account, access_token, lease=lease, scope="changes")
+        activity_count = await _run_activity(db, account, access_token, lease=lease, scope="changes")
+        latest = await db.system_config.find_one({"key": lease.key}) or {}
+        rev = int(latest.get("revision") or 0)
+        commit = await commit_fenced_collector_state_for_namespace(
+            db, lease,
+            CollectorStateUpdate(status="healthy", last_successful_collection=datetime.now(timezone.utc), last_error_category=None),
+            expected_revision=rev,
+            reset_retry_count=True,
+        )
+        if not commit.committed:
+            return {"status": "lease_lost"}
+        await db.system_config.update_one({"key": account["key"]}, {"$set": {"status": "healthy", "last_successful_collection": datetime.now(timezone.utc)}})
+        await db.system_config.update_one(
+            {"key": account["key"], "sync_request_seq": int(account.get("sync_request_seq") or 0)},
+            {"$set": {"sync_requested": False}},
+        )
+        return {"status": "healthy", "change_events": change_count, "activity_events": activity_count, "change_pages": pages}
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        category = type(exc).__name__[:64]
+        logger.warning("Google Drive collector cycle failed safely (category=%s)", category)
+        latest = await db.system_config.find_one({"key": lease.key}) or {}
+        rev = int(latest.get("revision") or 0)
+        await commit_fenced_collector_state_for_namespace(
+            db, lease,
+            CollectorStateUpdate(status="degraded", last_attempted_collection=datetime.now(timezone.utc), last_error_category=category),
+            expected_revision=rev,
+            retry_increment=1,
+        )
+        await db.system_config.update_one({"key": account["key"]}, {"$set": {"status": "degraded", "last_error_category": category}})
+        return {"status": "degraded", "error_category": category}
+    finally:
+        await release_lease(db, lease)
+
+
+async def run_collector_cycle(db=None) -> dict[str, Any]:
+    if db is None:
+        db = get_database()
+    if db is None:
+        return {"status": "database_unavailable", "accounts": 0}
+    accounts = await db.system_config.find({"record_type": "google_drive_oauth_account"}).to_list(length=20)
+    results = []
+    for account in accounts:
+        try:
+            results.append(await _process_account(db, account))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Google Drive account collection failed safely (category=%s)", type(exc).__name__[:64])
+            results.append({"status": "degraded", "error_category": type(exc).__name__[:64]})
+    return {"status": "ok" if all(item.get("status") in {"healthy", "locked"} for item in results) else "degraded", "accounts": len(results), "results": results}
+
+
+async def periodic_google_drive_scheduler(interval_seconds: int = 300, stop_event: Optional[asyncio.Event] = None) -> None:
+    interval = max(60, min(int(interval_seconds), 3600))
+    logger.info("Google Drive Activity collector scheduler started (interval=%ds)", interval)
+    failures = 0
+    try:
+        while stop_event is None or not stop_event.is_set():
+            try:
+                result = await run_collector_cycle()
+                failures = failures + 1 if result.get("status") == "degraded" else 0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failures += 1
+                logger.warning("Google Drive collector cycle failed safely (category=%s)", type(exc).__name__[:64])
+            delay = min(interval * (2 ** min(failures, 5)), 3600) if failures else interval
+            if stop_event is None:
+                try:
+                    await asyncio.wait_for(_notification_wakeup.wait(), timeout=delay)
+                    _notification_wakeup.clear()
+                except asyncio.TimeoutError:
+                    continue
+            else:
+                wake_task = asyncio.create_task(_notification_wakeup.wait())
+                stop_task = asyncio.create_task(stop_event.wait())
+                done, pending = await asyncio.wait({wake_task, stop_task}, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if stop_task in done and stop_task.result():
+                    break
+                if wake_task in done:
+                    _notification_wakeup.clear()
+    except asyncio.CancelledError:
+        logger.info("Google Drive collector scheduler stopped")
+        raise
+
+
+async def accept_notification(channel_id: str, resource_id: str, token: str, resource_state: str, message_number: str) -> bool:
+    """Authenticate the opaque channel and durably request polling."""
+    db = get_database()
+    if db is None:
+        return False
+    channel = await db.system_config.find_one({"key": _channel_key(channel_id), "record_type": "google_drive_channel"})
+    if not isinstance(channel, dict):
+        return False
+    try:
+        expected = decrypt_versioned_secret(channel.get("channel_token_enc"))
+    except SecretDecryptionError:
+        logger.error("Google Drive webhook channel secret is unreadable")
+        return False
+    if not secrets.compare_digest(expected, token or ""):
+        return False
+    pending_sync = channel.get("state") == "pending" and resource_state == "sync" and message_number == "1"
+    if not pending_sync and resource_id != channel.get("resource_id"):
+        return False
+    if channel.get("state") not in {"pending", "active"}:
+        return False
+    if not isinstance(message_number, str) or not message_number.isdigit() or len(message_number) > 20:
+        return False
+    namespace = channel.get("account_namespace")
+    if not namespace:
+        return False
+    result = await db.system_config.update_one(
+        {"key": _oauth_key(namespace), "record_type": "google_drive_oauth_account"},
+        {"$set": {"sync_requested": True, "last_notification_at": datetime.now(timezone.utc)}, "$inc": {"sync_request_seq": 1}},
+    )
+    accepted = result.matched_count == 1
+    if accepted:
+        _notification_wakeup.set()
+    return accepted
+
+
+async def get_collector_health(db=None) -> dict[str, Any]:
+    """Safe operational summary; no account email, subject, cursor, or token."""
+    if db is None:
+        db = get_database()
+    if db is None:
+        return {"status": "database_unavailable", "configured_accounts": 0, "limitations": _LIMITATIONS}
+    try:
+        accounts = await db.system_config.find({"record_type": "google_drive_oauth_account"}).to_list(length=20)
+    except Exception as exc:
+        logger.warning("Google Drive collector health query failed safely (category=%s)", type(exc).__name__[:64])
+        return {"status": "unavailable", "configured_accounts": None, "limitations": _LIMITATIONS}
+    now = datetime.now(timezone.utc)
+    output = []
+    for account in accounts:
+        namespace = account.get("account_namespace")
+        try:
+            state = await db.system_config.find_one({"key": _state_key(namespace, "changes")}) if namespace else None
+            channels = await db.system_config.find({"record_type": "google_drive_channel", "account_namespace": namespace, "state": "active"}).to_list(length=20)
+        except Exception as exc:
+            logger.warning("Google Drive collector target health query failed safely (category=%s)", type(exc).__name__[:64])
+            output.append({"status": "unavailable", "channel_status": "unknown", "last_error_category": type(exc).__name__[:64]})
+            continue
+        expiries = [_utc(item["expiration_at"]) for item in channels if isinstance(item.get("expiration_at"), datetime)]
+        output.append({
+            "status": account.get("status", "configured"),
+            "last_successful_collection": (state or {}).get("last_successful_collection"),
+            "last_attempted_collection": (state or {}).get("last_attempted_collection"),
+            "last_error_category": (state or {}).get("last_error_category") or account.get("last_error_category"),
+            "retry_count": int((state or {}).get("retry_count") or 0),
+            "channel_status": "active" if any(expiry > now for expiry in expiries) else "missing_or_expiring",
+            "next_channel_expiration": min((expiry for expiry in expiries if expiry > now), default=None),
+            "collection_lag_seconds": (state or {}).get("collection_lag_seconds"),
+        })
+    return {"status": "not_configured" if not accounts else ("healthy" if all(row["status"] == "healthy" for row in output) else "degraded"), "configured_accounts": len(accounts), "accounts": output, "limitations": _LIMITATIONS}
+
+
+_LIMITATIONS = [
+    "Drive Changes API reports file metadata state changes, not reads, previews, or downloads.",
+    "Drive Activity API emits only actions returned for the authorized user and requested scope.",
+    "Personal Gmail does not provide Google Workspace Admin Reports audit coverage.",
+]

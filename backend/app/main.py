@@ -16,6 +16,7 @@ from app.api import (
     events,
     files,
     health,
+    google_drive_activity,
     incidents,
     investigation,
     privacy,
@@ -54,6 +55,7 @@ async def lifespan(app: FastAPI):
     scheduler_stop = asyncio.Event()
     scheduler_task = None
     graph_delta_task = None
+    google_drive_activity_task = None
     if settings.APP_ENV != "test":
         import threading
         from app.privacy.ocr import _resolve_tesseract_cmd
@@ -81,6 +83,14 @@ async def lifespan(app: FastAPI):
                     stop_event=scheduler_stop,
                 )
             )
+        if settings.GOOGLE_DRIVE_ACTIVITY_ENABLED:
+            from app.services.google_drive_collector import periodic_google_drive_scheduler
+            google_drive_activity_task = asyncio.create_task(
+                periodic_google_drive_scheduler(
+                    interval_seconds=settings.GOOGLE_DRIVE_ACTIVITY_INTERVAL_SECONDS,
+                    stop_event=scheduler_stop,
+                )
+            )
     logger.info("API startup complete for environment '%s'", settings.APP_ENV)
     yield
     scheduler_stop.set()
@@ -92,6 +102,18 @@ async def lifespan(app: FastAPI):
             graph_delta_task.cancel()
             try:
                 await graph_delta_task
+            except asyncio.CancelledError:
+                pass
+        except asyncio.CancelledError:
+            pass
+    if google_drive_activity_task is not None:
+        try:
+            await asyncio.wait_for(google_drive_activity_task, timeout=10.0)
+        except asyncio.TimeoutError:
+            logger.warning("Google Drive collector did not finish within drain window; cancelling.")
+            google_drive_activity_task.cancel()
+            try:
+                await google_drive_activity_task
             except asyncio.CancelledError:
                 pass
         except asyncio.CancelledError:
@@ -160,6 +182,7 @@ app.include_router(investigation.router, prefix=settings.API_V1_STR, tags=["inve
 app.include_router(relationships.router, prefix=settings.API_V1_STR, tags=["relationships"])
 app.include_router(system.router, prefix=settings.API_V1_STR, tags=["system"])
 app.include_router(webhooks.router, prefix=settings.API_V1_STR + "/webhooks", tags=["webhooks"])
+app.include_router(google_drive_activity.router, prefix=settings.API_V1_STR + "/google-drive", tags=["google-drive-activity"])
 
 
 @app.head("/", include_in_schema=False)
