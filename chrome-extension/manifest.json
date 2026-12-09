@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "SaaS Security Monitor — Google Drive Download Sensor",
+  "version": "1.0.0",
+  "description": "Metadata-only endpoint sensor that reports completed Google Drive file downloads to SaaS Security Monitor using an enrolled device credential.",
+  "permissions": [
+    "downloads",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://saas-monitoring.onrender.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "SaaS Security Monitor",
+    "default_popup": "popup.html"
+  }
+}

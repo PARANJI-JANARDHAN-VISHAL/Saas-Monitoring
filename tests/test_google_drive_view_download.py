@@ -275,3 +275,107 @@ async def test_endpoint_agent_and_provider_api_events_unify_with_auth_dedupe_and
     assert vw_row["device_id"] is None
     assert vw_row["metadata"]["identity_status"] == "UNVERIFIED"
     assert vw_row["resource_name"] == "Viewed.pdf"
+
+
+@pytest.mark.asyncio
+async def test_chrome_extension_enrollment_download_attribution_and_unified_events(client, db, monkeypatch):
+    monkeypatch.setattr(monitoring, "get_database", lambda: db)
+    await create_user("chrome-ext-admin", email="chrome-ext-admin@example.com", role="ADMIN")
+    await db.users.update_one({"user_id": "chrome-ext-admin"}, {"$set": {"monitoring_enabled": "ALLOWED"}})
+    admin_login = await login(client, "chrome-ext-admin")
+
+    # 1. Issue one-time enrollment token and enroll Chrome MV3 sensor
+    tok_resp = await client.post(
+        "/api/agent/enrollment-token",
+        headers=bearer(admin_login["access_token"]),
+    )
+    assert tok_resp.status_code == 200, tok_resp.text
+    enrollment_token = tok_resp.json()["enrollment_token"]
+
+    enroll_resp = await client.post(
+        "/api/agent/enroll",
+        json={
+            "enrollment_token": enrollment_token,
+            "device_id": "chrome-win-laptop-01",
+            "hostname": "Vishal-Windows-Chrome",
+            "os_version": "Windows Chrome MV3",
+            "agent_version": "1.0.0",
+        },
+    )
+    assert enroll_resp.status_code == 201, enroll_resp.text
+    device_token = enroll_resp.json()["device_token"]
+    assert enroll_resp.json()["device_id"] == "chrome-win-laptop-01"
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # 2. Reject non-Google-Drive download attribution and missing resource_name
+    bad_origin = await client.post(
+        "/api/agent/events",
+        headers={"X-Device-Token": device_token},
+        json=[
+            {
+                "event_id": "chr_gdrive_dl_spoofed_01",
+                "event_type": "google_drive.file_downloaded",
+                "timestamp": now_iso,
+                "action": "DOWNLOAD",
+                "resource_name": "not-drive.zip",
+                "metadata": {"download_origin": "chrome_downloads_api", "origin_host": "github.com"},
+            },
+            {
+                "event_id": "chr_gdrive_dl_noname_02",
+                "event_type": "google_drive.file_downloaded",
+                "timestamp": now_iso,
+                "action": "DOWNLOAD",
+                "resource_name": "",
+                "metadata": {"download_origin": "chrome_downloads_api", "origin_host": "drive.google.com"},
+            },
+        ],
+    )
+    assert bad_origin.status_code == 200
+    assert bad_origin.json()["accepted"] == 0
+    assert len(bad_origin.json()["rejected"]) == 2
+
+    # 3. Accept verified Chrome Google Drive download and deduplicate replay
+    chrome_payload = [{
+        "event_id": "chr_gdrive_dl_a1b2c3d4e5f60001",
+        "event_type": "google_drive.file_downloaded",
+        "timestamp": now_iso,
+        "action": "DOWNLOAD",
+        "resource_id": "1AbCdEfGhIjKlMnOpQrStUvWxYz",
+        "resource_name": "Confidential_Report.pdf",
+        "application": {"name": "Google Chrome", "sensor": "chrome_mv3_extension"},
+        "metadata": {
+            "download_origin": "chrome_downloads_api",
+            "origin_host": "drive.usercontent.google.com",
+            "mime_type": "application/pdf",
+            "size_bytes": 51200,
+        },
+    }]
+    ok = await client.post("/api/agent/events", headers={"X-Device-Token": device_token}, json=chrome_payload)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["accepted"] == 1 and ok.json()["duplicates"] == 0
+
+    replay = await client.post("/api/agent/events", headers={"X-Device-Token": device_token}, json=chrome_payload)
+    assert replay.status_code == 200
+    assert replay.json()["accepted"] == 0 and replay.json()["duplicates"] == 1
+
+    # 4. Verify appearance in unified /api/events consumed by Live Activity
+    events_resp = await client.get(
+        "/api/events",
+        params={"saas_app": "google_drive"},
+        headers=bearer(admin_login["access_token"]),
+    )
+    assert events_resp.status_code == 200, events_resp.text
+    matched = [r for r in events_resp.json() if r.get("event_id") == "chr_gdrive_dl_a1b2c3d4e5f60001"]
+    assert len(matched) == 1
+    ev = matched[0]
+    assert ev["event_type"] == "google_drive.file_downloaded"
+    assert ev["action"] == "DOWNLOAD"
+    assert ev["source"] == "endpoint_agent"
+    assert ev["saas_app"] == "google_drive"
+    assert ev["user_id"] == "chrome-ext-admin"
+    assert ev["device_id"] == "chrome-win-laptop-01"
+    assert ev["device_info"]["hostname"] == "Vishal-Windows-Chrome"
+    assert ev["resource_name"] == "Confidential_Report.pdf"
+    assert ev["metadata"]["provider_label"] == "Google Drive"
+    assert ev["metadata"]["source_label"] == "Endpoint Agent"

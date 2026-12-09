@@ -71,6 +71,35 @@ ALLOWED_ENDPOINT_EVENTS = {
 }
 MAX_BATCH_SIZE = 200
 
+_VALID_GDRIVE_DOWNLOAD_ORIGINS = frozenset({
+    "chrome_downloads_api",
+    "ntfs_zone_identifier",
+})
+_VALID_GDRIVE_HOSTS = frozenset({
+    "drive.google.com",
+    "drive.usercontent.google.com",
+    "docs.google.com",
+    "sheets.google.com",
+    "slides.google.com",
+    "drive.googleapis.com",
+})
+
+
+def _is_valid_google_drive_download_metadata(meta: Optional[dict]) -> bool:
+    if not isinstance(meta, dict):
+        return False
+    origin = str(meta.get("download_origin") or "").strip().lower()
+    if origin not in _VALID_GDRIVE_DOWNLOAD_ORIGINS:
+        return False
+    host = str(meta.get("origin_host") or "").strip().lower()
+    if not host:
+        return False
+    if host in _VALID_GDRIVE_HOSTS:
+        return True
+    if host.endswith(".googleusercontent.com") and ("docs" in host or "drive" in host):
+        return True
+    return False
+
 
 @router.post("/enrollment-token", response_model=EnrollmentTokenResponse)
 async def create_enrollment_token(
@@ -235,9 +264,16 @@ async def ingest_endpoint_events(
         if item.event_type not in ALLOWED_ENDPOINT_EVENTS:
             rejected.append({"index": index, "reason": "unsupported event_type"})
             continue
-        if item.event_type == "google_drive.file_downloaded" and item.action.value != "DOWNLOAD":
-            rejected.append({"index": index, "reason": "action mismatch for google_drive.file_downloaded"})
-            continue
+        if item.event_type == "google_drive.file_downloaded":
+            if item.action.value != "DOWNLOAD":
+                rejected.append({"index": index, "reason": "action mismatch for google_drive.file_downloaded"})
+                continue
+            if not item.resource_name or not item.resource_name.strip():
+                rejected.append({"index": index, "reason": "missing resource_name for google_drive.file_downloaded"})
+                continue
+            if not _is_valid_google_drive_download_metadata(item.metadata):
+                rejected.append({"index": index, "reason": "invalid google_drive download attribution"})
+                continue
         if item.event_type == "google_drive.file_viewed" and item.action.value != "VIEW":
             rejected.append({"index": index, "reason": "action mismatch for google_drive.file_viewed"})
             continue

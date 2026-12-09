@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>SaaS Security Monitor</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; width: 320px; margin: 0; padding: 14px; background: #0f172a; color: #e2e8f0; font-size: 13px; }
+    h1 { font-size: 14px; margin: 0 0 8px; color: #f8fafc; }
+    .sub { font-size: 11px; color: #94a3b8; margin: 0 0 12px; }
+    label { display: block; font-size: 11px; color: #cbd5e1; margin-top: 8px; }
+    input { width: 100%; box-sizing: border-box; margin-top: 4px; padding: 7px 8px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; font-size: 12px; }
+    button { margin-top: 10px; width: 100%; padding: 8px; border: 0; border-radius: 6px; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; font-size: 12px; }
+    button.secondary { background: #334155; }
+    button.danger { background: #dc2626; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+    .row { display: flex; justify-content: space-between; margin: 4px 0; font-size: 12px; }
+    .k { color: #94a3b8; }
+    .v { color: #f8fafc; font-family: monospace; max-width: 185px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .msg { margin-top: 8px; font-size: 11px; color: #93c5fd; }
+    .err { color: #fca5a5; }
+  </style>
+</head>
+<body>
+  <h1>SaaS Security Monitor</h1>
+  <p class="sub">Google Drive Download Sensor (metadata only)</p>
+
+  <div id="connected-view" style="display:none;">
+    <div class="card">
+      <div class="row"><span class="k">Status</span><span class="v" id="st-state">connected</span></div>
+      <div class="row"><span class="k">User</span><span class="v" id="st-user">—</span></div>
+      <div class="row"><span class="k">Device</span><span class="v" id="st-device">—</span></div>
+      <div class="row"><span class="k">Queued</span><span class="v" id="st-pending">0</span></div>
+      <div class="row"><span class="k">Last sent</span><span class="v" id="st-last">—</span></div>
+    </div>
+    <button id="btn-flush" class="secondary">Retry Pending Queue</button>
+    <button id="btn-disconnect" class="danger">Disconnect Device</button>
+  </div>
+
+  <div id="enroll-view" style="display:none;">
+    <label for="in-backend">Backend URL</label>
+    <input id="in-backend" type="url" value="https://saas-monitoring.onrender.com" />
+    <label for="in-hostname">Device Name</label>
+    <input id="in-hostname" type="text" placeholder="e.g. Windows-Laptop-Chrome" />
+    <label for="in-token">One-Time Enrollment Token</label>
+    <input id="in-token" type="password" placeholder="Paste token from Devices page" />
+    <button id="btn-enroll">Enroll Chrome Sensor</button>
+  </div>
+
+  <div id="msg" class="msg"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
