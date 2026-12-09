@@ -64,6 +64,8 @@ ALLOWED_ENDPOINT_EVENTS = {
     "file.deleted",
     "file.download_observed",
     "file.access_observed",
+    "google_drive.file_downloaded",
+    "google_drive.file_viewed",
     "failed_login.observed",
     "agent.error",
 }
@@ -233,6 +235,12 @@ async def ingest_endpoint_events(
         if item.event_type not in ALLOWED_ENDPOINT_EVENTS:
             rejected.append({"index": index, "reason": "unsupported event_type"})
             continue
+        if item.event_type == "google_drive.file_downloaded" and item.action.value != "DOWNLOAD":
+            rejected.append({"index": index, "reason": "action mismatch for google_drive.file_downloaded"})
+            continue
+        if item.event_type == "google_drive.file_viewed" and item.action.value != "VIEW":
+            rejected.append({"index": index, "reason": "action mismatch for google_drive.file_viewed"})
+            continue
         timestamp = item.timestamp
         if timestamp.tzinfo is None:
             timestamp = timestamp.replace(tzinfo=timezone.utc)
@@ -253,7 +261,7 @@ async def ingest_endpoint_events(
             device_id=principal.device_id,
             session_id=None,
             source="endpoint_agent",
-            saas_app="endpoint",
+            saas_app="google_drive" if item.event_type.startswith("google_drive.") else "endpoint",
             resource_id=sanitize_event_field(item.resource_id, "resource_id"),
             resource_name=sanitize_event_field(item.resource_name, "resource_name"),
             application=(

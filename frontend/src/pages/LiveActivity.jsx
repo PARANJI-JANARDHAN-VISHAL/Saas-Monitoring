@@ -28,7 +28,7 @@ import {
 } from '../components/ui';
 
 const LIMIT = 50;
-const ACTIONS = ['', 'ACCESS', 'DOWNLOAD', 'UPLOAD', 'MODIFY', 'DELETE', 'SHARE', 'PERMISSION_CHANGE', 'EXECUTE', 'SESSION', 'SYSTEM'];
+const ACTIONS = ['', 'ACCESS', 'VIEW', 'DOWNLOAD', 'UPLOAD', 'MODIFY', 'DELETE', 'SHARE', 'PERMISSION_CHANGE', 'EXECUTE', 'SESSION', 'SYSTEM'];
 const PROVIDERS = [
   { value: 'google_drive', label: 'Google Drive' },
   { value: 'onedrive', label: 'OneDrive' },

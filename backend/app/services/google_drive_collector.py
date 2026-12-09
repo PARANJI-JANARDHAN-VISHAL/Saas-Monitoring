@@ -478,6 +478,23 @@ def _change_event(change: dict[str, Any], namespace: str) -> Optional[CloudActiv
             pass
     elif change.get("removedParents") and file.get("parents"):
         event_type = "google_drive.file_moved"
+    if event_type == "google_drive.file_modified" and file.get("viewedByMeTime"):
+        try:
+            viewed_at = datetime.fromisoformat(str(file["viewedByMeTime"]).replace("Z", "+00:00"))
+            modified_raw = file.get("modifiedTime")
+            modified_at = (
+                datetime.fromisoformat(str(modified_raw).replace("Z", "+00:00"))
+                if modified_raw
+                else None
+            )
+            # Classify as VIEW only when viewedByMeTime matches the change timestamp
+            # and modifiedTime did not advance (proving a view without modification).
+            if abs((_utc(viewed_at) - _utc(occurred_at)).total_seconds()) <= 2 and (
+                modified_at is None or (_utc(viewed_at) - _utc(modified_at)).total_seconds() > 2
+            ):
+                event_type, action = "google_drive.file_viewed", ActionEnum.VIEW
+        except ValueError:
+            pass
     metadata: dict[str, Any] = {"change_id": str(change.get("id") or "")}
     if file.get("name"):
         metadata["resource_name"] = str(file["name"])
@@ -713,7 +730,7 @@ async def _run_changes(db, account: dict, access_token: str, *, lease, scope: st
                 "supportsAllDrives": "true",
                 "includeItemsFromAllDrives": "true",
                 # Use only valid Drive API v3 Change fields (v3 Change has no 'id' or 'removedParents').
-                "fields": "nextPageToken,newStartPageToken,changes(changeType,time,removed,fileId,driveId,file(id,name,mimeType,createdTime,modifiedTime,trashed,parents,webViewLink))",
+                "fields": "nextPageToken,newStartPageToken,changes(changeType,time,removed,fileId,driveId,file(id,name,mimeType,createdTime,modifiedTime,viewedByMeTime,trashed,parents,webViewLink))",
                 "pageSize": 100,
             },
         )

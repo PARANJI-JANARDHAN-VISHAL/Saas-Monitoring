@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 
 class ActionEnum(str, Enum):
     ACCESS = "ACCESS"
+    VIEW = "VIEW"
     DOWNLOAD = "DOWNLOAD"
     UPLOAD = "UPLOAD"
     MODIFY = "MODIFY"

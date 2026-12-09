@@ -51,6 +51,7 @@ class EventMapper:
     # Dedicated Google Drive / Workspace file hosts
     GOOGLE_DRIVE_DEDICATED_HOSTS = frozenset({
         "drive.google.com",
+        "drive.usercontent.google.com",
         "docs.google.com",
         "sheets.google.com",
         "slides.google.com",
@@ -210,10 +211,16 @@ class EventMapper:
                 "download" in path_query
                 or "alt=media" in path_query
                 or "/content" in path_query
+                or (saas == "google_drive" and "/export" in path_query and "format=" in path_query)
                 or (saas == "slack" and "/files-pri/" in path_query)
                 or (saas == "jira" and "/secure/attachment/" in path_query)
             ):
                 return ActionEnum.DOWNLOAD
+            if saas == "google_drive" and (
+                re.search(r"/(?:file|document|spreadsheets|presentation)/d/[a-z0-9_-]{10,128}(?:/(?:view|preview|edit))?(?:$|\?)", path_query)
+                or "/open?" in path_query
+            ):
+                return ActionEnum.VIEW
             return ActionEnum.ACCESS
         elif method == "POST":
             if (
@@ -424,8 +431,16 @@ class EventMapper:
             "ip_address": client_ip
         }
         
+        event_type = "saas.activity"
+        if saas == "google_drive":
+            if action == ActionEnum.DOWNLOAD:
+                event_type = "google_drive.file_downloaded"
+            elif action == ActionEnum.VIEW:
+                event_type = "google_drive.file_viewed"
+
         return EventModel(
             event_id=event_id,
+            event_type=event_type,
             user_id=user_id,
             session_id=session_id,
             saas_app=saas,

@@ -15,12 +15,14 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import threading
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import parse_qsl, urlparse
 
 from .base import Collector, make_event
 from .windows_native import (
@@ -500,6 +502,69 @@ class FileCollector(Collector):
 
     _IGNORED_SUFFIXES = {".tmp", ".part", ".crdownload", ".partial", ".lock"}
     _IGNORED_PREFIXES = ("~$", ".~")
+    _GDRIVE_DOWNLOAD_HOSTS = frozenset({
+        "drive.google.com",
+        "drive.usercontent.google.com",
+        "docs.google.com",
+        "sheets.google.com",
+        "slides.google.com",
+        "drive.googleapis.com",
+    })
+
+    @classmethod
+    def _parse_google_drive_zone_text(cls, text: str) -> Optional[Dict[str, Optional[str]]]:
+        """Parse NTFS Zone.Identifier metadata for a verified Google Drive download origin.
+
+        Reads only HostUrl/ReferrerUrl hostnames and Drive file IDs; never returns
+        query secrets, auth tokens, or file contents.
+        """
+        urls: List[str] = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            lowered = stripped.lower()
+            if lowered.startswith("hosturl=") or lowered.startswith("referrerurl="):
+                _, _, raw_url = stripped.partition("=")
+                if raw_url.strip():
+                    urls.append(raw_url.strip())
+        if not urls:
+            return None
+        matched_host: Optional[str] = None
+        drive_file_id: Optional[str] = None
+        for raw_url in urls:
+            parsed = urlparse(raw_url)
+            host = (parsed.hostname or "").strip().lower()
+            is_gdrive = (
+                host in cls._GDRIVE_DOWNLOAD_HOSTS
+                or (host.endswith(".googleusercontent.com") and ("docs" in host or "drive" in host))
+            )
+            if not is_gdrive:
+                continue
+            matched_host = matched_host or host
+            if drive_file_id is None:
+                d_match = re.search(r"/d/([A-Za-z0-9_-]{10,128})(?:/|$)", parsed.path or "")
+                if d_match:
+                    drive_file_id = d_match.group(1)
+                elif parsed.query:
+                    for k, v in parse_qsl(parsed.query, keep_blank_values=False):
+                        if k.lower() == "id" and re.fullmatch(r"[A-Za-z0-9_-]{10,128}", v.strip()):
+                            drive_file_id = v.strip()
+                            break
+        if not matched_host:
+            return None
+        return {"origin_host": matched_host, "drive_file_id": drive_file_id}
+
+    @classmethod
+    def _read_google_drive_zone_origin(cls, path: Path) -> Optional[Dict[str, Optional[str]]]:
+        """Best-effort metadata-only NTFS Zone.Identifier inspection on Windows."""
+        if os.name != "nt":
+            return None
+        ads_path = f"{path}:Zone.Identifier"
+        try:
+            with open(ads_path, "r", encoding="utf-8", errors="replace") as handle:
+                content = handle.read(4096)
+        except OSError:
+            return None
+        return cls._parse_google_drive_zone_text(content)
 
     def __init__(
         self,
@@ -563,6 +628,32 @@ class FileCollector(Collector):
         }
         if size is not None and size >= 0:
             metadata["size_bytes"] = int(size)
+        if event_type == "file.created":
+            gdrive_origin = self._read_google_drive_zone_origin(path)
+            if gdrive_origin is not None:
+                moment = _now()
+                # Deduplicate rapid browser rename/write bursts into one deterministic event ID
+                bucket = int(moment.timestamp() // 10)
+                dedupe_seed = f"gdrive_dl:{digest}:{size or 0}:{bucket}"
+                event_id = "ep_gdrive_dl_" + hashlib.sha256(dedupe_seed.encode("utf-8")).hexdigest()[:32]
+                metadata.update({
+                    "download_origin": "ntfs_zone_identifier",
+                    "origin_host": gdrive_origin["origin_host"],
+                })
+                event = make_event(
+                    "google_drive.file_downloaded",
+                    "DOWNLOAD",
+                    resource_id=gdrive_origin["drive_file_id"] or f"file:{digest}",
+                    resource_name=path.name,
+                    metadata=metadata,
+                    timestamp=moment,
+                )
+                event["event_id"] = event_id
+                with self._lock:
+                    if len(self._queue) >= self._queue.maxlen:
+                        self._dropped += 1
+                    self._queue.append(event)
+                return
         action = "DELETE" if event_type == "file.deleted" else "MODIFY"
         event = make_event(
             event_type,

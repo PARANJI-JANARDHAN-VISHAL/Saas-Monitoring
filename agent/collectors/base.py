@@ -27,12 +27,15 @@ ALLOWED_EVENT_TYPES = {
     "file.deleted",
     "file.download_observed",
     "file.access_observed",
+    "google_drive.file_downloaded",
+    "google_drive.file_viewed",
     "failed_login.observed",
     "agent.error",
 }
 
 ALLOWED_ACTIONS = {
     "ACCESS",
+    "VIEW",
     "DOWNLOAD",
     "UPLOAD",
     "MODIFY",
