@@ -14,7 +14,10 @@ import base64
 import hashlib
 import json
 import logging
+import os
+import re
 import secrets
+import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -134,6 +137,55 @@ def _safe_error_category(prefix: str, raw: Optional[str]) -> str:
     return f"{prefix}_{cleaned}"[:64]
 
 
+_SAFE_TYPE_NAMES = frozenset({
+    "NoneType", "dict", "list", "tuple", "set", "str", "int", "float", "bool",
+    "bytes", "datetime", "datetime.datetime", "date", "object",
+})
+_DIAG_URL_RE = re.compile(r"(?i)(?:https?|ftp)://\S+")
+_DIAG_EMAIL_RE = re.compile(r"\b[^\s@'\"<>]+@[^\s@'\"<>]+\.[^\s@'\"<>]+\b")
+_DIAG_BEARER_RE = re.compile(r"(?i)\b(?:bearer|basic)\s+\S+")
+_DIAG_ACTOR_OR_ITEM_RE = re.compile(r"\b(?:people|items|drives)/[^\s'\"<>]+")
+_DIAG_SECRET_KV_RE = re.compile(
+    r"(?i)\b(?:authorization|access[_-]?token|refresh[_-]?token|client[_-]?secret|api[_-]?key|token|secret|password|cookie)\s*[:=]\s*\S+"
+)
+_DIAG_LONG_OPAQUE_RE = re.compile(r"\b[A-Za-z0-9._~+/=-]{24,}\b")
+_DIAG_QUOTED_RE = re.compile(r"(['\"])([^'\"]{1,256})\1")
+
+
+def _format_safe_traceback(exc: BaseException) -> str:
+    """Format full traceback frames as filename:lineno in func without locals or source lines."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return "none"
+    parts = []
+    for frame in frames[:20]:
+        filename = os.path.basename(frame.filename or "unknown")
+        parts.append(f"{filename}:{frame.lineno} in {frame.name}")
+    return " -> ".join(parts)
+
+
+def _sanitize_exception_message(exc: BaseException) -> str:
+    """Sanitize an exception message so Python type/logic errors stay legible without secrets or PII."""
+    raw = " ".join(str(exc or "").split())
+    if not raw:
+        return "none"
+    sanitized = _DIAG_URL_RE.sub("[REDACTED_URL]", raw)
+    sanitized = _DIAG_BEARER_RE.sub("[REDACTED_AUTH]", sanitized)
+    sanitized = _DIAG_SECRET_KV_RE.sub("[REDACTED_SECRET]", sanitized)
+    sanitized = _DIAG_EMAIL_RE.sub("[REDACTED_EMAIL]", sanitized)
+    sanitized = _DIAG_ACTOR_OR_ITEM_RE.sub("[REDACTED_ID]", sanitized)
+
+    def _scrub_quoted(match: re.Match) -> str:
+        quote_char, inner = match.group(1), match.group(2)
+        if inner in _SAFE_TYPE_NAMES:
+            return match.group(0)
+        if len(inner) <= 16 and inner.isidentifier():
+            return match.group(0)
+        return f"{quote_char}[REDACTED]{quote_char}"
+
+    sanitized = _DIAG_QUOTED_RE.sub(_scrub_quoted, sanitized)
+    sanitized = _DIAG_LONG_OPAQUE_RE.sub("[REDACTED_TOKEN]", sanitized)
+    return sanitized[:200]
 def _parse_granted_scopes(scope_str: Any) -> Optional[dict[str, bool]]:
     """Extract safe boolean flags for expected Drive scopes without logging raw tokens."""
     if not isinstance(scope_str, str) or not scope_str.strip():
@@ -772,15 +824,20 @@ async def _process_account(db, account: dict) -> dict[str, Any]:
             activity_http_status = getattr(act_exc, "http_status", None) if isinstance(act_exc, GoogleDriveCollectorError) else None
             activity_error_reason = getattr(act_exc, "error_reason", None) if isinstance(act_exc, GoogleDriveCollectorError) else None
             act_operation = getattr(act_exc, "operation", "activity.query") if isinstance(act_exc, GoogleDriveCollectorError) else "activity.query"
+            tb_frames = _format_safe_traceback(act_exc)
+            safe_message = _sanitize_exception_message(act_exc)
             logger.warning(
                 "Google Drive Activity API failed safely while Changes API succeeded "
-                "(correlation_id=%s operation=%s exception=%s http_status=%s error_reason=%s change_events=%d)",
+                "(correlation_id=%s operation=%s exception=%s http_status=%s error_reason=%s "
+                "change_events=%d message=%s traceback=%s)",
                 correlation_id,
                 act_operation,
                 activity_error_category,
                 activity_http_status if activity_http_status is not None else "none",
                 activity_error_reason or "none",
                 change_count,
+                safe_message,
+                tb_frames,
             )
 
         now = datetime.now(timezone.utc)

@@ -839,3 +839,71 @@ async def test_changes_success_with_activity_403_preserves_changes_and_reports_p
     assert health_ok["accounts"][0]["activity_http_status"] is None
     assert health_ok["accounts"][0]["activity_error_reason"] is None
     assert health_ok["accounts"][0]["last_error_category"] is None
+
+
+@pytest.mark.asyncio
+async def test_activity_typeerror_diagnostic_log_records_traceback_without_secrets_or_pii(db, monkeypatch, caplog):
+    monkeypatch.setattr(monitoring, "get_database", lambda: db)
+    monkeypatch.setattr(collector, "get_database", lambda: db)
+    monkeypatch.setattr(collector.settings, "AUTO_RISK_ENABLED", False)
+    monkeypatch.setattr(collector.settings, "GOOGLE_DRIVE_WEBHOOK_URL", "https://backend.test/api/google-drive/webhooks/changes")
+
+    namespace = await collector.save_oauth_account(
+        db, subject="typeerror-diag-subject", refresh_token="refresh-secret-999999999999", connected_by="admin"
+    )
+    account = await db.system_config.find_one({"key": collector._oauth_key(namespace)})
+    assert account is not None
+
+    async def fake_access_token(_db, _account):
+        return "ya29.access-token-secret-999999999999"
+
+    monkeypatch.setattr(collector, "get_access_token", fake_access_token)
+
+    async def fake_google_request(method, url, access_token, *, params=None, json_body=None):
+        op = collector._operation_for_url(method, url)
+        if op == "changes.getStartPageToken":
+            return {"startPageToken": "tok-diag-1"}
+        if op == "changes.watch":
+            return {"id": json_body["id"], "resourceId": "res-diag-tb", "expiration": "4102444800000"}
+        if op == "changes.list":
+            return {"changes": [], "newStartPageToken": "tok-diag-2"}
+        raise AssertionError(f"Unexpected op {op}")
+
+    monkeypatch.setattr(collector, "_google_request", fake_google_request)
+
+    async def failing_run_activity(*_args, **_kwargs):
+        raise TypeError(
+            "'NoneType' object is not subscriptable while reading 'Confidential_Payroll_2026.pdf' "
+            "for people/1092837465 alice@gmail.com Authorization: Bearer ya29.leaked_header_token_1234567890 "
+            "client_secret=super-secret-oauth-val https://drive.google.com/file/d/secret123"
+        )
+
+    monkeypatch.setattr(collector, "_run_activity", failing_run_activity)
+
+    with caplog.at_level(logging.WARNING, logger=collector.logger.name):
+        result = await collector._process_account(db, account)
+
+    assert result["status"] == "partial"
+    assert result["changes_status"] == "healthy"
+    assert result["activity_status"] == "degraded"
+
+    logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "correlation_id=gdrive_" in logs
+    assert "operation=activity.query" in logs
+    assert "exception=TypeError" in logs
+    assert "message='NoneType' object is not subscriptable" in logs
+    assert "traceback=" in logs
+    assert "in _process_account" in logs
+    assert "in failing_run_activity" in logs
+
+    for forbidden in (
+        "Confidential_Payroll_2026.pdf",
+        "people/1092837465",
+        "alice@gmail.com",
+        "ya29.leaked_header_token_1234567890",
+        "ya29.access-token-secret-999999999999",
+        "refresh-secret-999999999999",
+        "super-secret-oauth-val",
+        "https://drive.google.com/file/d/secret123",
+    ):
+        assert forbidden not in logs, f"Sensitive value leaked in diagnostic log: {forbidden}"
