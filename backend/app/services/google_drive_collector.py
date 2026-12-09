@@ -84,6 +84,43 @@ HTTP_TIMEOUT = 20.0
 class GoogleDriveCollectorError(RuntimeError):
     """Safe category for collector failures; never includes provider response bodies."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        operation: str = "unknown",
+        http_status: Optional[int] = None,
+        error_reason: Optional[str] = None,
+    ):
+        super().__init__(message)
+        self.operation = str(operation or "unknown")[:64]
+        self.http_status = http_status
+        self.error_reason = str(error_reason)[:64] if error_reason else None
+
+
+def _extract_google_error_reason(response: httpx.Response) -> Optional[str]:
+    """Extract only the structured Google error reason/status code, never message bodies."""
+    try:
+        payload = response.json()
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, str) and error.strip():
+        return error.strip()[:64]
+    if not isinstance(error, dict):
+        return None
+    errors = error.get("errors")
+    if isinstance(errors, list):
+        for item in errors:
+            if isinstance(item, dict) and isinstance(item.get("reason"), str) and item["reason"].strip():
+                return item["reason"].strip()[:64]
+    status = error.get("status")
+    if isinstance(status, str) and status.strip():
+        return status.strip()[:64]
+    return None
+
 
 def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
@@ -223,7 +260,12 @@ async def get_access_token(db, account_doc: dict) -> str:
         })
     if response.status_code != 200:
         await db.system_config.update_one({"key": account_doc.get("key")}, {"$set": {"status": "token_refresh_error"}})
-        raise GoogleDriveCollectorError("Google access token refresh failed")
+        raise GoogleDriveCollectorError(
+            "Google access token refresh failed",
+            operation="oauth.token_refresh",
+            http_status=response.status_code,
+            error_reason=_extract_google_error_reason(response),
+        )
     payload = response.json()
     access_token = payload.get("access_token")
     if not isinstance(access_token, str) or not access_token:
@@ -241,7 +283,28 @@ async def get_access_token(db, account_doc: dict) -> str:
     return access_token
 
 
-async def _google_request(method: str, url: str, access_token: str, *, params=None, json_body=None) -> dict[str, Any]:
+def _operation_for_url(method: str, url: str) -> str:
+    path = urlsplit(url).path
+    if path.endswith("/changes/startPageToken"):
+        return "changes.getStartPageToken"
+    if path.endswith("/changes/watch"):
+        return "changes.watch"
+    if path.endswith("/changes"):
+        return "changes.list"
+    if path.endswith("/activity:query"):
+        return "activity.query"
+    return f"{method.upper()}:{path[-48:]}"
+
+
+async def _google_request(
+    method: str,
+    url: str,
+    access_token: str,
+    *,
+    params=None,
+    json_body=None,
+) -> dict[str, Any]:
+    operation = _operation_for_url(method, url)
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
         response = await client.request(
             method,
@@ -251,15 +314,36 @@ async def _google_request(method: str, url: str, access_token: str, *, params=No
             headers={"Authorization": f"Bearer {access_token}"},
         )
     if response.status_code >= 400:
+        reason = _extract_google_error_reason(response)
         if response.status_code == 410:
-            raise GoogleDriveCollectorError("Google Drive change cursor expired; operator rebaseline is required")
-        raise GoogleDriveCollectorError(f"Google API request failed with HTTP {response.status_code}")
+            raise GoogleDriveCollectorError(
+                "Google Drive change cursor expired; operator rebaseline is required",
+                operation=operation,
+                http_status=410,
+                error_reason=reason or "cursor_expired",
+            )
+        raise GoogleDriveCollectorError(
+            f"Google API request failed with HTTP {response.status_code}",
+            operation=operation,
+            http_status=response.status_code,
+            error_reason=reason,
+        )
     try:
         payload = response.json()
     except (ValueError, TypeError) as exc:
-        raise GoogleDriveCollectorError("Google API returned an invalid response") from exc
+        raise GoogleDriveCollectorError(
+            "Google API returned an invalid response",
+            operation=operation,
+            http_status=response.status_code,
+            error_reason="invalid_json",
+        ) from exc
     if not isinstance(payload, dict):
-        raise GoogleDriveCollectorError("Google API returned an invalid response")
+        raise GoogleDriveCollectorError(
+            "Google API returned an invalid response",
+            operation=operation,
+            http_status=response.status_code,
+            error_reason="non_object_json",
+        )
     return payload
 
 
@@ -272,7 +356,11 @@ async def _ensure_start_token(access_token: str) -> str:
     )
     token = result.get("startPageToken")
     if not isinstance(token, str) or not token:
-        raise GoogleDriveCollectorError("Google Drive did not return a start page token")
+        raise GoogleDriveCollectorError(
+            "Google Drive did not return a start page token",
+            operation="changes.getStartPageToken",
+            error_reason="missing_start_page_token",
+        )
     return token
 
 
@@ -538,7 +626,8 @@ async def _run_changes(db, account: dict, access_token: str, *, lease, scope: st
                 "includeRemoved": "true",
                 "supportsAllDrives": "true",
                 "includeItemsFromAllDrives": "true",
-                "fields": "nextPageToken,newStartPageToken,changes(id,fileId,removed,time,changeType,driveId,removedParents,file(id,name,mimeType,createdTime,modifiedTime,trashed,parents,webViewLink))",
+                # Use only valid Drive API v3 Change fields (v3 Change has no 'id' or 'removedParents').
+                "fields": "nextPageToken,newStartPageToken,changes(changeType,time,removed,fileId,driveId,file(id,name,mimeType,createdTime,modifiedTime,trashed,parents,webViewLink))",
                 "pageSize": 100,
             },
         )
@@ -583,9 +672,11 @@ async def _run_activity(db, account: dict, access_token: str, *, lease, scope: s
     page_token = None
     total = 0
     latest_event: Optional[datetime] = None
+    since_ms = int(_utc(since).timestamp() * 1000)
+    now_ms = int(_utc(now).timestamp() * 1000)
     while True:
         query = {
-            "filter": f'time >= "{since.isoformat()}" AND time <= "{now.isoformat()}"',
+            "filter": f"time >= {since_ms} AND time <= {now_ms}",
             "pageSize": 100,
             "consolidationStrategy": {"none": {}},
         }
@@ -626,6 +717,7 @@ async def _process_account(db, account: dict) -> dict[str, Any]:
     if not acquired.acquired or acquired.lease is None:
         return {"status": "locked"}
     lease = acquired.lease
+    correlation_id = f"gdrive_{uuid.uuid4().hex[:12]}"
     try:
         access_token = await get_access_token(db, account)
         await _create_or_renew_channel(db, account, access_token, lease=lease)
@@ -641,17 +733,38 @@ async def _process_account(db, account: dict) -> dict[str, Any]:
         )
         if not commit.committed:
             return {"status": "lease_lost"}
-        await db.system_config.update_one({"key": account["key"]}, {"$set": {"status": "healthy", "last_successful_collection": datetime.now(timezone.utc)}})
+        await db.system_config.update_one(
+            {"key": account["key"]},
+            {"$set": {"status": "healthy", "last_successful_collection": datetime.now(timezone.utc), "last_error_category": None}},
+        )
         await db.system_config.update_one(
             {"key": account["key"], "sync_request_seq": int(account.get("sync_request_seq") or 0)},
             {"$set": {"sync_requested": False}},
+        )
+        logger.info(
+            "Google Drive collector cycle succeeded (correlation_id=%s change_events=%d activity_events=%d change_pages=%d)",
+            correlation_id,
+            change_count,
+            activity_count,
+            pages,
         )
         return {"status": "healthy", "change_events": change_count, "activity_events": activity_count, "change_pages": pages}
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         category = type(exc).__name__[:64]
-        logger.warning("Google Drive collector cycle failed safely (category=%s)", category)
+        operation = getattr(exc, "operation", "unknown") if isinstance(exc, GoogleDriveCollectorError) else "unknown"
+        http_status = getattr(exc, "http_status", None) if isinstance(exc, GoogleDriveCollectorError) else None
+        error_reason = getattr(exc, "error_reason", None) if isinstance(exc, GoogleDriveCollectorError) else None
+        logger.warning(
+            "Google Drive collector cycle failed safely "
+            "(correlation_id=%s operation=%s exception=%s http_status=%s error_reason=%s)",
+            correlation_id,
+            operation,
+            category,
+            http_status if http_status is not None else "none",
+            error_reason or "none",
+        )
         latest = await db.system_config.find_one({"key": lease.key}) or {}
         rev = int(latest.get("revision") or 0)
         await commit_fenced_collector_state_for_namespace(

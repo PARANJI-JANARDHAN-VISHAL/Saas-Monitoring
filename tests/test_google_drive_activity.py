@@ -592,3 +592,115 @@ async def test_oauth_start_enforces_admin_csrf_and_conditional_mfa(client, db, m
     query = parse_qs(urlparse(ok_mfa.json()["authorization_url"]).query)
     assert query["code_challenge_method"] == ["S256"]
     assert "state" in query and "nonce" in query
+
+
+@pytest.mark.asyncio
+async def test_changes_fields_valid_v3_structured_failure_diagnostics_and_recovery(db, monkeypatch, caplog):
+    import httpx
+
+    monkeypatch.setattr(monitoring, "get_database", lambda: db)
+    monkeypatch.setattr(collector, "get_database", lambda: db)
+    monkeypatch.setattr(collector.settings, "AUTO_RISK_ENABLED", False)
+    monkeypatch.setattr(collector.settings, "GOOGLE_DRIVE_WEBHOOK_URL", "https://backend.test/api/google-drive/webhooks/changes")
+
+    namespace = await collector.save_oauth_account(
+        db, subject="diag-recovery-subject", refresh_token="refresh-token-secret-xyz", connected_by="admin"
+    )
+    account = await db.system_config.find_one({"key": collector._oauth_key(namespace)})
+    assert account is not None
+
+    async def fake_access_token(_db, _account):
+        return "access-token-secret-xyz"
+
+    monkeypatch.setattr(collector, "get_access_token", fake_access_token)
+
+    # First cycle: changes.watch succeeds, changes.list returns HTTP 400 with structured reason
+    captured_changes_fields = []
+    captured_activity_queries = []
+    fail_changes = {"active": True}
+
+    async def fake_google_request(method, url, access_token, *, params=None, json_body=None):
+        operation = collector._operation_for_url(method, url)
+        if operation == "changes.getStartPageToken":
+            return {"startPageToken": "tok-1"}
+        if operation == "changes.watch":
+            return {"id": json_body["id"], "resourceId": "res-diag-1", "expiration": "4102444800000"}
+        if operation == "changes.list":
+            captured_changes_fields.append(params["fields"])
+            if fail_changes["active"]:
+                fake_resp = httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "code": 400,
+                            "message": "SENSITIVE_PROVIDER_MESSAGE_DO_NOT_LOG",
+                            "errors": [{"reason": "invalidParameter"}],
+                        }
+                    },
+                )
+                raise collector.GoogleDriveCollectorError(
+                    "Google API request failed with HTTP 400",
+                    operation="changes.list",
+                    http_status=400,
+                    error_reason=collector._extract_google_error_reason(fake_resp),
+                )
+            return {
+                "changes": [
+                    {
+                        "changeType": "file",
+                        "fileId": "file-diag-1",
+                        "time": "2026-12-09T09:00:00Z",
+                        "removed": False,
+                        "file": {"id": "file-diag-1", "name": "Recovered.docx", "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+                    }
+                ],
+                "newStartPageToken": "tok-2",
+            }
+        if operation == "activity.query":
+            captured_activity_queries.append(json_body)
+            return {"activities": []}
+        raise AssertionError(f"Unexpected operation {operation}")
+
+    monkeypatch.setattr(collector, "_google_request", fake_google_request)
+
+    with caplog.at_level(logging.INFO, logger=collector.logger.name):
+        degraded = await collector._process_account(db, account)
+
+    assert degraded["status"] == "degraded"
+    assert captured_changes_fields
+    # Verify invalid v2/activity fields are absent from Drive v3 changes.list fields
+    change_fields = captured_changes_fields[0]
+    assert "removedParents" not in change_fields
+    assert "changes(id," not in change_fields
+    assert "changeType" in change_fields and "fileId" in change_fields
+
+    logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "correlation_id=gdrive_" in logs
+    assert "operation=changes.list" in logs
+    assert "exception=GoogleDriveCollectorError" in logs
+    assert "http_status=400" in logs
+    assert "error_reason=invalidParameter" in logs
+    assert "SENSITIVE_PROVIDER_MESSAGE_DO_NOT_LOG" not in logs
+    assert "access-token-secret-xyz" not in logs
+    assert "refresh-token-secret-xyz" not in logs
+
+    health_degraded = await collector.get_collector_health(db)
+    assert health_degraded["status"] == "degraded"
+    assert health_degraded["accounts"][0]["channel_status"] == "active"
+    assert health_degraded["accounts"][0]["retry_count"] == 1
+
+    # Second cycle: recovery succeeds, clears last_error_category, resets retry_count, persists event
+    fail_changes["active"] = False
+    account = await db.system_config.find_one({"key": collector._oauth_key(namespace)})
+    recovered = await collector._process_account(db, account)
+    assert recovered["status"] == "healthy"
+    assert recovered["change_events"] == 1
+    assert captured_activity_queries
+    assert "time >= " in captured_activity_queries[0]["filter"]
+    assert '"' not in captured_activity_queries[0]["filter"]
+
+    health_ok = await collector.get_collector_health(db)
+    assert health_ok["status"] == "healthy"
+    assert health_ok["accounts"][0]["retry_count"] == 0
+    assert health_ok["accounts"][0]["last_error_category"] is None
+    assert health_ok["accounts"][0]["last_successful_collection"] is not None
