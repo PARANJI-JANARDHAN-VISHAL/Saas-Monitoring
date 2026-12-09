@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import uuid
 from typing import Any, Optional
@@ -107,7 +108,10 @@ async def persist_cloud_activity(event: CloudActivityEvent) -> bool:
         account_namespace_value=event.account_namespace,
         provider_actor_id=event.actor_id,
     )
-    return await monitoring.log_event(
-        _to_event_model(event, resolved_user_id),
-        preserve_ingestion_timestamp=True,
-    )
+    model = _to_event_model(event, resolved_user_id)
+    if "preserve_ingestion_timestamp" in inspect.signature(monitoring.log_event).parameters:
+        return await monitoring.log_event(
+            model,
+            preserve_ingestion_timestamp=True,
+        )
+    return await monitoring.log_event(model)

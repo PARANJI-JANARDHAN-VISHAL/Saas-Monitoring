@@ -907,3 +907,82 @@ async def test_activity_typeerror_diagnostic_log_records_traceback_without_secre
         "https://drive.google.com/file/d/secret123",
     ):
         assert forbidden not in logs, f"Sensitive value leaked in diagnostic log: {forbidden}"
+
+
+@pytest.mark.asyncio
+async def test_realistic_drive_activity_persists_with_single_arg_log_event_and_unified_events_api(client, db, monkeypatch):
+    """Ensure persist_cloud_activity works with production 1-arg monitoring.log_event(event_data)."""
+    monkeypatch.setattr(monitoring, "get_database", lambda: db)
+    monkeypatch.setattr(collector, "get_database", lambda: db)
+    monkeypatch.setattr(collector.settings, "AUTO_RISK_ENABLED", False)
+
+    real_log_event = monitoring.log_event
+
+    async def single_arg_log_event(event_data):
+        return await real_log_event(event_data)
+
+    monkeypatch.setattr(monitoring, "log_event", single_arg_log_event)
+
+    await create_user("gdrive-prod-sig-admin", email="gdrive-prodsig@example.com", role="ADMIN")
+    auth_login = await login(client, "gdrive-prod-sig-admin")
+
+    namespace = account_namespace("google_drive", "prod-sig-subject")
+    assert await save_collector_state(
+        db, "google_drive", "prod-sig-subject", CollectorStateUpdate(status="idle"),
+        expected_revision=0, cursor_checkpoint="prod-tok-1", resource_scope="changes",
+    ) == 1
+    target = CollectorLeaseTarget("google_drive", namespace, "changes")
+    acquired = await acquire_lease(db, target, generate_worker_id("gdrive-prodsig"), ttl_seconds=60)
+    assert acquired.acquired and acquired.lease
+
+    async def fake_google_request(method, url, access_token, *, params=None, json_body=None):
+        assert collector._operation_for_url(method, url) == "activity.query"
+        return {
+            "activities": [
+                {
+                    "primaryActionDetail": {"edit": {}},
+                    "actors": [{"user": {"knownUser": {"personName": "people/104567890123456789012", "isCurrentUser": True}}}],
+                    "actions": [{"detail": {"edit": {}}}],
+                    "targets": [
+                        {
+                            "driveItem": {
+                                "name": "items/1AbCdEfGhIjKlMnOpQrStUvWxYz",
+                                "title": "Capstone_Architecture_Final.pdf",
+                                "driveFile": {},
+                            }
+                        }
+                    ],
+                    "timestamp": "2026-12-09T10:30:00Z",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(collector, "_google_request", fake_google_request)
+
+    count = await collector._run_activity(
+        db, {"account_namespace": namespace}, "access-token", lease=acquired.lease, scope="changes"
+    )
+    await release_lease(db, acquired.lease)
+    assert count == 1
+
+    resp = await client.get(
+        "/api/events",
+        params={"saas_app": "google_drive"},
+        headers=bearer(auth_login["access_token"]),
+    )
+    assert resp.status_code == 200, resp.text
+    rows = resp.json()
+    matched = [r for r in rows if r.get("resource_name") == "Capstone_Architecture_Final.pdf"]
+    assert len(matched) == 1
+    ev = matched[0]
+    assert ev["saas_app"] == "google_drive"
+    assert ev["source"] == "provider_api"
+    assert ev["action"] == "MODIFY"
+    assert ev["event_type"] == "google_drive.file_modified"
+    assert ev["resource_id"] == "1AbCdEfGhIjKlMnOpQrStUvWxYz"
+    assert ev["user_id"] is None
+    assert ev["device_id"] is None
+    assert ev["metadata"]["provider_label"] == "Google Drive"
+    assert ev["metadata"]["actor_id"] == "people/104567890123456789012"
+    assert ev["metadata"]["event_origin"] == "provider_activity"
+    assert ev["timestamp"].startswith("2026-12-09T10:30:00")
