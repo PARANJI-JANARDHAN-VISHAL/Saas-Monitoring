@@ -704,3 +704,138 @@ async def test_changes_fields_valid_v3_structured_failure_diagnostics_and_recove
     assert health_ok["accounts"][0]["retry_count"] == 0
     assert health_ok["accounts"][0]["last_error_category"] is None
     assert health_ok["accounts"][0]["last_successful_collection"] is not None
+
+
+@pytest.mark.asyncio
+async def test_changes_success_with_activity_403_preserves_changes_and_reports_partial(db, monkeypatch, caplog):
+    import httpx
+
+    monkeypatch.setattr(monitoring, "get_database", lambda: db)
+    monkeypatch.setattr(collector, "get_database", lambda: db)
+    monkeypatch.setattr(collector.settings, "AUTO_RISK_ENABLED", False)
+    monkeypatch.setattr(collector.settings, "GOOGLE_DRIVE_WEBHOOK_URL", "https://backend.test/api/google-drive/webhooks/changes")
+
+    # Verify ErrorInfo extraction prefers detailed reason over generic PERMISSION_DENIED
+    resp_scope = httpx.Response(
+        403,
+        json={
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "message": "SECRET_ERROR_BODY_SHOULD_NOT_APPEAR",
+                "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}],
+            }
+        },
+    )
+    assert collector._extract_google_error_reason(resp_scope) == "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+    assert collector._parse_granted_scopes("openid email https://www.googleapis.com/auth/drive.metadata.readonly") == {
+        "drive_metadata_readonly": True,
+        "drive_activity_readonly": False,
+    }
+
+    namespace = await collector.save_oauth_account(
+        db, subject="partial-success-subject", refresh_token="refresh-secret-partial", connected_by="admin"
+    )
+    account = await db.system_config.find_one({"key": collector._oauth_key(namespace)})
+    assert account is not None
+
+    async def fake_access_token(_db, _account):
+        return "access-secret-partial"
+
+    monkeypatch.setattr(collector, "get_access_token", fake_access_token)
+
+    mode = {"activity": "403"}
+
+    async def fake_google_request(method, url, access_token, *, params=None, json_body=None):
+        op = collector._operation_for_url(method, url)
+        if op == "changes.getStartPageToken":
+            return {"startPageToken": "p-start"}
+        if op == "changes.watch":
+            return {"id": json_body["id"], "resourceId": "res-partial-1", "expiration": "4102444800000"}
+        if op == "changes.list":
+            return {
+                "changes": [
+                    {
+                        "changeType": "file",
+                        "fileId": "file-partial-1",
+                        "time": "2026-12-09T10:00:00Z",
+                        "removed": False,
+                        "file": {"id": "file-partial-1", "name": "LiveDoc.pdf", "mimeType": "application/pdf"},
+                    }
+                ],
+                "newStartPageToken": "p-next",
+            }
+        if op == "activity.query":
+            if mode["activity"] == "403":
+                raise collector.GoogleDriveCollectorError(
+                    "Google API request failed with HTTP 403",
+                    operation="activity.query",
+                    http_status=403,
+                    error_reason=collector._extract_google_error_reason(resp_scope),
+                )
+            return {
+                "activities": [
+                    {
+                        "timestamp": "2026-12-09T10:01:00Z",
+                        "actions": [{"detail": {"rename": {"oldTitle": "Draft.pdf", "newTitle": "LiveDoc.pdf"}}}],
+                        "targets": [{"driveItem": {"name": "items/file-partial-1", "title": "LiveDoc.pdf"}}],
+                    }
+                ]
+            }
+        raise AssertionError(f"Unexpected op {op}")
+
+    monkeypatch.setattr(collector, "_google_request", fake_google_request)
+
+    # 1. Changes succeeds + Activity 403 -> partial success, Changes event persisted, no synthetic download/view
+    with caplog.at_level(logging.INFO, logger=collector.logger.name):
+        cycle_partial = await collector.run_collector_cycle(db)
+
+    assert cycle_partial["status"] == "partial"
+    res = cycle_partial["results"][0]
+    assert res["status"] == "partial"
+    assert res["changes_status"] == "healthy"
+    assert res["activity_status"] == "degraded"
+    assert res["activity_http_status"] == 403
+    assert res["activity_error_reason"] == "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+    assert res["change_events"] == 1
+    assert res["activity_events"] == 0
+
+    stored_events = await db.events.find({"saas_app": "google_drive"}).to_list(length=20)
+    assert len(stored_events) == 1
+    assert stored_events[0]["resource_name"] == "LiveDoc.pdf"
+    assert stored_events[0]["action"] == "MODIFY"
+    assert stored_events[0]["action"] not in {"DOWNLOAD", "ACCESS"}
+
+    health_partial = await collector.get_collector_health(db)
+    assert health_partial["status"] == "partial"
+    acct_health = health_partial["accounts"][0]
+    assert acct_health["status"] == "partial"
+    assert acct_health["changes_status"] == "healthy"
+    assert acct_health["activity_status"] == "degraded"
+    assert acct_health["activity_http_status"] == 403
+    assert acct_health["activity_error_reason"] == "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+    assert acct_health["retry_count"] == 0
+    assert acct_health["last_successful_collection"] is not None
+
+    logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "operation=activity.query" in logs
+    assert "http_status=403" in logs
+    assert "error_reason=ACCESS_TOKEN_SCOPE_INSUFFICIENT" in logs
+    assert "SECRET_ERROR_BODY_SHOULD_NOT_APPEAR" not in logs
+    assert "access-secret-partial" not in logs
+    assert "refresh-secret-partial" not in logs
+
+    # 2. Both Changes and Activity succeed -> healthy
+    mode["activity"] = "ok"
+    cycle_ok = await collector.run_collector_cycle(db)
+    assert cycle_ok["status"] == "ok"
+    assert cycle_ok["results"][0]["status"] == "healthy"
+    assert cycle_ok["results"][0]["activity_status"] == "healthy"
+    assert cycle_ok["results"][0]["activity_events"] == 1
+
+    health_ok = await collector.get_collector_health(db)
+    assert health_ok["status"] == "healthy"
+    assert health_ok["accounts"][0]["activity_status"] == "healthy"
+    assert health_ok["accounts"][0]["activity_http_status"] is None
+    assert health_ok["accounts"][0]["activity_error_reason"] is None
+    assert health_ok["accounts"][0]["last_error_category"] is None

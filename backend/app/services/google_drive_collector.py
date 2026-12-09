@@ -111,6 +111,12 @@ def _extract_google_error_reason(response: httpx.Response) -> Optional[str]:
         return error.strip()[:64]
     if not isinstance(error, dict):
         return None
+    # Prefer google.rpc.ErrorInfo reason (e.g. SERVICE_DISABLED, ACCESS_TOKEN_SCOPE_INSUFFICIENT)
+    details = error.get("details")
+    if isinstance(details, list):
+        for item in details:
+            if isinstance(item, dict) and isinstance(item.get("reason"), str) and item["reason"].strip():
+                return item["reason"].strip()[:64]
     errors = error.get("errors")
     if isinstance(errors, list):
         for item in errors:
@@ -120,6 +126,23 @@ def _extract_google_error_reason(response: httpx.Response) -> Optional[str]:
     if isinstance(status, str) and status.strip():
         return status.strip()[:64]
     return None
+
+
+def _safe_error_category(prefix: str, raw: Optional[str]) -> str:
+    """Build a bounded [A-Za-z0-9_.-] error category identifier."""
+    cleaned = "".join(ch if (ch.isalnum() or ch in "_.-") else "_" for ch in str(raw or "error"))
+    return f"{prefix}_{cleaned}"[:64]
+
+
+def _parse_granted_scopes(scope_str: Any) -> Optional[dict[str, bool]]:
+    """Extract safe boolean flags for expected Drive scopes without logging raw tokens."""
+    if not isinstance(scope_str, str) or not scope_str.strip():
+        return None
+    scopes = set(scope_str.split())
+    return {
+        "drive_metadata_readonly": "https://www.googleapis.com/auth/drive.metadata.readonly" in scopes,
+        "drive_activity_readonly": "https://www.googleapis.com/auth/drive.activity.readonly" in scopes,
+    }
 
 
 def _utc(value: datetime) -> datetime:
@@ -270,6 +293,17 @@ async def get_access_token(db, account_doc: dict) -> str:
     access_token = payload.get("access_token")
     if not isinstance(access_token, str) or not access_token:
         raise GoogleDriveCollectorError("Google token response did not include an access token")
+    granted_scopes = _parse_granted_scopes(payload.get("scope"))
+    if granted_scopes is not None:
+        await db.system_config.update_one(
+            {"key": account_doc["key"]},
+            {"$set": {"granted_scopes": granted_scopes}},
+        )
+        logger.info(
+            "Google Drive token refreshed (drive_metadata_readonly=%s drive_activity_readonly=%s)",
+            granted_scopes["drive_metadata_readonly"],
+            granted_scopes["drive_activity_readonly"],
+        )
     # Google normally retains the original refresh token. If it rotates, CAS the
     # encrypted replacement; a concurrent token writer cannot be overwritten.
     rotated = payload.get("refresh_token")
@@ -722,12 +756,49 @@ async def _process_account(db, account: dict) -> dict[str, Any]:
         access_token = await get_access_token(db, account)
         await _create_or_renew_channel(db, account, access_token, lease=lease)
         change_count, pages = await _run_changes(db, account, access_token, lease=lease, scope="changes")
-        activity_count = await _run_activity(db, account, access_token, lease=lease, scope="changes")
+
+        activity_count = 0
+        activity_status = "healthy"
+        activity_error_category: Optional[str] = None
+        activity_http_status: Optional[int] = None
+        activity_error_reason: Optional[str] = None
+        try:
+            activity_count = await _run_activity(db, account, access_token, lease=lease, scope="changes")
+        except asyncio.CancelledError:
+            raise
+        except Exception as act_exc:
+            activity_status = "degraded"
+            activity_error_category = type(act_exc).__name__[:64]
+            activity_http_status = getattr(act_exc, "http_status", None) if isinstance(act_exc, GoogleDriveCollectorError) else None
+            activity_error_reason = getattr(act_exc, "error_reason", None) if isinstance(act_exc, GoogleDriveCollectorError) else None
+            act_operation = getattr(act_exc, "operation", "activity.query") if isinstance(act_exc, GoogleDriveCollectorError) else "activity.query"
+            logger.warning(
+                "Google Drive Activity API failed safely while Changes API succeeded "
+                "(correlation_id=%s operation=%s exception=%s http_status=%s error_reason=%s change_events=%d)",
+                correlation_id,
+                act_operation,
+                activity_error_category,
+                activity_http_status if activity_http_status is not None else "none",
+                activity_error_reason or "none",
+                change_count,
+            )
+
+        now = datetime.now(timezone.utc)
+        overall_status = "healthy" if activity_status == "healthy" else "partial"
+        state_error_cat = (
+            None
+            if activity_status == "healthy"
+            else _safe_error_category("activity", activity_error_reason or activity_error_category)
+        )
         latest = await db.system_config.find_one({"key": lease.key}) or {}
         rev = int(latest.get("revision") or 0)
         commit = await commit_fenced_collector_state_for_namespace(
             db, lease,
-            CollectorStateUpdate(status="healthy", last_successful_collection=datetime.now(timezone.utc), last_error_category=None),
+            CollectorStateUpdate(
+                status="healthy",
+                last_successful_collection=now,
+                last_error_category=state_error_cat,
+            ),
             expected_revision=rev,
             reset_retry_count=True,
         )
@@ -735,20 +806,45 @@ async def _process_account(db, account: dict) -> dict[str, Any]:
             return {"status": "lease_lost"}
         await db.system_config.update_one(
             {"key": account["key"]},
-            {"$set": {"status": "healthy", "last_successful_collection": datetime.now(timezone.utc), "last_error_category": None}},
+            {
+                "$set": {
+                    "status": overall_status,
+                    "changes_status": "healthy",
+                    "activity_status": activity_status,
+                    "activity_http_status": activity_http_status,
+                    "activity_error_reason": activity_error_reason,
+                    "activity_error_category": activity_error_category,
+                    "last_successful_collection": now,
+                    "last_error_category": state_error_cat,
+                }
+            },
         )
         await db.system_config.update_one(
             {"key": account["key"], "sync_request_seq": int(account.get("sync_request_seq") or 0)},
             {"$set": {"sync_requested": False}},
         )
         logger.info(
-            "Google Drive collector cycle succeeded (correlation_id=%s change_events=%d activity_events=%d change_pages=%d)",
+            "Google Drive collector cycle completed (correlation_id=%s status=%s changes_status=healthy activity_status=%s change_events=%d activity_events=%d change_pages=%d)",
             correlation_id,
+            overall_status,
+            activity_status,
             change_count,
             activity_count,
             pages,
         )
-        return {"status": "healthy", "change_events": change_count, "activity_events": activity_count, "change_pages": pages}
+        result_payload: dict[str, Any] = {
+            "status": overall_status,
+            "changes_status": "healthy",
+            "activity_status": activity_status,
+            "change_events": change_count,
+            "activity_events": activity_count,
+            "change_pages": pages,
+        }
+        if activity_status != "healthy":
+            result_payload["activity_http_status"] = activity_http_status
+            result_payload["activity_error_reason"] = activity_error_reason
+            result_payload["activity_error_category"] = activity_error_category
+        return result_payload
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -773,8 +869,11 @@ async def _process_account(db, account: dict) -> dict[str, Any]:
             expected_revision=rev,
             retry_increment=1,
         )
-        await db.system_config.update_one({"key": account["key"]}, {"$set": {"status": "degraded", "last_error_category": category}})
-        return {"status": "degraded", "error_category": category}
+        await db.system_config.update_one(
+            {"key": account["key"]},
+            {"$set": {"status": "degraded", "changes_status": "degraded", "last_error_category": category}},
+        )
+        return {"status": "degraded", "changes_status": "degraded", "error_category": category}
     finally:
         await release_lease(db, lease)
 
@@ -794,7 +893,13 @@ async def run_collector_cycle(db=None) -> dict[str, Any]:
         except Exception as exc:
             logger.warning("Google Drive account collection failed safely (category=%s)", type(exc).__name__[:64])
             results.append({"status": "degraded", "error_category": type(exc).__name__[:64]})
-    return {"status": "ok" if all(item.get("status") in {"healthy", "locked"} for item in results) else "degraded", "accounts": len(results), "results": results}
+    if all(item.get("status") in {"healthy", "locked"} for item in results):
+        cycle_status = "ok"
+    elif all(item.get("status") in {"healthy", "partial", "locked"} for item in results):
+        cycle_status = "partial"
+    else:
+        cycle_status = "degraded"
+    return {"status": cycle_status, "accounts": len(results), "results": results}
 
 
 async def periodic_google_drive_scheduler(interval_seconds: int = 300, stop_event: Optional[asyncio.Event] = None) -> None:
@@ -895,6 +1000,11 @@ async def get_collector_health(db=None) -> dict[str, Any]:
         expiries = [_utc(item["expiration_at"]) for item in channels if isinstance(item.get("expiration_at"), datetime)]
         output.append({
             "status": account.get("status", "configured"),
+            "changes_status": account.get("changes_status"),
+            "activity_status": account.get("activity_status"),
+            "activity_http_status": account.get("activity_http_status"),
+            "activity_error_reason": account.get("activity_error_reason"),
+            "granted_scopes": account.get("granted_scopes"),
             "last_successful_collection": (state or {}).get("last_successful_collection"),
             "last_attempted_collection": (state or {}).get("last_attempted_collection"),
             "last_error_category": (state or {}).get("last_error_category") or account.get("last_error_category"),
@@ -903,7 +1013,15 @@ async def get_collector_health(db=None) -> dict[str, Any]:
             "next_channel_expiration": min((expiry for expiry in expiries if expiry > now), default=None),
             "collection_lag_seconds": (state or {}).get("collection_lag_seconds"),
         })
-    return {"status": "not_configured" if not accounts else ("healthy" if all(row["status"] == "healthy" for row in output) else "degraded"), "configured_accounts": len(accounts), "accounts": output, "limitations": _LIMITATIONS}
+    if not accounts:
+        top_status = "not_configured"
+    elif all(row["status"] == "healthy" for row in output):
+        top_status = "healthy"
+    elif all(row["status"] in {"healthy", "partial"} for row in output):
+        top_status = "partial"
+    else:
+        top_status = "degraded"
+    return {"status": top_status, "configured_accounts": len(accounts), "accounts": output, "limitations": _LIMITATIONS}
 
 
 _LIMITATIONS = [
