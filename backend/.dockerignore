@@ -1,0 +1,12 @@
+.env
+.env.*
+credentials
+data
+**/*.key
+**/*.pem
+**/*service-account*.json
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.tesseract
+**/*.log

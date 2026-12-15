@@ -58,8 +58,6 @@ async def lifespan(app: FastAPI):
     google_drive_activity_task = None
     drive_folder_task = None
     if settings.APP_ENV != "test":
-        import threading
-        from app.privacy.ocr import _resolve_tesseract_cmd
         from app.privacy.presidio_analyzer import get_privacy_engine_status
         from app.services.graph_delta_sync import periodic_graph_delta_scheduler
         from app.services.offline_analysis import periodic_offline_scheduler
@@ -73,7 +71,6 @@ async def lifespan(app: FastAPI):
             pii_status.get("spacy_model_installed"),
             pii_status.get("fallback_reason"),
         )
-        threading.Thread(target=_resolve_tesseract_cmd, daemon=True, name="ocr-provisioner").start()
         scheduler_task = asyncio.create_task(
             periodic_offline_scheduler(interval_seconds=1800, stop_event=scheduler_stop)
         )

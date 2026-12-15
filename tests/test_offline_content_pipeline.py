@@ -194,8 +194,10 @@ class TestOfflineAnalysisPipeline:
 
         mock_db = MagicMock()
         mock_cursor = MagicMock()
-        mock_cursor.to_list = AsyncMock(return_value=[file_unchanged])
+        mock_cursor.batch_size.return_value = mock_cursor
+        mock_cursor.__aiter__.return_value = [file_unchanged]
         mock_db.files.find = MagicMock(return_value=mock_cursor)
+        mock_db.files.count_documents = AsyncMock(return_value=1)
         mock_db.files.update_one = AsyncMock()
 
         monkeypatch.setattr("app.services.offline_analysis.get_database", lambda: mock_db)
@@ -221,8 +223,10 @@ class TestOfflineAnalysisPipeline:
 
         mock_db = MagicMock()
         mock_cursor = MagicMock()
-        mock_cursor.to_list = AsyncMock(return_value=[file_new])
+        mock_cursor.batch_size.return_value = mock_cursor
+        mock_cursor.__aiter__.return_value = [file_new]
         mock_db.files.find = MagicMock(return_value=mock_cursor)
+        mock_db.files.count_documents = AsyncMock(return_value=1)
         mock_db.files.update_one = AsyncMock()
 
         content = io.BytesIO(b"Contact: user@company.com with phone +1234567890")

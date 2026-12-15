@@ -22,6 +22,7 @@ from __future__ import annotations
 import importlib.metadata
 import importlib.util
 import logging
+from pathlib import Path
 import re
 import threading
 from dataclasses import dataclass
@@ -257,9 +258,30 @@ _analyzer_error: Optional[str] = None
 _analyzer_lock = threading.Lock()
 
 
+def _container_memory_limit() -> int | None:
+    """Read the container limit without assuming the host's available RAM."""
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            limit = int(Path(path).read_text().strip())
+            if 0 < limit < 1 << 60:
+                return limit
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def _create_engine():
     global _analyzer_error
     configured = (settings.PII_ENGINE or "auto").strip().lower()
+    limit = _container_memory_limit()
+    if configured == "auto" and importlib.util.find_spec("presidio_analyzer") is None:
+        _analyzer_error = "OptionalNLP: Presidio is not installed; using the lightweight regex engine"
+        logger.info("%s", _analyzer_error)
+        return RegexAnalyzerEngine()
+    if configured == "auto" and limit is not None and limit < 1024 ** 3:
+        _analyzer_error = "MemoryBudget: using the lightweight regex engine under a 1 GiB container limit"
+        logger.warning("%s", _analyzer_error)
+        return RegexAnalyzerEngine()
     if configured == "regex":
         _analyzer_error = None
         logger.info("PII engine configured as regex")

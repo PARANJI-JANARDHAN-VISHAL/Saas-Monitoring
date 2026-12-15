@@ -12,6 +12,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import threading
 from typing import Any
 
 from app.core.config import settings
@@ -20,7 +21,8 @@ logger = logging.getLogger(__name__)
 
 SUPPORTED_FILE_TYPES = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 MAX_OCR_IMAGE_PIXELS = 25_000_000
-MAX_OCR_PAGE_EDGE = 3_000
+MAX_OCR_PAGE_EDGE = 1_800
+_document_scan_lock = threading.Lock()
 
 def _resolve_tesseract_cmd() -> str | None:
     if settings.TESSERACT_CMD.strip() and Path(settings.TESSERACT_CMD.strip()).exists():
@@ -117,6 +119,13 @@ def _ocr_image(image, pytesseract, timeout: int = 45) -> str:
 
 
 def extract_document_text(payload: bytes, filename: str | None) -> OCRExtraction:
+    # PDF rasterization and Tesseract can each allocate large buffers. Serialize
+    # scans across uploads and cloud analysis in the web process.
+    with _document_scan_lock:
+        return _extract_document_text(payload, filename)
+
+
+def _extract_document_text(payload: bytes, filename: str | None) -> OCRExtraction:
     """Extract text from a supported image or PDF, supporting both native text and scanned pages."""
     if not payload:
         raise OCRInputError("The uploaded file is empty.")

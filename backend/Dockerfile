@@ -9,9 +9,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY requirements.txt requirements.txt
+COPY requirements-runtime.txt requirements-runtime.txt
 COPY requirements-ml.txt requirements-ml.txt
-RUN pip install --no-cache-dir -r requirements.txt -r requirements-ml.txt
+ARG ENABLE_PRESIDIO=false
+RUN pip install --no-cache-dir -r requirements-runtime.txt \
+    && if [ "$ENABLE_PRESIDIO" = "true" ]; then pip install --no-cache-dir -r requirements-ml.txt; fi
 
 COPY . .
 

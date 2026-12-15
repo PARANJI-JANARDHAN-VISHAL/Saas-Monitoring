@@ -557,19 +557,19 @@ class VectorMetadataService:
         if not items:
             return 0
         prepared: List[Dict[str, Any]] = []
+        use_pinecone = self._ensure_pinecone()
         for file_id, metadata in items:
             if not file_id:
                 continue
             vector_text = metadata.get("vector_tokens") or build_metadata_vector_text(metadata)
             safe_meta = self._sanitize_metadata(file_id, metadata)
             self.local.insert(file_id, vector_text, safe_meta)
-            prepared.append(
-                {
+            if use_pinecone:
+                prepared.append({
                     "id": file_id,
                     "values": compute_dense_embedding(vector_text, dim=self.embedding_dim),
                     "metadata": safe_meta,
-                }
-            )
+                })
 
         if prepared and self._ensure_pinecone():
             step = max(1, batch_size)
@@ -581,7 +581,7 @@ class VectorMetadataService:
                 )
                 if not ok:
                     break
-        return len(prepared)
+        return sum(1 for file_id, _ in items if file_id)
 
     def update_file_metadata(self, file_id: str, updates: Dict[str, Any]) -> bool:
         """Update sanitized metadata for an already-indexed file in local store and Pinecone."""
@@ -923,5 +923,9 @@ class VectorMetadataService:
 
 # Global instances with optional persistence
 default_store_path = getattr(settings, "LOCAL_VECTOR_STORE_PATH", "data/vector_store.json")
+if settings.APP_ENV == "production" and default_store_path == "data/vector_store.json":
+    # MongoDB is the durable source for hydration. Avoid rewriting an ephemeral
+    # full JSON index on every file in hosted deployments.
+    default_store_path = None
 local_vdb = LocalVectorDatabase(persistence_path=default_store_path)
 vector_service = VectorMetadataService(local_vdb)

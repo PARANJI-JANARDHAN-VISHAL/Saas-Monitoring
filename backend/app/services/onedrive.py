@@ -36,7 +36,7 @@ from app.services.provider_identity import account_namespace as make_account_nam
 logger = logging.getLogger(__name__)
 
 REQUEST_TIMEOUT_SECONDS = 15
-MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024  # 100MB bound
+MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024  # Match the content extraction limit.
 MAX_RATE_LIMIT_SLEEP_SECONDS = 2.0
 MAX_GRAPH_RETRIES = 2
 DEFAULT_DELEGATED_SCOPES = "Files.Read offline_access User.Read"
@@ -1227,13 +1227,13 @@ class OneDriveService:
             content_type = response.headers.get("Content-Type", "application/octet-stream")
             content_length = response.headers.get("Content-Length")
             if content_length and int(content_length) > MAX_DOWNLOAD_BYTES:
-                raise ValueError("The requested file exceeds the 100MB download limit.")
+                raise ValueError("The requested file exceeds the 10 MiB download limit.")
 
             buffer = io.BytesIO()
             for chunk in response.iter_content(chunk_size=64 * 1024):
                 if buffer.tell() + len(chunk) > MAX_DOWNLOAD_BYTES:
                     buffer.close()
-                    raise ValueError("The requested file exceeds the 100MB download limit.")
+                    raise ValueError("The requested file exceeds the 10 MiB download limit.")
                 buffer.write(chunk)
 
             buffer.seek(0)

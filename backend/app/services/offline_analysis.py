@@ -261,6 +261,14 @@ async def periodic_offline_scheduler(
     stop_event: Optional[asyncio.Event] = None,
 ) -> None:
     """Periodically run incremental offline analysis outside request/proxy hot paths."""
+    if settings.APP_ENV == "production" and stop_event is not None:
+        # Let health checks and collectors settle after a restart before starting
+        # another resource-intensive pass.
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=60)
+            return
+        except asyncio.TimeoutError:
+            pass
     while stop_event is None or not stop_event.is_set():
         try:
             db = get_database()
@@ -302,9 +310,9 @@ async def _run_offline_analysis_locked(
         query["analysis_status"] = "FAILED"
 
     cursor = db.files.find(query)
-    files = await cursor.to_list(length=500)
-
-    total = len(files)
+    if hasattr(cursor, "batch_size"):
+        cursor = cursor.batch_size(25)
+    total = await db.files.count_documents(query)
     processed = 0
     skipped = 0
     failed = 0
@@ -317,7 +325,7 @@ async def _run_offline_analysis_locked(
             {"$set": {"total": total}},
         )
 
-    for file_doc in files:
+    async for file_doc in cursor:
         file_id = file_doc.get("file_id")
         filename = file_doc.get("name", "untitled")
         mime_type = file_doc.get("mime_type", "")
@@ -336,7 +344,7 @@ async def _run_offline_analysis_locked(
             if last_analyzed_at >= modified_time:
                 # File has not changed since last analysis; ensure vector indexed
                 try:
-                    vector_service.index_file(file_id, file_doc)
+                    await asyncio.to_thread(vector_service.index_file, file_id, file_doc)
                 except Exception:
                     logger.exception("Vector refresh failed for unchanged file %s", file_id)
                 skipped += 1
@@ -425,8 +433,8 @@ async def _run_offline_analysis_locked(
                 if str(mime_type).startswith("application/vnd.google-apps.")
                 else mime_type or content_type
             )
-            extracted_text, engine, page_count = extract_file_content(
-                raw_payload, filename, extraction_mime
+            extracted_text, engine, page_count = await asyncio.to_thread(
+                extract_file_content, raw_payload, filename, extraction_mime
             )
         except Exception as exc:
             logger.warning("Extraction error for %s (%s): %s", file_id, filename, exc)
@@ -529,7 +537,7 @@ async def _run_offline_analysis_locked(
 
             # 6. Index safe metadata in vector service
             try:
-                vector_service.index_file(file_id, {**updated_doc, **update_data})
+                await asyncio.to_thread(vector_service.index_file, file_id, {**updated_doc, **update_data})
             except Exception:
                 logger.exception("Vector indexing failed for analyzed file %s", file_id)
                 await db.files.update_one(

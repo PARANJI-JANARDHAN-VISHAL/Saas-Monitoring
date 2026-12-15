@@ -105,7 +105,8 @@ def test_download_uses_get_media_and_rejects_path_traversal(monkeypatch):
     client.files().get_media.return_value = request
 
     class Downloader:
-        def __init__(self, output, media_request):
+        def __init__(self, output, media_request, chunksize):
+            assert chunksize == 1024 * 1024
             self.output = output
         def next_chunk(self):
             self.output.write(b"mock bytes")
@@ -131,7 +132,8 @@ def test_download_exports_native_google_workspace_files(monkeypatch):
     client.files().export_media.return_value = request
 
     class Downloader:
-        def __init__(self, output, _request):
+        def __init__(self, output, _request, chunksize):
+            assert chunksize == 1024 * 1024
             self.output = output
         def next_chunk(self):
             self.output.write(b"xlsx bytes")

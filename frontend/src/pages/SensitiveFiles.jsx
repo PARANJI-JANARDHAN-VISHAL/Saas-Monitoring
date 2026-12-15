@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cpu,
   Database,
@@ -82,6 +82,13 @@ export default function SensitiveFiles() {
   const [downloadError, setDownloadError] = useState('');
   const [offlineBusy, setOfflineBusy] = useState(false);
   const [offlineNotice, setOfflineNotice] = useState('');
+  const pollTimer = useRef(null);
+  const pollGeneration = useRef(0);
+
+  useEffect(() => () => {
+    pollGeneration.current += 1;
+    clearTimeout(pollTimer.current);
+  }, []);
 
   const [selectedFile, setSelectedFile] = useState(null);
   const [fileFindings, setFileFindings] = useState([]);
@@ -266,7 +273,8 @@ export default function SensitiveFiles() {
     try {
       const result = await syncOneDriveFiles();
       await load({ silent: true });
-      setOfflineNotice(`OneDrive sync complete: ${result?.synchronized ?? 0} file records refreshed. Use Sync Drive to scan all available cloud files.`);
+      setOfflineNotice(`OneDrive refreshed ${result?.synchronized ?? 0} file records. Starting content analysis…`);
+      await triggerOfflineAnalysis(false);
     } catch (err) {
       setError(errorMessage(err, 'Could not synchronize Microsoft OneDrive metadata.'));
     } finally {
@@ -299,28 +307,34 @@ export default function SensitiveFiles() {
         : await runOfflineAnalysis({ force, background: true });
       if (res?.job_id && res?.status === 'RUNNING') {
         setOfflineNotice(res.message || 'Offline content analysis initiated in background. Tracking progress…');
+        clearTimeout(pollTimer.current);
+        const generation = ++pollGeneration.current;
         let attempts = 0;
-        const interval = setInterval(async () => {
+        let consecutiveErrors = 0;
+        const poll = async () => {
+          if (generation !== pollGeneration.current) return;
           attempts += 1;
           try {
             const job = await getOfflineAnalysisJob(res.job_id);
+            if (generation !== pollGeneration.current) return;
+            consecutiveErrors = 0;
             if (job?.status === 'COMPLETED') {
-              clearInterval(interval);
               setOfflineNotice(
                 `Offline analysis finished: ${job.processed || 0} analyzed, ${job.skipped || 0} unchanged, ${job.failed || 0} failed. ${job.failed ? 'Open failed files to see the error, then retry failed files.' : ''} Sensitive files: ${job.sensitive_count || 0}.`
               );
               setOfflineBusy(false);
               await load({ silent: true });
+              return;
             } else if (job?.status === 'FAILED') {
-              clearInterval(interval);
               setError(`Offline analysis job failed: ${job.error || 'Execution failure'}`);
               setOfflineBusy(false);
               await load({ silent: true });
+              return;
             } else if (attempts >= 600) {
-              clearInterval(interval);
-              setOfflineNotice('Analysis is still running in the background. The file list refreshes when you reload this page.');
+              setOfflineNotice(`Analysis job ${res.job_id} is still running. Refresh the page to check its results.`);
               setOfflineBusy(false);
               await load({ silent: true });
+              return;
             } else {
               const completed = (job?.processed || 0) + (job?.skipped || 0) + (job?.failed || 0);
               const total = job?.total || 0;
@@ -338,12 +352,18 @@ export default function SensitiveFiles() {
               );
             }
           } catch {
-            if (attempts >= 10) {
-              clearInterval(interval);
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= 3) {
+              setError(`Could not refresh progress for job ${res.job_id}. The job may still be running. Refresh the page to check.`);
               setOfflineBusy(false);
+              return;
             }
           }
-        }, 2500);
+          if (generation === pollGeneration.current) {
+            pollTimer.current = setTimeout(poll, Math.min(15000, 2500 * (consecutiveErrors + 1)));
+          }
+        };
+        pollTimer.current = setTimeout(poll, 2500);
       } else {
         setOfflineNotice(
           `Offline analysis finished: ${res.processed || 0} analyzed, ${res.skipped || 0} unchanged, ${res.failed || 0} failed. ${res.failed ? 'Open failed files to see the error, then retry failed files.' : ''} Sensitive files: ${res.sensitive_count || 0}.`

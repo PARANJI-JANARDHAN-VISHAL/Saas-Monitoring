@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DriveActivityPanel from '../components/DriveActivityPanel';
 import ProviderIdentityPanel from '../components/ProviderIdentityPanel';
 import {
@@ -18,6 +18,7 @@ import {
   errorMessage,
   getAuditLogs,
   getConsentHistory,
+  getDemoJob,
   generateDemoRun,
   getDemoStatus,
   resetDemoRuns,
@@ -123,6 +124,11 @@ export default function SystemHealth() {
   const [demoBusy, setDemoBusy] = useState(false);
   const [demoError, setDemoError] = useState('');
   const [demoResult, setDemoResult] = useState(null);
+  const demoMounted = useRef(true);
+  useEffect(() => {
+    demoMounted.current = true;
+    return () => { demoMounted.current = false; };
+  }, []);
 
   const [consentHistory, setConsentHistory] = useState([]);
   const [consentLoading, setConsentLoading] = useState(false);
@@ -263,7 +269,27 @@ export default function SystemHealth() {
     setDemoError('');
     setDemoResult(null);
     try {
-      setDemoResult(await generateDemoRun());
+      const started = await generateDemoRun();
+      if (started.job_id) {
+        let completed = false;
+        for (let attempt = 0; attempt < 180 && demoMounted.current; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 2500));
+          if (!demoMounted.current) return;
+          const job = await getDemoJob(started.job_id);
+          if (job.status === 'FAILED') throw new Error(job.error || 'Demo generation failed.');
+          if (job.status === 'COMPLETED') {
+            setDemoResult(job.result);
+            completed = true;
+            break;
+          }
+        }
+        if (!completed) {
+          if (demoMounted.current) setDemoError(`Demo job ${started.job_id} is still running. Refresh the demo history later.`);
+          return;
+        }
+      } else {
+        setDemoResult(started);
+      }
       await Promise.all([loadDemo(), loadHealth({ silent: true })]);
     } catch (err) {
       setDemoError(errorMessage(err, 'Could not generate synthetic demo data.'));

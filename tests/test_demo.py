@@ -1,8 +1,37 @@
 """Integration coverage for the isolated, pipeline-backed synthetic demo."""
 
 import pytest
+import asyncio
 
 from conftest import create_user, login
+
+
+@pytest.mark.asyncio
+async def test_background_demo_job_is_reused_and_reports_result(client, db, monkeypatch):
+    import app.api.demo as demo_api
+
+    await create_user("demo-job-admin", role="ADMIN")
+    headers = {"Authorization": f"Bearer {(await login(client, 'demo-job-admin'))['access_token']}"}
+    release = asyncio.Event()
+
+    async def generate(_db):
+        await release.wait()
+        return {"run_id": "synthetic-test-run", "synthetic": True}
+
+    monkeypatch.setattr(demo_api, "generate_demo_run", generate)
+    first = await client.post("/api/demo/generate?background=true", headers=headers)
+    second = await client.post("/api/demo/generate?background=true", headers=headers)
+    job_id = first.json()["job_id"]
+    assert second.json()["job_id"] == job_id
+    assert (await client.get(f"/api/demo/jobs/{job_id}", headers=headers)).json()["status"] == "RUNNING"
+    release.set()
+    for _ in range(20):
+        await asyncio.sleep(0)
+        job = (await client.get(f"/api/demo/jobs/{job_id}", headers=headers)).json()
+        if job["status"] != "RUNNING":
+            break
+    assert job["status"] == "COMPLETED"
+    assert job["result"]["run_id"] == "synthetic-test-run"
 
 
 @pytest.mark.asyncio

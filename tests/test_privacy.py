@@ -66,6 +66,15 @@ def test_regex_engine_is_deterministic_and_ignores_empty():
     ]
 
 
+def test_auto_engine_respects_small_container_budget(monkeypatch):
+    from app.privacy import presidio_analyzer as engine
+
+    monkeypatch.setattr(engine.settings, "PII_ENGINE", "auto")
+    monkeypatch.setattr(engine, "_container_memory_limit", lambda: 512 * 1024 ** 2)
+    assert engine._create_engine().engine_name == "regex"
+    assert "MemoryBudget" in engine._analyzer_error
+
+
 def test_sensitivity_scoring():
     assert classify_entity_sensitivity("PASSWORD") == "HIGH"
     assert classify_entity_sensitivity("CREDIT_CARD") == "HIGH"

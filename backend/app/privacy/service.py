@@ -1,3 +1,5 @@
+import asyncio
+import threading
 from typing import Dict, List
 
 from app.core.config import settings
@@ -10,6 +12,24 @@ from app.privacy.sensitivity import (
     determine_risk_category,
     evaluate_sensitivity_policy,
 )
+
+_analysis_lock = threading.Lock()
+
+
+def _detect_entities(text: str, chunk_size: int):
+    # Presidio/spaCy is synchronous and shares a model instance. Keep inference
+    # off the ASGI event loop and serialize access to the shared model.
+    with _analysis_lock:
+        analyzer = get_analyzer()
+        if len(text) <= chunk_size:
+            return analyzer.analyze(text=text, language="en")
+        overlap = min(256, max(1, chunk_size // 2))
+        step = max(1, chunk_size - overlap)
+        unique_spans = set()
+        for start in range(0, len(text), step):
+            for result in analyzer.analyze(text=text[start:start + chunk_size], language="en"):
+                unique_spans.add((result.entity_type, start + result.start, start + result.end))
+        return list(unique_spans)
 
 
 async def analyze_text(
@@ -36,23 +56,7 @@ async def analyze_text(
     if len(request.text) > maximum_length:
         raise ValueError(f"Text exceeds the maximum length of {maximum_length} characters.")
 
-    analyzer = get_analyzer()
-    if len(request.text) <= chunk_size:
-        results = analyzer.analyze(text=request.text, language="en")
-    else:
-        # Analyze the complete document in bounded pieces. The overlap retains
-        # entities that cross chunk boundaries, and global spans deduplicate
-        # detections repeated in adjacent chunks.
-        overlap = min(256, max(1, chunk_size // 2))
-        step = max(1, chunk_size - overlap)
-        unique_spans: set[tuple[str, int, int]] = set()
-        for start in range(0, len(request.text), step):
-            chunk = request.text[start : start + chunk_size]
-            for result in analyzer.analyze(text=chunk, language="en"):
-                unique_spans.add(
-                    (result.entity_type, start + result.start, start + result.end)
-                )
-        results = list(unique_spans)
+    results = await asyncio.to_thread(_detect_entities, request.text, chunk_size)
 
     entity_counts: Dict[str, int] = {}
     for result in results:

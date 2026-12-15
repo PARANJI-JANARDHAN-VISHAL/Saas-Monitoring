@@ -236,11 +236,11 @@ def test_download_file_oversized_rejected():
         mock_response.status_code = 200
         mock_response.headers = {
             "Content-Type": "application/octet-stream",
-            "Content-Length": str(150 * 1024 * 1024),  # 150MB > 100MB limit
+            "Content-Length": str(150 * 1024 * 1024),
         }
         mock_get.return_value = mock_response
 
-        with pytest.raises(ValueError, match="exceeds the 100MB download limit"):
+        with pytest.raises(ValueError, match="exceeds the 10 MiB download limit"):
             service.download_file("onedrive_large_file")
 
 
@@ -311,8 +311,10 @@ async def test_offline_analysis_routes_by_provider():
     }
 
     mock_cursor = MagicMock()
-    mock_cursor.to_list = AsyncMock(return_value=[gdrive_doc, onedrive_doc])
+    mock_cursor.batch_size.return_value = mock_cursor
+    mock_cursor.__aiter__.return_value = [gdrive_doc, onedrive_doc]
     mock_db.files.find.return_value = mock_cursor
+    mock_db.files.count_documents = AsyncMock(return_value=2)
     mock_db.files.find_one = AsyncMock(side_effect=lambda q: gdrive_doc if q.get("file_id") == "gdrive_doc_1" else onedrive_doc)
     mock_db.files.update_one = AsyncMock()
     mock_db.analysis_jobs.update_one = AsyncMock()

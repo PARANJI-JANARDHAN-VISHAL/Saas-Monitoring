@@ -13,7 +13,7 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
-MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
 
 
 class GoogleDriveService:
@@ -226,13 +226,13 @@ class GoogleDriveService:
             request = client.files().get_media(fileId=file_id, supportsAllDrives=True)
             content_type = mime_type
         output = io.BytesIO()
-        downloader = MediaIoBaseDownload(output, request)
+        downloader = MediaIoBaseDownload(output, request, chunksize=1024 * 1024)
         done = False
         while not done:
             _, done = downloader.next_chunk()
             if output.tell() > MAX_DOWNLOAD_BYTES:
                 output.close()
-                raise ValueError("Cloud file exceeds the 100 MiB download limit")
+                raise ValueError("Cloud file exceeds the 10 MiB download limit")
         output.seek(0)
         return output, request.headers.get("content-type", content_type)
 

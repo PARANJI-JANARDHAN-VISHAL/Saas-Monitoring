@@ -36,6 +36,12 @@ SUPPORTED_EXTENSIONS = (
 )
 
 
+def _validate_archive_size(archive: zipfile.ZipFile) -> None:
+    # Office documents are ZIP archives. Bound expanded XML before reading it.
+    if sum(entry.file_size for entry in archive.infolist()) > 32 * 1024 * 1024:
+        raise ContentExtractionError("Expanded document exceeds the configured safety limit.")
+
+
 class ContentExtractionError(ValueError):
     """Raised when document content cannot be extracted safely."""
 
@@ -63,6 +69,7 @@ def _extract_text_docx(payload: bytes) -> str:
     """Extract text from Word .docx file via standard library zipfile and XML parsing."""
     try:
         with zipfile.ZipFile(io.BytesIO(payload), "r") as zf:
+            _validate_archive_size(zf)
             parts = [name for name in zf.namelist() if name.startswith("word/") and name.endswith(".xml")]
             # Ensure main document is first
             if "word/document.xml" in parts:
@@ -92,6 +99,7 @@ def _extract_text_xlsx(payload: bytes) -> str:
     """Extract text and cell values from Excel .xlsx file via standard library zipfile and XML."""
     try:
         with zipfile.ZipFile(io.BytesIO(payload), "r") as zf:
+            _validate_archive_size(zf)
             text_tokens: list[str] = []
 
             # 1. Read shared strings table (holds most text values in Excel)
