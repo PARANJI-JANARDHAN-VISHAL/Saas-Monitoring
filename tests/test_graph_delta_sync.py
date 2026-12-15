@@ -256,6 +256,10 @@ async def test_multi_drive_cycle_sharepoint_vs_onedrive_and_live_activity_retrie
     await create_user("alice-verified", email="alice@corp.com", role="USER")
 
     svc = _configured_service(site_id="contoso.sharepoint.com,site-1,web-1")
+    await db.provider_identities.insert_one({
+        "provider": "onedrive", "account_namespace": svc.account_namespace,
+        "provider_actor_id": "graph-alice", "user_id": "alice-verified", "active": True,
+    })
     ts = datetime(2026, 12, 5, 11, 0, 0, tzinfo=timezone.utc)
 
     od_change = {
@@ -263,6 +267,7 @@ async def test_multi_drive_cycle_sharepoint_vs_onedrive_and_live_activity_retrie
         "provider_file_id": "od_item",
         "action": "UPLOAD",
         "actor_email": "alice@corp.com",
+        "actor_id": "graph-alice",
         "timestamp": ts,
         "deleted": False,
         "shared": False,

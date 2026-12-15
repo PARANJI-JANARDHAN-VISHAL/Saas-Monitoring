@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     ONEDRIVE_SITE_ID: str = ""
     GRAPH_DELTA_SYNC_ENABLED: bool = True
     GRAPH_DELTA_SYNC_INTERVAL_SECONDS: int = 300
+    # Optional Graph change notifications. Delta polling remains the fallback.
+    GRAPH_WEBHOOK_URL: str = ""
+    GRAPH_WEBHOOK_ENABLED: bool = False
 
     # PII engine selection: auto | presidio | regex
     PII_ENGINE: str = "auto"

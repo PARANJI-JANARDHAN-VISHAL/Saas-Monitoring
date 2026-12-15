@@ -21,6 +21,7 @@ from app.services.google_drive_collector import get_collector_health as get_goog
 from app.services.integration_health import get_google_drive_health, probe_google_drive
 from app.services.jira import get_jira_status, is_jira_configured, probe_jira_connection
 from app.services.onedrive import onedrive_service
+from app.services.memory_monitor import memory_health
 from app.services.slack import get_slack_status, is_slack_configured, probe_slack_connection
 
 router = APIRouter()
@@ -123,6 +124,7 @@ async def system_health(current_user: UserModel = Depends(get_current_admin_user
             "pinecone": vector_service.get_status(),
         },
         "graph_collector": graph_collector_status,
+        "memory": await memory_health(db),
         "runtime": {
             "python": platform.python_version(),
             "platform": platform.platform(),

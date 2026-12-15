@@ -60,7 +60,7 @@ from app.services.event_metadata_sanitizer import sanitize_event_field
 from app.services.monitoring import log_event, persist_files
 from app.services.onedrive import onedrive_service
 from app.services.providers import resolve_microsoft_provider
-from app.services.provider_identity import account_namespace as make_account_namespace
+from app.services.provider_identity import account_namespace as make_account_namespace, resolve_provider_identity
 
 logger = logging.getLogger(__name__)
 
@@ -905,20 +905,22 @@ async def sync_drive_delta(
             identity_status = "UNVERIFIED"
             identity_reason = "missing_graph_actor"
 
-            # Strict identity rule: only bind user_id when actor_email explicitly
-            # matches a registered user in db.users. Never fabricate an actor.
-            if actor_email:
+            resolved_provider = resolve_graph_item_provider(
+                rec, site_id=site_id, drive_type=getattr(svc, "_drive_type", None)
+            )
+            actor_id = change.get("actor_id")
+            if isinstance(actor_id, str) and 0 < len(actor_id) <= 128:
+                resolved_user_id = await resolve_provider_identity(
+                    db, provider=resolved_provider, account_namespace_value=account_scope,
+                    provider_actor_id=actor_id,
+                )
                 identity_reason = "unmapped_graph_actor"
-                user_doc = await db.users.find_one({"email": actor_email})
-                if user_doc and user_doc.get("user_id"):
-                    resolved_user_id = str(user_doc["user_id"])
+                if resolved_user_id:
                     identity_verified = True
                     identity_status = "VERIFIED"
-                    identity_reason = "verified_graph_delta_actor"
-
-            resolved_provider = resolve_graph_item_provider(
-                rec, site_id=site_id, drive_type=getattr(svc, "_drive_type", None),
-            )
+                    identity_reason = "explicit_provider_mapping"
+            elif actor_email:
+                identity_reason = "graph_actor_id_unavailable"
 
             ts = change.get("timestamp") or datetime.now(timezone.utc)
             if isinstance(ts, datetime) and ts.tzinfo is None:
@@ -958,6 +960,7 @@ async def sync_drive_delta(
                 "identity_verified": identity_verified,
                 "identity_status": identity_status,
                 "identity_reason": identity_reason,
+                "actor_id": actor_id if isinstance(actor_id, str) and 0 < len(actor_id) <= 128 else None,
                 "event_origin": "delta_metadata_state_change",
                 "collection_method": "delta_polling",
             }

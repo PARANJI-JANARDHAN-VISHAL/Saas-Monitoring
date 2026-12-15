@@ -302,6 +302,8 @@ export const getFiles = (params) => get('/files', params);
 export const getDriveStatus = () => get('/files/drive/status');
 export const getGoogleDriveActivityStatus = () => get('/google-drive/status');
 export const getProviderIdentities = () => get('/provider-identities');
+export const getProviderIdentityObservations = () => get('/provider-identities/observations');
+export const getGraphNotificationStatus = () => get('/graph/status');
 export const attestProviderIdentity = (payload, mfaCode) =>
   api.post('/provider-identities', payload, mfaCode ? { headers: { 'X-MFA-Code': mfaCode } } : undefined)
     .then((response) => response.data);

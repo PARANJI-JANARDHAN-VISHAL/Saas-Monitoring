@@ -15,6 +15,29 @@ from app.services.providers import normalize_provider
 
 router = APIRouter()
 
+@router.get("/observations")
+async def list_actor_observations(current=Depends(get_current_admin_user)):
+    """Recent provider-issued actor IDs for manual, evidence-based attestation."""
+    db = get_database()
+    if db is None:
+        raise HTTPException(503, "Database not connected")
+    cursor = db.events.find(
+        {"source": "provider_api", "metadata.actor_id": {"$type": "string"},
+         "metadata.account_namespace": {"$regex": "^sha256:[a-f0-9]{64}$"}},
+        {"_id": 0, "saas_app": 1, "metadata.actor_id": 1, "metadata.account_namespace": 1, "timestamp": 1},
+    ).sort("timestamp", -1).limit(200)
+    observations = []
+    seen = set()
+    for event in await cursor.to_list(length=200):
+        meta = event.get("metadata") or {}
+        key = (event.get("saas_app"), meta.get("account_namespace"), meta.get("actor_id"))
+        if key in seen or key[0] not in {"google_drive", "onedrive", "sharepoint"}:
+            continue
+        seen.add(key)
+        observations.append({"provider": key[0], "account_namespace": key[1],
+                             "provider_actor_id": key[2], "last_seen": event.get("timestamp")})
+    return {"observations": observations}
+
 
 class MappingInput(BaseModel):
     provider: str = Field(min_length=2, max_length=64)

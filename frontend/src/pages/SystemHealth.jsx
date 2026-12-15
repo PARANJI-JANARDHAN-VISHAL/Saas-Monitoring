@@ -435,6 +435,14 @@ export default function SystemHealth() {
             <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
               <DriveActivityPanel />
               <ProviderIdentityPanel />
+              <Panel title="Memory monitoring" subtitle="Recent five-minute samples retained for up to 24 hours">
+                <div className="grid grid-cols-2 gap-3">
+                  <KeyValue label="Container usage">{health.memory?.current?.container_bytes != null ? `${(health.memory.current.container_bytes / 1048576).toFixed(1)} MiB` : 'Unavailable'}</KeyValue>
+                  <KeyValue label="Container limit">{health.memory?.current?.limit_bytes != null ? `${(health.memory.current.limit_bytes / 1048576).toFixed(1)} MiB` : 'Unavailable'}</KeyValue>
+                  <KeyValue label="Highest sample">{health.memory?.highest_sample_bytes != null ? `${(health.memory.highest_sample_bytes / 1048576).toFixed(1)} MiB` : 'Unavailable'}</KeyValue>
+                  <KeyValue label="Samples">{health.memory?.sample_count ?? 0}</KeyValue>
+                </div>
+              </Panel>
               <Panel title="Service" subtitle="Reported by the running API process">
                 <div className="grid grid-cols-2 gap-3">
                   <KeyValue label="Version">{health.version}</KeyValue>

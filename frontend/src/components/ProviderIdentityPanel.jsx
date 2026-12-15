@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { attestProviderIdentity, errorMessage, getProviderIdentities, revokeProviderIdentity } from '../api';
+import { attestProviderIdentity, errorMessage, getProviderIdentities, getProviderIdentityObservations, getGraphNotificationStatus, revokeProviderIdentity } from '../api';
 import { btnSecondary, InlineNotice, inputClass, Panel } from './ui';
 
 const initial = { provider: 'google_drive', account_namespace: '', provider_actor_id: '', user_id: '' };
@@ -9,10 +9,19 @@ export default function ProviderIdentityPanel() {
   const [attested, setAttested] = useState(false);
   const [mfa, setMfa] = useState('');
   const [mappings, setMappings] = useState([]);
+  const [observations, setObservations] = useState([]);
+  const [graphStatus, setGraphStatus] = useState(null);
   const [notice, setNotice] = useState(null);
   const [busy, setBusy] = useState(false);
   const load = async () => {
-    try { setMappings((await getProviderIdentities()).mappings || []); }
+    try {
+      const [mappingResult, observed, graph] = await Promise.all([
+        getProviderIdentities(), getProviderIdentityObservations(), getGraphNotificationStatus()
+      ]);
+      setMappings(mappingResult.mappings || []);
+      setObservations(observed.observations || []);
+      setGraphStatus(graph);
+    }
     catch (err) { setNotice({ tone: 'danger', text: errorMessage(err, 'Identity mappings unavailable.') }); }
   };
   useEffect(() => { load(); }, []);
@@ -29,6 +38,21 @@ export default function ProviderIdentityPanel() {
   return <Panel title="Provider identity mappings" subtitle="Administrator-attested identities for future provider events">
     <div className="space-y-3 text-xs text-slate-400">
       <p>Verify the provider actor and application user against trusted records before mapping. Existing events retain their original identity status.</p>
+      {graphStatus && <p>OneDrive notifications · {graphStatus.configured ? graphStatus.state : 'not configured'}
+        {graphStatus.expires_at ? ` · expires ${graphStatus.expires_at}` : ''}
+        {graphStatus.last_error ? ` · maintenance error: ${graphStatus.last_error}` : ''}</p>}
+      {observations.length > 0 && <select className={inputClass} aria-label="Observed provider actors" defaultValue=""
+        onChange={e => {
+          const observed = observations[Number(e.target.value)];
+          if (e.target.value !== '' && observed) {
+            setForm({ ...initial, provider: observed.provider, account_namespace: observed.account_namespace,
+              provider_actor_id: observed.provider_actor_id });
+            setAttested(false);
+          }
+        }}>
+        <option value="">Select an observed actor to review</option>
+        {observations.map((o, i) => <option key={i} value={i}>{o.provider} · {o.provider_actor_id}</option>)}
+      </select>}
       <form className="space-y-2" onSubmit={e => { e.preventDefault(); if (attested) run(); }}>
         <select className={inputClass} aria-label="Mapping provider" value={form.provider} onChange={e => setForm({ ...form, provider: e.target.value })}>
           {['google_drive', 'onedrive', 'sharepoint', 'slack', 'jira'].map(p => <option key={p}>{p}</option>)}

@@ -17,6 +17,7 @@ from app.api import (
     files,
     health,
     google_drive_activity,
+    graph_webhooks,
     incidents,
     investigation,
     privacy,
@@ -57,7 +58,11 @@ async def lifespan(app: FastAPI):
     graph_delta_task = None
     google_drive_activity_task = None
     drive_folder_task = None
+    graph_webhook_task = None
+    memory_task = None
     if settings.APP_ENV != "test":
+        from app.services.memory_monitor import periodic_memory_monitor
+        memory_task = asyncio.create_task(periodic_memory_monitor(scheduler_stop))
         from app.privacy.presidio_analyzer import get_privacy_engine_status
         from app.services.graph_delta_sync import periodic_graph_delta_scheduler
         from app.services.offline_analysis import periodic_offline_scheduler
@@ -86,6 +91,9 @@ async def lifespan(app: FastAPI):
                     stop_event=scheduler_stop,
                 )
             )
+        if settings.GRAPH_WEBHOOK_ENABLED:
+            from app.services.graph_webhooks import periodic_graph_webhooks
+            graph_webhook_task = asyncio.create_task(periodic_graph_webhooks(scheduler_stop))
         if settings.GOOGLE_DRIVE_ACTIVITY_ENABLED:
             from app.services.google_drive_collector import periodic_google_drive_scheduler
             google_drive_activity_task = asyncio.create_task(
@@ -97,6 +105,17 @@ async def lifespan(app: FastAPI):
     logger.info("API startup complete for environment '%s'", settings.APP_ENV)
     yield
     scheduler_stop.set()
+    if memory_task is not None:
+        await memory_task
+    if graph_webhook_task is not None:
+        try:
+            await asyncio.wait_for(graph_webhook_task, timeout=10.0)
+        except asyncio.TimeoutError:
+            graph_webhook_task.cancel()
+            try:
+                await graph_webhook_task
+            except asyncio.CancelledError:
+                pass
     if drive_folder_task is not None:
         try:
             await asyncio.wait_for(drive_folder_task, timeout=10.0)
@@ -194,6 +213,7 @@ app.include_router(investigation.router, prefix=settings.API_V1_STR, tags=["inve
 app.include_router(relationships.router, prefix=settings.API_V1_STR, tags=["relationships"])
 app.include_router(system.router, prefix=settings.API_V1_STR, tags=["system"])
 app.include_router(webhooks.router, prefix=settings.API_V1_STR + "/webhooks", tags=["webhooks"])
+app.include_router(graph_webhooks.router, prefix=settings.API_V1_STR + "/graph", tags=["graph"])
 app.include_router(google_drive_activity.router, prefix=settings.API_V1_STR + "/google-drive", tags=["google-drive-activity"])
 from app.api import provider_identities
 app.include_router(provider_identities.router, prefix=settings.API_V1_STR + "/provider-identities", tags=["provider-identities"])

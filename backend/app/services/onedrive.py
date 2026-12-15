@@ -1162,6 +1162,7 @@ class OneDriveService:
                         or mod_user.get("userPrincipalName")
                         or None
                     )
+                    actor_id = str(mod_user.get("id") or "").strip() or None
                     if item.get("deleted") is not None:
                         action = "DELETE"
                     elif item.get("shared") is not None:
@@ -1176,6 +1177,7 @@ class OneDriveService:
                         "provider_file_id": normalized["provider_file_id"],
                         "action": action,
                         "actor_email": actor_email,
+                        "actor_id": actor_id,
                         "timestamp": normalized.get("modifiedTime") or datetime.now(timezone.utc),
                         "deleted": item.get("deleted") is not None,
                         "shared": bool(item.get("shared")),
