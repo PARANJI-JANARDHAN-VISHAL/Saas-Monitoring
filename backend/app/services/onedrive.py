@@ -1178,6 +1178,7 @@ class OneDriveService:
                         "action": action,
                         "actor_email": actor_email,
                         "actor_id": actor_id,
+                        "actor_display_name": mod_user.get("displayName") if actor_id else None,
                         "timestamp": normalized.get("modifiedTime") or datetime.now(timezone.utc),
                         "deleted": item.get("deleted") is not None,
                         "shared": bool(item.get("shared")),

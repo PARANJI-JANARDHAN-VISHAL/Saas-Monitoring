@@ -12,6 +12,8 @@ Security invariants:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import asyncio
+from collections import OrderedDict
 import hashlib
 import hmac
 import logging
@@ -19,13 +21,49 @@ import os
 import time
 from typing import Any, Dict, Optional, Tuple
 
+import httpx
+
 from app.core.config import settings
 from app.models.cloud_activity import CollectionMethod, EventOrigin
 from app.models.event import ActionEnum, EventModel
 from app.services.event_metadata_sanitizer import sanitize_event_field
-from app.services.provider_identity import account_namespace, resolve_provider_identity
+from app.services.provider_identity import account_namespace, resolve_provider_identity, safe_jira_display_name
 
 logger = logging.getLogger(__name__)
+
+_actor_names: OrderedDict[tuple[str, str, str], tuple[float, str]] = OrderedDict()
+
+
+async def _slack_actor_name(team_id: str, actor_id: str) -> Optional[str]:
+    """Resolve a Slack member using a configured users:read token, with bounded caching."""
+    token = (getattr(settings, "SLACK_BOT_TOKEN", "") or "").strip()
+    if not token or not team_id or not actor_id:
+        return None
+    key = (hashlib.sha256(token.encode()).hexdigest(), team_id, actor_id)
+    cached = _actor_names.get(key)
+    if cached and cached[0] > time.monotonic():
+        _actor_names.move_to_end(key)
+        return cached[1]
+    try:
+        async def lookup():
+            async with httpx.AsyncClient(timeout=1.2) as client:
+                response = await client.get("https://slack.com/api/users.info", params={"user": actor_id},
+                                            headers={"Authorization": f"Bearer {token}"})
+                response.raise_for_status()
+                return response.json()
+        payload = await asyncio.wait_for(lookup(), timeout=1.5)
+        user = payload.get("user") or {}
+        if not payload.get("ok") or user.get("id") != actor_id or user.get("team_id") != team_id:
+            return None
+        name = safe_jira_display_name(user.get("real_name") or (user.get("profile") or {}).get("real_name"))
+        if name:
+            _actor_names[key] = (time.monotonic() + 300, name)
+            _actor_names.move_to_end(key)
+            while len(_actor_names) > 256:
+                _actor_names.popitem(last=False)
+        return name
+    except (httpx.HTTPError, ValueError, asyncio.TimeoutError, AttributeError):
+        return None
 
 # Slack Events API event types supported for metadata-only security monitoring.
 SUPPORTED_SLACK_EVENT_ACTIONS: Dict[str, ActionEnum] = {
@@ -244,6 +282,8 @@ async def normalize_slack_event_callback(
     file_obj = event_obj.get("file") if isinstance(event_obj.get("file"), dict) else {}
     channel_obj = event_obj.get("channel") if isinstance(event_obj.get("channel"), dict) else {}
 
+    actor_name = await _slack_actor_name(team_id, slack_actor_id) if namespace and slack_actor_id else None
+
     # Metadata-only allowlist: never store message text, blocks, tokens, or raw payloads.
     metadata: Dict[str, Any] = {
         "actor_id": slack_actor_id if namespace else None,
@@ -253,6 +293,7 @@ async def normalize_slack_event_callback(
         "slack_event_id": str(payload.get("event_id") or "")[:64] or None,
         "slack_event_type": slack_type,
         "slack_actor_id": slack_actor_id,
+        "slack_actor_display_name": actor_name,
         "channel_id": (
             str(event_obj.get("channel_id") or channel_obj.get("id") or (event_obj.get("channel") if isinstance(event_obj.get("channel"), str) else ""))[:64]
             or None

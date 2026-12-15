@@ -60,7 +60,7 @@ from app.services.event_metadata_sanitizer import sanitize_event_field
 from app.services.monitoring import log_event, persist_files
 from app.services.onedrive import onedrive_service
 from app.services.providers import resolve_microsoft_provider
-from app.services.provider_identity import account_namespace as make_account_namespace, resolve_provider_identity
+from app.services.provider_identity import account_namespace as make_account_namespace, resolve_provider_identity, safe_jira_display_name
 
 logger = logging.getLogger(__name__)
 
@@ -961,6 +961,7 @@ async def sync_drive_delta(
                 "identity_status": identity_status,
                 "identity_reason": identity_reason,
                 "actor_id": actor_id if isinstance(actor_id, str) and 0 < len(actor_id) <= 128 else None,
+                "microsoft_actor_display_name": safe_jira_display_name(change.get("actor_display_name")) if actor_id else None,
                 "event_origin": "delta_metadata_state_change",
                 "collection_method": "delta_polling",
             }

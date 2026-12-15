@@ -49,7 +49,7 @@ from app.services.cloud_collector_state import (
     CollectorStateUpdate,
     get_cursor_checkpoint_by_key,
 )
-from app.services.provider_identity import account_namespace
+from app.services.provider_identity import account_namespace, safe_jira_display_name
 
 logger = logging.getLogger(__name__)
 _notification_wakeup = asyncio.Event()
@@ -765,6 +765,36 @@ async def _run_changes(db, account: dict, access_token: str, *, lease, scope: st
     return total, pages
 
 
+async def _google_actor_names(access_token: str, names: set[str]) -> dict[str, str]:
+    """Resolve public Google profile names in one bounded People API request."""
+    valid = sorted(n for n in names if re.fullmatch(r"people/[A-Za-z0-9_-]{1,128}", n))[:200]
+    if not valid:
+        return {}
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            response = await client.get("https://people.googleapis.com/v1/people:batchGet",
+                params=[("personFields", "names")] + [("resourceNames", n) for n in valid],
+                headers={"Authorization": f"Bearer {access_token}"})
+            response.raise_for_status()
+            data = response.json()
+        result = {}
+        for entry in data.get("responses", []):
+            if not isinstance(entry, dict) or entry.get("requestedResourceName") not in valid:
+                continue
+            person = entry.get("person") or {}
+            if person.get("resourceName") != entry["requestedResourceName"]:
+                continue
+            candidates = [n for n in person.get("names", []) if isinstance(n, dict)]
+            primary = next((n for n in candidates if (n.get("metadata") or {}).get("primary")),
+                           candidates[0] if candidates else {})
+            name = safe_jira_display_name(primary.get("displayName"))
+            if name:
+                result[entry["requestedResourceName"]] = name
+        return result
+    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+        return {}
+
+
 async def _run_activity(db, account: dict, access_token: str, *, lease, scope: str) -> int:
     key = lease.key
     state_doc = await db.system_config.find_one({"key": key}) or {}
@@ -787,7 +817,20 @@ async def _run_activity(db, account: dict, access_token: str, *, lease, scope: s
             query["pageToken"] = page_token
         payload = await _google_request("POST", ACTIVITY_API, access_token, json_body=query)
         activities = payload.get("activities") if isinstance(payload.get("activities"), list) else []
-        events = [event for item in activities if isinstance(item, dict) and (event := _activity_event(item, account["account_namespace"])) is not None]
+        events = []
+        attributable = []
+        for item in activities:
+            if not isinstance(item, dict):
+                continue
+            event = _activity_event(item, account["account_namespace"])
+            if event is not None:
+                events.append(event)
+                if len(item.get("actors") or []) == 1 and event.actor_id:
+                    attributable.append(event)
+        names = await _google_actor_names(access_token, {e.actor_id for e in attributable})
+        for event in attributable:
+            if event.actor_id in names:
+                event.metadata["google_actor_display_name"] = names[event.actor_id]
         await _persist_page(events)
         total += len(events)
         page_latest = max((event.occurred_at for event in events), default=None)

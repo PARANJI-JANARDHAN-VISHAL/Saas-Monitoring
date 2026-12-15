@@ -1,6 +1,6 @@
 """Read-only names for alerts and incidents. Never assigns an identity to a case."""
 
-from app.services.provider_identity import safe_jira_display_name
+from app.services.provider_identity import reported_actor_name
 
 
 async def case_display_names(db, records: list[dict]) -> list[dict]:
@@ -13,7 +13,7 @@ async def case_display_names(db, records: list[dict]) -> list[dict]:
         ).to_list(length=len(user_ids))
         names = {u["user_id"]: u.get("display_name") for u in users if u.get("user_id")}
 
-    # Only display a provider name for cases linked exclusively to one Jira actor.
+    # Only display a provider name for cases linked exclusively to one actor.
     links = []
     for record in records:
         raw = [record.get("event_id")] if record.get("event_id") else record.get("related_events", [])
@@ -31,19 +31,21 @@ async def case_display_names(db, records: list[dict]) -> list[dict]:
     for record, ids in zip(records, links):
         name = names.get(record.get("user_id"))
         status = None
+        provider = None
         if not name and ids and ids <= events.keys():
             actors = set()
             for event_id in ids:
                 event = events[event_id]
                 meta = event.get("metadata") or {}
-                actor = (meta.get("account_namespace"), meta.get("jira_actor_account_id"),
-                         safe_jira_display_name(meta.get("jira_actor_display_name")))
-                if event.get("source") != "provider_webhook" or event.get("saas_app") != "jira" or not all(actor):
+                actor = (event.get("saas_app"), meta.get("account_namespace"),
+                         meta.get("actor_id") or meta.get("jira_actor_account_id"), reported_actor_name(event))
+                if not all(actor):
                     actors.clear()
                     break
                 actors.add(actor)
             if len(actors) == 1:
-                name = next(iter(actors))[2]
+                provider, _, _, name = next(iter(actors))
                 status = "PROVIDER_REPORTED"
-        result.append({**record, "user_display_name": name, "display_identity_status": status})
+        result.append({**record, "user_display_name": name, "display_identity_status": status,
+                       "display_identity_provider": provider})
     return result

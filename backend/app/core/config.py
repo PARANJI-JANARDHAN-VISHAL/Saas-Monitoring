@@ -94,6 +94,8 @@ class Settings(BaseSettings):
     # External Integrations (Slack notifications, inbound Slack Events API & Jira incident tracking)
     SLACK_WEBHOOK_URL: str = ""
     SLACK_SIGNING_SECRET: str = ""
+    # Optional bot token with users:read for provider-reported actor names.
+    SLACK_BOT_TOKEN: str = ""
     SLACK_WEBHOOK_TOLERANCE_SECONDS: int = 300
     JIRA_BASE_URL: str = ""
     JIRA_EMAIL: str = ""

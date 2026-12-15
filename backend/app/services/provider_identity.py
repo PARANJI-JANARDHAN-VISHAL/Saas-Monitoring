@@ -23,6 +23,26 @@ def safe_jira_display_name(value: object) -> Optional[str]:
     return " ".join(value.split())
 
 
+def reported_actor_name(event: dict) -> Optional[str]:
+    """Return a bounded provider name only for an attributable provider event."""
+    meta = event.get("metadata") or {}
+    if not isinstance(meta, dict):
+        return None
+    if (event.get("saas_app"), event.get("source")) == ("jira", "provider_webhook"):
+        return safe_jira_display_name(meta.get("jira_actor_display_name")) if meta.get("jira_actor_account_id") else None
+    if not meta.get("account_namespace") or not meta.get("actor_id"):
+        return None
+    fields = {
+        ("jira", "provider_webhook"): "jira_actor_display_name",
+        ("slack", "provider_webhook"): "slack_actor_display_name",
+        ("google_drive", "provider_api"): "google_actor_display_name",
+        ("onedrive", "provider_api"): "microsoft_actor_display_name",
+        ("sharepoint", "provider_api"): "microsoft_actor_display_name",
+    }
+    field = fields.get((event.get("saas_app"), event.get("source")))
+    return safe_jira_display_name(meta.get(field)) if field else None
+
+
 def jira_site_identity(base_url: str) -> Optional[str]:
     """Use the configured HTTPS Jira site as the webhook identity boundary."""
     try:
