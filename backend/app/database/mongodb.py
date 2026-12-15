@@ -133,6 +133,10 @@ INDEX_DEFINITIONS: dict[str, list[IndexModel]] = {
         IndexModel([("user_id", ASCENDING), ("timestamp", DESCENDING)]),
         IndexModel([("event_id", ASCENDING)]),
     ],
+    "ocr_jobs": [
+        IndexModel([("job_id", ASCENDING)], unique=True),
+        IndexModel([("expires_at", ASCENDING)], expireAfterSeconds=0),
+    ],
     "anomalies": [
         IndexModel([("anomaly_id", ASCENDING)], unique=True),
         IndexModel([("user_id", ASCENDING), ("timestamp", DESCENDING)]),

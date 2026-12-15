@@ -1,6 +1,7 @@
+import asyncio
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 
@@ -22,6 +23,9 @@ from app.services.audit import record_audit
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+_ocr_job_lock = asyncio.Lock()
+_ocr_job_running = False
+_ocr_tasks: set[asyncio.Task] = set()
 
 
 @router.get("/ocr-status")
@@ -110,9 +114,17 @@ async def scan_ocr_document(
     if len(payload_bytes) > settings.OCR_MAX_FILE_BYTES:
         raise HTTPException(status_code=413, detail="The uploaded file exceeds the configured size limit.")
 
+    return await _scan_ocr_payload(request, payload_bytes, upload.filename, current_user)
+
+
+async def _scan_ocr_payload(request: Request, payload_bytes: bytes, filename: str | None, current_user: UserModel):
+    db = get_database()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not connected")
+
     try:
         extraction = await run_in_threadpool(
-            extract_document_text, payload_bytes, upload.filename
+            extract_document_text, payload_bytes, filename
         )
     except OCRUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
@@ -127,7 +139,7 @@ async def scan_ocr_document(
     file_id = str(uuid.uuid4())
     event_id = str(uuid.uuid4())
     timestamp = datetime.now(timezone.utc)
-    file_type = Path(upload.filename or "").suffix.lower().lstrip(".")
+    file_type = Path(filename or "").suffix.lower().lstrip(".")
     try:
         finding = await analyze_text(
             PrivacyAnalysisRequest(
@@ -209,6 +221,76 @@ async def scan_ocr_document(
         ocr_engine=finding.ocr_engine or "tesseract",
         page_count=finding.page_count or 1,
     )
+
+
+@router.post("/scan-ocr/jobs", status_code=202)
+async def start_ocr_job(
+    request: Request,
+    upload: UploadFile = File(...),
+    current_user: UserModel = Depends(get_current_active_user),
+):
+    """Run OCR outside the HTTP request lifetime. Source bytes remain in memory."""
+    global _ocr_job_running
+    db = get_database()
+    if db is None:
+        await upload.close()
+        raise HTTPException(status_code=503, detail="Database not connected")
+    async with _ocr_job_lock:
+        if _ocr_job_running:
+            await upload.close()
+            raise HTTPException(status_code=429, detail="Another OCR scan is running. Try again shortly.")
+        filename = upload.filename
+        try:
+            payload = await upload.read(settings.OCR_MAX_FILE_BYTES + 1)
+        finally:
+            await upload.close()
+        if len(payload) > settings.OCR_MAX_FILE_BYTES:
+            raise HTTPException(status_code=413, detail="The uploaded file exceeds the configured size limit.")
+        job_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc)
+        await db.ocr_jobs.insert_one({"job_id": job_id, "user_id": current_user.user_id,
+                                      "status": "RUNNING", "created_at": now,
+                                      "expires_at": now + timedelta(hours=1)})
+        _ocr_job_running = True
+
+        async def run():
+            global _ocr_job_running
+            try:
+                result = await _scan_ocr_payload(request, payload, filename, current_user)
+                await db.ocr_jobs.update_one({"job_id": job_id}, {"$set": {
+                    "status": "COMPLETED", "result": result.model_dump(mode="json")}})
+            except HTTPException as exc:
+                await db.ocr_jobs.update_one({"job_id": job_id}, {"$set": {"status": "FAILED", "error": str(exc.detail)}})
+            except Exception:
+                logger.exception("OCR job %s failed", job_id)
+                await db.ocr_jobs.update_one({"job_id": job_id}, {"$set": {"status": "FAILED", "error": "OCR scan failed. Please try again."}})
+            finally:
+                _ocr_job_running = False
+
+        task = asyncio.create_task(run())
+        _ocr_tasks.add(task)
+        task.add_done_callback(_ocr_tasks.discard)
+    return {"job_id": job_id, "status": "RUNNING"}
+
+
+@router.get("/scan-ocr/jobs/{job_id}")
+async def get_ocr_job(job_id: str, current_user: UserModel = Depends(get_current_active_user)):
+    db = get_database()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not connected")
+    query = {"job_id": job_id}
+    if current_user.role != "ADMIN":
+        query["user_id"] = current_user.user_id
+    job = await db.ocr_jobs.find_one(query, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="OCR job not found")
+    if job.get("status") == "RUNNING":
+        created = job["created_at"]
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - created > timedelta(minutes=15):
+            return {"job_id": job_id, "status": "FAILED", "error": "OCR job expired. Please upload the file again."}
+    return job
 
 
 @router.get("/findings", response_model=List[PrivacyFindingModel])

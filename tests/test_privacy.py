@@ -26,6 +26,37 @@ def require_local_ocr() -> None:
         pytest.skip(status.get("reason", "Tesseract OCR is unavailable"))
 
 
+@pytest.mark.asyncio
+async def test_background_ocr_job_returns_result_and_protects_ownership(client, db):
+    import asyncio
+    import pymupdf
+
+    await create_user("ocr-job-owner")
+    await create_user("ocr-job-other")
+    owner_token = (await login(client, "ocr-job-owner"))["access_token"]
+    other_token = (await login(client, "ocr-job-other"))["access_token"]
+    owner = {"Authorization": f"Bearer {owner_token}"}
+    other = {"Authorization": f"Bearer {other_token}"}
+    doc = pymupdf.open()
+    doc.new_page().insert_text((50, 50), "Contact synthetic@example.com")
+    content = doc.tobytes()
+    doc.close()
+    response = await client.post("/api/privacy/scan-ocr/jobs", headers=owner,
+                                 files={"upload": ("sample.pdf", content, "application/pdf")})
+    assert response.status_code == 202, response.text
+    job_id = response.json()["job_id"]
+    path = f"/api/privacy/scan-ocr/jobs/{job_id}"
+    assert (await client.get(path, headers=other)).status_code == 404
+    for _ in range(200):
+        result = (await client.get(path, headers=owner)).json()
+        if result["status"] != "RUNNING":
+            break
+        await asyncio.sleep(0.05)
+    assert result["status"] == "COMPLETED", result
+    assert result["result"]["finding"]["sensitivity_score"] > 0
+    assert "synthetic@example.com" not in str(await db.ocr_jobs.find_one({"job_id": job_id}))
+
+
 def test_privacy_engine_status_never_claims_availability_without_probe():
     reset_analyzer()
     unprobed = get_privacy_engine_status(initialize=False)

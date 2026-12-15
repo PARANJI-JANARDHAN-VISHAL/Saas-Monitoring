@@ -284,8 +284,14 @@ export async function analyzeText(text, { fileId, eventId, targetUserId } = {}) 
 export async function scanOcrDocument(file) {
   const body = new FormData();
   body.append('upload', file);
-  const response = await api.post('/privacy/scan-ocr', body, { timeout: 360000 });
-  return response.data;
+  const { data: started } = await api.post('/privacy/scan-ocr/jobs', body);
+  for (let attempt = 0; attempt < 240; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    const job = await get(`/privacy/scan-ocr/jobs/${encodeURIComponent(started.job_id)}`);
+    if (job.status === 'COMPLETED') return job.result;
+    if (job.status === 'FAILED') throw new Error(job.error || 'OCR scan failed.');
+  }
+  throw new Error(`OCR job ${started.job_id} is still running. Check the findings list later.`);
 }
 
 export const getOcrStatus = () => get('/privacy/ocr-status');
