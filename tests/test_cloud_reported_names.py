@@ -4,6 +4,7 @@ import pytest
 
 from app.api.events import event_views
 from app.services.google_drive_collector import _google_actor_names
+from app.services.google_drive_collector import _google_current_actor_name, _is_current_google_actor
 from app.services.provider_identity import reported_actor_name
 from app.services.slack_webhook import _slack_actor_name
 
@@ -57,3 +58,23 @@ async def test_google_only_accepts_requested_people():
     with patch('app.services.google_drive_collector.httpx.AsyncClient') as factory:
         factory.return_value.__aenter__.return_value = client
         assert await _google_actor_names('token', {'people/123', '../bad'}) == {'people/123': 'Alice'}
+
+
+@pytest.mark.asyncio
+async def test_google_current_name_requires_authenticated_drive_user():
+    response = MagicMock()
+    response.json.return_value = {'user': {'displayName': 'Alice Example', 'isAuthenticatedUser': True}}
+    client = AsyncMock()
+    client.get.return_value = response
+    with patch('app.services.google_drive_collector.httpx.AsyncClient') as factory:
+        factory.return_value.__aenter__.return_value = client
+        assert await _google_current_actor_name('token') == 'Alice Example'
+        response.json.return_value['user']['isAuthenticatedUser'] = False
+        assert await _google_current_actor_name('token') is None
+
+
+def test_google_current_actor_requires_one_explicitly_current_user():
+    actor = {'user': {'knownUser': {'personName': 'people/123', 'isCurrentUser': True}}}
+    assert _is_current_google_actor({'actors': [actor]})
+    assert not _is_current_google_actor({'actors': [actor, actor]})
+    assert not _is_current_google_actor({'actors': [{'user': {'knownUser': {'personName': 'people/123'}}}]})

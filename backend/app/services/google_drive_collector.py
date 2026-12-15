@@ -795,6 +795,32 @@ async def _google_actor_names(access_token: str, names: set[str]) -> dict[str, s
         return {}
 
 
+async def _google_current_actor_name(access_token: str) -> Optional[str]:
+    """Read the authenticated Drive user's name using the existing metadata scope."""
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            response = await client.get(
+                f"{DRIVE_API}/about", params={"fields": "user(displayName,isAuthenticatedUser)"},
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            response.raise_for_status()
+            user = response.json().get("user") or {}
+        if user.get("isAuthenticatedUser") is True:
+            return safe_jira_display_name(user.get("displayName"))
+    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+        pass
+    return None
+
+
+def _is_current_google_actor(activity: dict[str, Any]) -> bool:
+    actors = activity.get("actors") or []
+    if len(actors) != 1 or not isinstance(actors[0], dict):
+        return False
+    user = actors[0].get("user") or {}
+    known = user.get("knownUser") or {} if isinstance(user, dict) else {}
+    return isinstance(known, dict) and known.get("isCurrentUser") is True
+
+
 async def _run_activity(db, account: dict, access_token: str, *, lease, scope: str) -> int:
     key = lease.key
     state_doc = await db.system_config.find_one({"key": key}) or {}
@@ -819,6 +845,7 @@ async def _run_activity(db, account: dict, access_token: str, *, lease, scope: s
         activities = payload.get("activities") if isinstance(payload.get("activities"), list) else []
         events = []
         attributable = []
+        current_actor_events = []
         for item in activities:
             if not isinstance(item, dict):
                 continue
@@ -827,7 +854,14 @@ async def _run_activity(db, account: dict, access_token: str, *, lease, scope: s
                 events.append(event)
                 if len(item.get("actors") or []) == 1 and event.actor_id:
                     attributable.append(event)
+                    if _is_current_google_actor(item):
+                        current_actor_events.append(event)
         names = await _google_actor_names(access_token, {e.actor_id for e in attributable})
+        if current_actor_events:
+            current_name = await _google_current_actor_name(access_token)
+            if current_name:
+                for event in current_actor_events:
+                    names[event.actor_id] = current_name
         for event in attributable:
             if event.actor_id in names:
                 event.metadata["google_actor_display_name"] = names[event.actor_id]
