@@ -23,6 +23,9 @@ SUPPORTED_FILE_TYPES = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"
 MAX_OCR_IMAGE_PIXELS = 25_000_000
 MAX_OCR_PAGE_EDGE = 1_800
 _document_scan_lock = threading.Lock()
+# Tesseract's OpenMP workers can exhaust CPU quotas on small hosted instances.
+# Limit the child process by default while respecting an operator override.
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 def _resolve_tesseract_cmd() -> str | None:
     if settings.TESSERACT_CMD.strip() and Path(settings.TESSERACT_CMD.strip()).exists():
@@ -239,7 +242,12 @@ def _extract_document_text(payload: bytes, filename: str | None) -> OCRExtractio
                     if image.width * image.height > MAX_OCR_IMAGE_PIXELS:
                         raise OCRInputError("The image exceeds the configured pixel limit.")
                     image.load()
-                    extracted.append(_ocr_image(image, pytesseract))
+                    if max(image.size) > MAX_OCR_PAGE_EDGE:
+                        with image.copy() as resized:
+                            resized.thumbnail((MAX_OCR_PAGE_EDGE, MAX_OCR_PAGE_EDGE))
+                            extracted.append(_ocr_image(resized, pytesseract))
+                    else:
+                        extracted.append(_ocr_image(image, pytesseract))
                     if sum(map(len, extracted)) > settings.PII_MAX_TEXT_LENGTH:
                         raise OCRInputError("Extracted text exceeds the configured analysis limit.")
     except (OCRInputError, OCRUnavailableError):

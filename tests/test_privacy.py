@@ -19,6 +19,18 @@ from app.privacy.service import analyze_text
 from conftest import create_user, login
 
 
+@pytest.mark.asyncio
+async def test_file_findings_response_excludes_mongo_object_id(client, db):
+    await create_user("finding-admin", role="ADMIN")
+    headers = {"Authorization": f"Bearer {(await login(client, 'finding-admin'))['access_token']}"}
+    await db.files.insert_one({"file_id": "finding-file", "available": True})
+    await db.pii_findings.insert_one({"file_id": "finding-file", "finding_id": "finding-1"})
+    response = await client.get("/api/files/finding-file/pii-findings", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()[0]["finding_id"] == "finding-1"
+    assert "_id" not in response.json()[0]
+
+
 def require_local_ocr() -> None:
     """Skip image-recognition tests when Tesseract is not installed locally."""
     status = get_ocr_status()

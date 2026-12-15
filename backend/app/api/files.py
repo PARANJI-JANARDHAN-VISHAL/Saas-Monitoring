@@ -674,9 +674,12 @@ async def get_file_pii_findings(
         raise HTTPException(status_code=404, detail="File not found")
 
     cursor = (
-        db.pii_findings.find({"file_id": file_id}).sort("timestamp", -1).limit(limit)
+        db.pii_findings.find({"file_id": file_id}, {"_id": 0}).sort("timestamp", -1).limit(limit)
     )
-    return await cursor.to_list(length=limit)
+    findings = await cursor.to_list(length=limit)
+    for finding in findings:
+        finding.pop("_id", None)
+    return findings
 
 
 @router.get("/files/{file_id}/similar")
