@@ -33,6 +33,8 @@ class IncidentCreate(IncidentBase):
 
 class IncidentResponse(IncidentBase):
     id: str
+    user_display_name: Optional[str] = None
+    display_identity_status: Optional[str] = None
     created_time: datetime
     updated_at: Optional[datetime] = None
     response_history: List[str] = []

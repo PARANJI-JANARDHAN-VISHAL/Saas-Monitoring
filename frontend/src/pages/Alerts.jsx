@@ -11,6 +11,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import CaseUserName from '../components/CaseUserName';
 import {
   addAlertNote,
   createIncident,
@@ -329,7 +330,7 @@ export default function Alerts() {
                       <p className="truncate font-semibold text-slate-900 dark:text-slate-100" title={alert.title}>{alert.title}</p>
                       <p className="truncate text-[11px] text-slate-500 dark:text-slate-400" title={alert.reason}>{alert.reason}</p>
                     </td>
-                    <td className="text-slate-600 dark:text-slate-300">{alert.user_id || <span className="font-medium text-amber-700 dark:text-amber-400">unverified</span>}</td>
+                    <td className="text-slate-600 dark:text-slate-300"><CaseUserName record={alert} fallback="unverified" /></td>
                     <td className="text-slate-400">{alert.saas_app || '—'}</td>
                     <td className="font-mono text-slate-300">{formatScore(alert.risk_score, 1)}</td>
                     <td><Badge tone={statusTone(alert.status)}>{alert.status}</Badge></td>
@@ -372,7 +373,7 @@ export default function Alerts() {
           <div className="space-y-5">
             <section className="grid grid-cols-2 gap-3">
               <KeyValue label="Alert ID" className="col-span-2">{selected.id}</KeyValue>
-              <KeyValue label="User">{selected.user_id || 'Unverified / none'}</KeyValue>
+              <KeyValue label="User"><CaseUserName record={selected} fallback="Unverified / none" /></KeyValue>
               <KeyValue label="Device">{selected.device_id || '—'}</KeyValue>
               <KeyValue label="Application">{selected.saas_app || '—'}</KeyValue>
               <KeyValue label="Resource">{selected.resource_id || '—'}</KeyValue>

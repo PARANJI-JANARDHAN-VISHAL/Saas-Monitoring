@@ -223,12 +223,13 @@ async def test_jira_webhook_issue_comment_dedupe_sanitization_and_live_activity(
     assert stored["metadata"]["project_key"] == "KAN"
     assert stored["metadata"]["jira_actor_account_id"] == "5b10ac8d82e05b22cc7d4ef5"
 
-    # Description, summary, emailAddress, displayName must never be stored
+    # Descriptions, summaries and email addresses must never be stored.
     serialized = json.dumps(stored, default=str)
     assert "123-45-6789" not in serialized
     assert "Private description body" not in serialized
     assert "Sensitive customer SSN export" not in serialized
     assert "alice@corp.com" not in serialized
+    assert stored["metadata"]["jira_actor_display_name"] == "dev-alice"
 
     # Comment created event stores metadata only (never comment.body)
     comment_payload = {

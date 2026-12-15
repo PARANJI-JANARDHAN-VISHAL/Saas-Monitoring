@@ -37,6 +37,8 @@ class AlertCreate(AlertBase):
 
 class AlertResponse(AlertBase):
     id: str
+    user_display_name: Optional[str] = None
+    display_identity_status: Optional[str] = None
     timestamp: datetime
     updated_at: Optional[datetime] = None
     acknowledged_at: Optional[datetime] = None

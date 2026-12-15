@@ -4,10 +4,23 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from typing import Optional
 from urllib.parse import urlsplit
 
 from app.services.providers import normalize_provider
+
+
+def safe_jira_display_name(value: object) -> Optional[str]:
+    """Bound provider-reported names and reject markup, addresses and control characters."""
+    if not isinstance(value, str) or len(value) > 80:
+        return None
+    value = unicodedata.normalize("NFC", value).strip()
+    if not value or not any(ch.isalpha() for ch in value):
+        return None
+    if any(not (unicodedata.category(ch)[0] in {"L", "M", "N"} or ch in " .'-’") for ch in value):
+        return None
+    return " ".join(value.split())
 
 
 def jira_site_identity(base_url: str) -> Optional[str]:

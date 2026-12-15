@@ -23,6 +23,7 @@ from app.models.incident import (
 )
 from app.models.user import UserModel
 from app.services.audit import record_audit
+from app.services.case_display import case_display_names
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -78,7 +79,7 @@ async def get_incidents(
         ]
 
     cursor = db.incidents.find(query).sort("created_time", -1).skip(skip).limit(limit)
-    return [_to_response(i) for i in await cursor.to_list(length=limit)]
+    return [_to_response(i) for i in await case_display_names(db, await cursor.to_list(length=limit))]
 
 
 @router.get("/{incident_id}", response_model=IncidentResponse)
@@ -90,7 +91,7 @@ async def get_incident(incident_id: str, current_user: UserModel = Depends(get_c
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found")
     ensure_self_or_admin(current_user, incident.get("user_id"))
-    return _to_response(incident)
+    return _to_response((await case_display_names(db, [incident]))[0])
 
 
 @router.post("", status_code=201, response_model=IncidentResponse)

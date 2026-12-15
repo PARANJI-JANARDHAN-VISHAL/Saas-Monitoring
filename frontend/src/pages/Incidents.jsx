@@ -9,6 +9,7 @@ import {
   UserCog,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import CaseUserName from '../components/CaseUserName';
 import {
   addIncidentNote,
   assignIncident,
@@ -376,7 +377,7 @@ export default function Incidents() {
                       <p className="truncate font-mono text-[10px] text-slate-400 dark:text-slate-600">{incident.id}</p>
                     </td>
                     <td>
-                      <p className="text-slate-700 dark:text-slate-300">{incident.user_id || '—'}</p>
+                      <p className="text-slate-700 dark:text-slate-300"><CaseUserName record={incident} /></p>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">{incident.saas_app || '—'}</p>
                     </td>
                     <td className="font-mono text-slate-700 dark:text-slate-300">{formatScore(incident.risk_score, 1)}</td>
@@ -421,7 +422,7 @@ export default function Incidents() {
           <div className="space-y-5">
             <section className="grid grid-cols-2 gap-3">
               <KeyValue label="Incident ID" className="col-span-2">{selected.id}</KeyValue>
-              <KeyValue label="User">{selected.user_id || '—'}</KeyValue>
+              <KeyValue label="User"><CaseUserName record={selected} /></KeyValue>
               <KeyValue label="Application">{selected.saas_app || '—'}</KeyValue>
               <KeyValue label="Resource">{selected.resource_id || '—'}</KeyValue>
               <KeyValue label="Risk score">{formatScore(selected.risk_score, 1)}</KeyValue>

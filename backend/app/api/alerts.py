@@ -23,6 +23,7 @@ from app.models.alert import (
 from app.models.user import UserModel
 from app.services.alerts import create_alert
 from app.services.audit import record_audit
+from app.services.case_display import case_display_names
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -75,7 +76,7 @@ async def get_alerts(
         ]
 
     cursor = db.alerts.find(query).sort("timestamp", -1).skip(skip).limit(limit)
-    return [_to_response(a) for a in await cursor.to_list(length=limit)]
+    return [_to_response(a) for a in await case_display_names(db, await cursor.to_list(length=limit))]
 
 
 @router.get("/{alert_id}", response_model=AlertResponse)
@@ -89,7 +90,7 @@ async def get_alert(alert_id: str, current_user: UserModel = Depends(get_current
     # Visitors can read the same alerts returned by the organization-wide list.
     if current_user.role != "VISITOR":
         ensure_self_or_admin(current_user, alert.get("user_id"))
-    return _to_response(alert)
+    return _to_response((await case_display_names(db, [alert]))[0])
 
 
 @router.post("", status_code=201, response_model=AlertResponse)

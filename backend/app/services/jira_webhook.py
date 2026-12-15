@@ -30,7 +30,7 @@ from app.core.config import settings
 from app.models.cloud_activity import CollectionMethod, EventOrigin
 from app.models.event import ActionEnum, EventModel
 from app.services.event_metadata_sanitizer import sanitize_event_field
-from app.services.provider_identity import account_namespace, jira_webhook_site, resolve_provider_identity
+from app.services.provider_identity import account_namespace, jira_webhook_site, resolve_provider_identity, safe_jira_display_name
 
 logger = logging.getLogger(__name__)
 
@@ -140,8 +140,8 @@ def validate_jira_timestamp(
     return True, datetime.fromtimestamp(epoch_seconds, tz=timezone.utc), "ok"
 
 
-def _extract_jira_actor_account_id(payload: Dict[str, Any]) -> Optional[str]:
-    """Extract opaque Atlassian accountId without ever using displayName or emailAddress."""
+def _extract_jira_actor(payload: Dict[str, Any]) -> Optional[dict]:
+    """Select the actor and its account ID together, in event-author precedence order."""
     candidates = [
         payload.get("user"),
         (payload.get("comment") or {}).get("author") if isinstance(payload.get("comment"), dict) else None,
@@ -152,7 +152,7 @@ def _extract_jira_actor_account_id(payload: Dict[str, Any]) -> Optional[str]:
         if isinstance(actor, dict):
             account_id = actor.get("accountId")
             if isinstance(account_id, str) and account_id.strip():
-                return account_id.strip()[:128]
+                return actor
     return None
 
 
@@ -245,7 +245,9 @@ async def normalize_jira_webhook_payload(
 
     normalized_event_type, action = mapping
     resource_id, resource_name, resource_meta = _extract_jira_resource(webhook_event, payload)
-    actor_account_id = _extract_jira_actor_account_id(payload)
+    actor = _extract_jira_actor(payload)
+    actor_account_id = actor["accountId"].strip()[:128] if actor else None
+    actor_display_name = safe_jira_display_name(actor.get("displayName")) if actor else None
 
     resolved_user_id: Optional[str] = None
     identity_verified = False
@@ -288,6 +290,7 @@ async def normalize_jira_webhook_payload(
         "jira_event_type": webhook_event,
         "issue_event_type_name": str(payload.get("issue_event_type_name") or "")[:64] or None,
         "jira_actor_account_id": actor_account_id,
+        "jira_actor_display_name": actor_display_name,
         "webhook_identifier": str(webhook_identifier or "")[:64] or None,
         **resource_meta,
         "identity_verified": identity_verified,

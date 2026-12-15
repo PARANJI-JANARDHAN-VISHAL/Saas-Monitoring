@@ -23,6 +23,7 @@ from app.services.event_metadata_sanitizer import (
     sanitize_event_metadata,
 )
 from app.services.monitoring import log_event
+from app.services.provider_identity import safe_jira_display_name
 from app.services.providers import normalize_provider
 from app.services.token_validator import IdentityValidationStatus, verify_identity_proof
 
@@ -73,11 +74,21 @@ async def event_views(db, events: list[dict]) -> list[dict]:
             {"_id": 0, "user_id": 1, "display_name": 1}
         ).to_list(length=len(ids))
         names = {user["user_id"]: user.get("display_name") for user in users if user.get("user_id")}
-    return [
-        {**event, "user_display_name": names.get(uid),
-         "display_identity_status": "CURRENT_MAPPING" if mapped and uid in names else None}
-        for event, uid, mapped in resolved
-    ]
+    views = []
+    for event, uid, mapped in resolved:
+        meta = event.get("metadata") or {}
+        reported_name = None
+        if (not uid and event.get("source") == "provider_webhook"
+                and event.get("saas_app") == "jira"
+                and str(event.get("event_type", "")).startswith("jira.")
+                and meta.get("jira_actor_account_id")):
+            reported_name = safe_jira_display_name(meta.get("jira_actor_display_name"))
+        status = "CURRENT_MAPPING" if mapped and uid in names else None
+        if reported_name:
+            status = "PROVIDER_REPORTED"
+        views.append({**event, "user_display_name": names.get(uid) or reported_name,
+                      "display_identity_status": status})
+    return views
 
 
 class _DuplicateEventIdRedactionFilter(logging.Filter):
