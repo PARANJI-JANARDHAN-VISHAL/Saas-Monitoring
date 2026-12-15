@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from app.core.config import settings
-from app.privacy.ocr import OCRInputError, extract_document_text
+from app.privacy.ocr import OCRInputError, OCRUnavailableError, extract_document_text
 
 logger = logging.getLogger(__name__)
 
@@ -181,9 +181,11 @@ def extract_file_content(
         try:
             extraction = extract_document_text(payload, filename or f"file{ext}")
             return extraction.text, extraction.engine, extraction.page_count
-        except (OCRInputError, Exception) as exc:
-            logger.warning("OCR/PDF extraction failed for %s: %s", filename, exc)
-            return "", "ocr_failed", 0
+        except (OCRInputError, OCRUnavailableError) as exc:
+            raise ContentExtractionError(str(exc)) from exc
+        except Exception as exc:
+            logger.warning("OCR/PDF extraction failed (%s)", type(exc).__name__)
+            raise ContentExtractionError("The document could not be extracted safely.") from exc
 
     # Fallback: attempt plain text if mime type suggests readable text
     if mime_type and ("json" in mime_type or "xml" in mime_type or "yaml" in mime_type or "text" in mime_type):

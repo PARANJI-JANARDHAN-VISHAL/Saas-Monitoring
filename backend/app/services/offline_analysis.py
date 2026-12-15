@@ -23,7 +23,7 @@ import uuid
 from app.core.config import settings
 from app.database.mongodb import get_database
 from app.metadata.vector import build_metadata_vector_text, vector_service
-from app.privacy.extractors import extract_file_content
+from app.privacy.extractors import ContentExtractionError, extract_file_content
 from app.privacy.schemas import PrivacyAnalysisRequest
 from app.privacy.service import analyze_text
 from app.services.google_drive import drive_service
@@ -31,12 +31,30 @@ from app.services.onedrive import onedrive_service
 
 logger = logging.getLogger(__name__)
 _offline_run_lock = asyncio.Lock()
+_job_start_lock = asyncio.Lock()
+_job_tasks: set[asyncio.Task] = set()
+
+
+def _job_is_stale(job: Dict[str, Any], now: datetime) -> bool:
+    stamp = job.get("heartbeat_at") or job.get("started_at")
+    if not stamp:
+        return True
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return (now - stamp).total_seconds() > (120 if job.get("heartbeat_at") else 900)
 
 
 async def start_offline_analysis_job(
     user_id: str,
     file_ids: Optional[List[str]] = None,
     force_reanalyze: bool = False,
+) -> Dict[str, Any]:
+    async with _job_start_lock:
+        return await _start_offline_analysis_job(user_id, file_ids, force_reanalyze)
+
+
+async def _start_offline_analysis_job(
+    user_id: str, file_ids: Optional[List[str]], force_reanalyze: bool,
 ) -> Dict[str, Any]:
     """Start an idempotent persistent offline analysis background job in MongoDB."""
     db = get_database()
@@ -47,26 +65,24 @@ async def start_offline_analysis_job(
     # Idempotency check: reuse active job if one is already running
     active_job = await db.analysis_jobs.find_one({"status": "RUNNING"})
     if active_job:
-        started_at = active_job.get("started_at")
-        if started_at:
-            if started_at.tzinfo is None:
-                started_at = started_at.replace(tzinfo=timezone.utc)
-            # If started within the last 15 minutes, report the active running job
-            if (now - started_at).total_seconds() < 900:
-                return {
+        if not _job_is_stale(active_job, now):
+            return {
                     "job_id": active_job.get("job_id"),
                     "status": "RUNNING",
                     "message": "Offline content analysis is already running in background.",
                     "already_running": True,
                     "processed": active_job.get("processed", 0),
                     "total": active_job.get("total", 0),
-                }
+            }
+        await db.analysis_jobs.update_one({"job_id": active_job["job_id"], "status": "RUNNING"},
+            {"$set": {"status": "FAILED", "error": "Analysis was interrupted. Run analysis again to continue.", "completed_at": now}})
 
     job_id = f"job_{uuid.uuid4().hex[:12]}"
     job_doc = {
         "job_id": job_id,
         "status": "RUNNING",
         "started_at": now,
+        "heartbeat_at": now,
         "completed_at": None,
         "user_id": user_id,
         "force_reanalyze": force_reanalyze,
@@ -83,6 +99,16 @@ async def start_offline_analysis_job(
 
     # Launch background processing task
     async def run_job_safely() -> None:
+        async def heartbeat():
+            while True:
+                await asyncio.sleep(20)
+                try:
+                    await db.analysis_jobs.update_one({"job_id": job_id, "status": "RUNNING"},
+                        {"$set": {"heartbeat_at": datetime.now(timezone.utc)}})
+                except Exception:
+                    logger.warning("Could not update analysis job heartbeat")
+
+        heartbeat_task = asyncio.create_task(heartbeat())
         try:
             await run_offline_analysis(
                 user_id=user_id,
@@ -97,8 +123,16 @@ async def start_offline_analysis_job(
                 {"$set": {"status": "FAILED", "error": str(exc)[:250],
                           "completed_at": datetime.now(timezone.utc)}},
             )
+        finally:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
 
-    asyncio.create_task(run_job_safely())
+    task = asyncio.create_task(run_job_safely())
+    _job_tasks.add(task)
+    task.add_done_callback(_job_tasks.discard)
 
     return {
         "job_id": job_id,
@@ -114,6 +148,11 @@ async def get_analysis_job(job_id: str) -> Optional[Dict[str, Any]]:
     if db is None:
         return None
     doc = await db.analysis_jobs.find_one({"job_id": job_id}, {"_id": 0})
+    if doc and doc.get("status") == "RUNNING" and _job_is_stale(doc, datetime.now(timezone.utc)):
+        await db.analysis_jobs.update_one({"job_id": job_id, "status": "RUNNING"},
+            {"$set": {"status": "FAILED", "error": "Analysis was interrupted. Run analysis again to continue."}})
+        doc["status"] = "FAILED"
+        doc["error"] = "Analysis was interrupted. Run analysis again to continue."
     return doc
 
 
@@ -280,7 +319,11 @@ async def periodic_offline_scheduler(
                     }
                 )
                 if pending_count > 0:
-                    await run_offline_analysis(user_id="system-scheduler")
+                    pending = await db.files.find({"available": {"$ne": False},
+                        "analysis_status": {"$in": ["PENDING", None]}}, {"file_id": 1}).to_list(length=500)
+                    ids = [item["file_id"] for item in pending if item.get("file_id")]
+                    if ids:
+                        await start_offline_analysis_job(user_id="system-scheduler", file_ids=ids)
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -332,6 +375,19 @@ async def _run_offline_analysis_locked(
         modified_time = file_doc.get("modified_time")
         last_analyzed_at = file_doc.get("last_analyzed_at")
         status = file_doc.get("analysis_status")
+
+        # Archives are containers, and their members may already be synced
+        # separately. Do not download or label an unscanned archive as safe.
+        if Path(filename).suffix.lower() in {".zip", ".rar", ".7z", ".tar", ".gz"}:
+            await db.files.update_one({"file_id": file_id}, {"$set": {
+                "analysis_status": "UNSUPPORTED", "analysis_error": "Archive contents are not scanned. Extract and sync individual files.",
+                "last_analyzed_at": datetime.now(timezone.utc),
+                "sensitivity_score": None, "sensitivity_tier": None,
+            }})
+            skipped += 1
+            if job_id:
+                await db.analysis_jobs.update_one({"job_id": job_id}, {"$set": {"skipped": skipped}})
+            continue
 
         # 1. Incremental check: Skip unchanged files that are already COMPLETED
         if not force_reanalyze and status == "COMPLETED" and last_analyzed_at and modified_time:
@@ -436,9 +492,15 @@ async def _run_offline_analysis_locked(
             extracted_text, engine, page_count = await asyncio.to_thread(
                 extract_file_content, raw_payload, filename, extraction_mime
             )
+        except ContentExtractionError as exc:
+            extraction_error = str(exc)
+            extracted_text, engine, page_count = "", "extraction_error", 0
         except Exception as exc:
             logger.warning("Extraction error for %s (%s): %s", file_id, filename, exc)
+            extraction_error = "The document could not be extracted safely."
             extracted_text, engine, page_count = "", "extraction_error", 0
+        else:
+            extraction_error = None
         finally:
             del raw_payload  # Zero/delete raw payload immediately
 
@@ -461,9 +523,7 @@ async def _run_offline_analysis_locked(
                 finding_id = finding.finding_id
                 entities_summary = [e.model_dump() for e in finding.entities]
             else:
-                raise ValueError(
-                    "No text could be extracted. The file may be image-only, encrypted, empty, or unsupported."
-                )
+                raise ValueError(extraction_error or "No readable text was found in the document.")
 
             # 5. Collect permission/sharing topology & historical access frequency, persist derived metadata
             context_info = await _collect_file_context(db, file_doc)
@@ -624,6 +684,7 @@ async def get_offline_analysis_summary() -> Dict[str, Any]:
     completed = await db.files.count_documents({**base_filter, "analysis_status": "COMPLETED"})
     pending = await db.files.count_documents({**base_filter, "analysis_status": {"$in": ["PENDING", None]}})
     failed = await db.files.count_documents({**base_filter, "analysis_status": "FAILED"})
+    unsupported = await db.files.count_documents({**base_filter, "analysis_status": "UNSUPPORTED"})
     sensitive_count = await db.files.count_documents(
         {**base_filter, "sensitivity_tier": {"$in": ["SENSITIVE", "HIGH_RISK"]}}
     )
@@ -649,6 +710,8 @@ async def get_offline_analysis_summary() -> Dict[str, Any]:
     latest_job = None
     try:
         active_job = await db.analysis_jobs.find_one({"status": "RUNNING"}, {"_id": 0})
+        if active_job and _job_is_stale(active_job, datetime.now(timezone.utc)):
+            active_job = await get_analysis_job(active_job["job_id"])
         latest_job = active_job or await db.analysis_jobs.find_one({}, {"_id": 0}, sort=[("started_at", -1)])
         if not isinstance(latest_job, dict):
             latest_job = None
@@ -664,6 +727,7 @@ async def get_offline_analysis_summary() -> Dict[str, Any]:
         "completed": completed,
         "pending": pending,
         "failed": failed,
+        "unsupported": unsupported,
         "sensitive_count": sensitive_count,
         "high_risk_count": high_risk_count,
         "last_analysis_time": last_analysis_time,

@@ -584,7 +584,7 @@ export default function SensitiveFiles() {
                 <p className="mt-0.5 text-base font-bold text-slate-900 dark:text-slate-100">
                   {analysisSummary?.failed ?? files.filter((f) => f.analysis_status === 'FAILED').length}
                 </p>
-                <p className="text-[10px] text-slate-400">unreadable format</p>
+                <p className="text-[10px] text-slate-400">{analysisSummary?.unsupported ?? 0} unsupported</p>
               </div>
 
               <div className="rounded-lg bg-slate-50 dark:bg-slate-800/40 p-2.5 border border-slate-200/60 dark:border-slate-800">
@@ -693,6 +693,8 @@ export default function SensitiveFiles() {
                               </div>
                             ) : status === 'FAILED' ? (
                               <Badge tone="red">FAILED</Badge>
+                            ) : status === 'UNSUPPORTED' ? (
+                              <Badge tone="neutral">UNSUPPORTED</Badge>
                             ) : (
                               <Badge tone="neutral">PENDING</Badge>
                             )}

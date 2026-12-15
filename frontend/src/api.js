@@ -406,6 +406,7 @@ export const getConsentHistory = (params) => get('/system/consent-history', para
 /* --------------------------------------------------------------- demo mode */
 
 export const getDemoStatus = () => get('/demo/status');
+export const checkRoleProfiles = () => get('/demo/role-checks');
 export const generateDemoRun = () => post('/demo/generate?background=true', {});
 export const getDemoJob = (jobId) => get(`/demo/jobs/${encodeURIComponent(jobId)}`);
 export async function resetDemoRuns() {

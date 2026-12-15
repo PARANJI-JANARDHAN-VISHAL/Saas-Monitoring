@@ -8,6 +8,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.core.dependencies import get_current_admin_user
+from app.behavior.role_analytics import assess_role_activity
 from app.database.mongodb import get_database
 from app.models.user import UserModel
 from app.services.audit import record_audit
@@ -16,6 +17,22 @@ from app.services.demo import generate_demo_run, reset_demo_runs
 router = APIRouter()
 _job_lock = asyncio.Lock()
 logger = logging.getLogger(__name__)
+
+
+@router.get("/role-checks")
+async def check_role_profiles(current_user: UserModel = Depends(get_current_admin_user)):
+    """Exercise the deployed role evaluator with isolated, non-persisted examples."""
+    resources = {"DEVELOPER": "Engineering source code repository", "HR": "Employee onboarding benefits",
+                 "FINANCE": "Quarterly finance invoice ledger"}
+    cases = []
+    for role in resources:
+        for category, resource in resources.items():
+            result = assess_role_activity(role, {"user_id": "synthetic-role-check", "source": "provider_api",
+                "action": "DOWNLOAD", "resource_name": resource, "metadata": {"identity_verified": True}})
+            expected = role != category
+            cases.append({"role": role, "resource_category": category, "expected_mismatch": expected,
+                          "actual_mismatch": result["role_mismatch"], "passed": result["role_mismatch"] == expected})
+    return {"synthetic_only": True, "passed": sum(case["passed"] for case in cases), "total": len(cases), "cases": cases}
 
 
 @router.get("/status")

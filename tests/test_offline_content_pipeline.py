@@ -15,6 +15,7 @@ from app.metadata.vector import (
     build_metadata_vector_text,
 )
 from app.privacy.extractors import (
+    ContentExtractionError,
     extract_file_content,
 )
 from app.privacy.schemas import PrivacyFindingModel
@@ -176,6 +177,29 @@ class TestVectorMetadataService:
 
 
 class TestOfflineAnalysisPipeline:
+    def test_ocr_error_preserves_actionable_reason(self, monkeypatch):
+        from app.privacy.ocr import OCRInputError
+
+        def fail_ocr(*args):
+            raise OCRInputError("Password-protected PDFs are not supported.")
+
+        monkeypatch.setattr("app.privacy.extractors.extract_document_text", fail_ocr)
+        with pytest.raises(ContentExtractionError, match="Password-protected"):
+            extract_file_content(b"pdf", "locked.pdf")
+
+    @pytest.mark.asyncio
+    async def test_archives_are_reported_as_unscanned_without_download(self, db, monkeypatch):
+        await db.files.insert_one({"file_id": "archive", "name": "dataset.zip", "analysis_status": "FAILED", "available": True})
+        def unexpected_download(*args):
+            raise AssertionError("Archive must not be downloaded")
+
+        monkeypatch.setattr("app.services.offline_analysis.drive_service.download_file", unexpected_download)
+        result = await run_offline_analysis(user_id="admin", force_reanalyze=True)
+        stored = await db.files.find_one({"file_id": "archive"})
+        assert result["skipped"] == 1
+        assert stored["analysis_status"] == "UNSUPPORTED"
+        assert stored.get("sensitivity_score") is None
+
     @pytest.mark.asyncio
     async def test_run_offline_analysis_incremental_skipping(self, monkeypatch):
         now = datetime.now(timezone.utc)
@@ -265,7 +289,7 @@ class TestOfflineAnalysisPipeline:
     @pytest.mark.asyncio
     async def test_get_offline_analysis_summary(self, monkeypatch):
         mock_db = MagicMock()
-        mock_db.files.count_documents = AsyncMock(side_effect=[10, 8, 1, 1, 3, 1])
+        mock_db.files.count_documents = AsyncMock(side_effect=[10, 8, 1, 1, 0, 3, 1])
         last_doc = [{"last_analyzed_at": datetime.now(timezone.utc)}]
         mock_cursor = MagicMock()
         mock_cursor.sort = MagicMock(return_value=mock_cursor)

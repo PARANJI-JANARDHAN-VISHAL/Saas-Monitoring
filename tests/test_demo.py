@@ -7,6 +7,20 @@ from conftest import create_user, login
 
 
 @pytest.mark.asyncio
+async def test_role_checks_are_admin_only_and_cover_all_profiles(client, db):
+    await create_user("role-check-admin", role="ADMIN")
+    await create_user("role-check-user")
+    for name, expected in (("role-check-admin", 200), ("role-check-user", 403)):
+        headers = {"Authorization": f"Bearer {(await login(client, name))['access_token']}"}
+        response = await client.get("/api/demo/role-checks", headers=headers)
+        assert response.status_code == expected
+        if expected == 200:
+            result = response.json()
+            assert result["passed"] == result["total"] == 9
+            assert {case["role"] for case in result["cases"]} == {"DEVELOPER", "HR", "FINANCE"}
+
+
+@pytest.mark.asyncio
 async def test_background_demo_job_is_reused_and_reports_result(client, db, monkeypatch):
     import app.api.demo as demo_api
 

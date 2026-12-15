@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   disconnectOneDriveOAuth,
+  checkRoleProfiles,
   errorMessage,
   getAuditLogs,
   getConsentHistory,
@@ -306,6 +307,18 @@ export default function SystemHealth() {
       await Promise.all([loadDemo(), loadHealth({ silent: true })]);
     } catch (err) {
       setDemoError(errorMessage(err, 'Could not reset synthetic demo data.'));
+    } finally {
+      setDemoBusy(false);
+    }
+  };
+
+  const verifyRoleProfiles = async () => {
+    setDemoBusy(true);
+    setDemoError('');
+    try {
+      setDemoResult(await checkRoleProfiles());
+    } catch (err) {
+      setDemoError(errorMessage(err, 'Could not verify role profiles.'));
     } finally {
       setDemoBusy(false);
     }
@@ -909,6 +922,9 @@ export default function SystemHealth() {
                 <div className="space-y-3 text-sm text-slate-400">
                   <p>Generate normal endpoint activity for Finance, Developer and HR profiles, then a suspicious HR deletion of a finance export. The generated PII analysis, role mismatch, risk assessment, alert and critical incident are derived by the production services.</p>
                   <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={verifyRoleProfiles} className={btnSecondary} disabled={demoBusy}>
+                      Verify role profiles
+                    </button>
                     <button type="button" onClick={generateDemo} className={btnSecondary} disabled={demoBusy}>
                       <ShieldAlert size={14} /> {demoBusy ? 'Generating…' : 'Generate demo run'}
                     </button>
