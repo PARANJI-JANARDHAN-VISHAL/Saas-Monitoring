@@ -800,12 +800,12 @@ async def _google_current_actor_name(access_token: str) -> Optional[str]:
     try:
         async with httpx.AsyncClient(timeout=4.0) as client:
             response = await client.get(
-                f"{DRIVE_API}/about", params={"fields": "user(displayName,isAuthenticatedUser)"},
+                f"{DRIVE_API}/about", params={"fields": "user(displayName,me)"},
                 headers={"Authorization": f"Bearer {access_token}"},
             )
             response.raise_for_status()
             user = response.json().get("user") or {}
-        if user.get("isAuthenticatedUser") is True:
+        if user.get("me") is True:
             return safe_jira_display_name(user.get("displayName"))
     except (httpx.HTTPError, ValueError, AttributeError, TypeError):
         pass

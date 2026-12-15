@@ -63,13 +63,13 @@ async def test_google_only_accepts_requested_people():
 @pytest.mark.asyncio
 async def test_google_current_name_requires_authenticated_drive_user():
     response = MagicMock()
-    response.json.return_value = {'user': {'displayName': 'Alice Example', 'isAuthenticatedUser': True}}
+    response.json.return_value = {'user': {'displayName': 'Alice Example', 'me': True}}
     client = AsyncMock()
     client.get.return_value = response
     with patch('app.services.google_drive_collector.httpx.AsyncClient') as factory:
         factory.return_value.__aenter__.return_value = client
         assert await _google_current_actor_name('token') == 'Alice Example'
-        response.json.return_value['user']['isAuthenticatedUser'] = False
+        response.json.return_value['user']['me'] = False
         assert await _google_current_actor_name('token') is None
 
 
