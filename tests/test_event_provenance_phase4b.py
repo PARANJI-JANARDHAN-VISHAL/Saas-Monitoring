@@ -157,6 +157,9 @@ async def test_app_mediated_download_emits_download_action_with_app_mediated_ori
     assert ev["user_id"] == "admin-4b-dl"
     assert ev["metadata"]["event_origin"] == "app_mediated_action"
     assert ev["metadata"]["collection_method"] == "application_mediated_action"
+    assert ev["metadata"]["identity_verified"] is True
+    assert ev["metadata"]["identity_status"] == "VERIFIED"
+    assert ev["metadata"]["identity_reason"] == "authenticated_app_session"
 
     # Existing /api/events source filter remains compatible
     api_resp = await client.get("/api/events", params={"source": "sensitive_files"}, headers=headers)

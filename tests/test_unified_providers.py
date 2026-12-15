@@ -8,6 +8,7 @@ import pytest
 from app.models.event import ActionEnum, EventModel
 from app.proxy.event_mapper import EventMapper
 from app.services.monitoring import log_event
+from app.services.graph_delta_sync import resolve_graph_item_provider
 from app.services.providers import (
     get_provider_label,
     get_source_label,
@@ -50,6 +51,20 @@ def test_microsoft_provider_distinguishes_sharepoint_from_onedrive():
     assert resolve_microsoft_provider(host="onedrive.live.com", path="/download") == "onedrive"
     assert resolve_microsoft_provider(host="graph.microsoft.com", path="/v1.0/sites/s1/drive/items/1") == "sharepoint"
     assert resolve_microsoft_provider(host="graph.microsoft.com", path="/v1.0/me/drive/items/1") == "onedrive"
+
+
+@pytest.mark.parametrize(
+    ("record", "site_id", "drive_type", "expected"),
+    [
+        ({"site_id": "graph-site", "webUrl": "https://onedrive.live.com/file/1"}, None, "personal", "onedrive"),
+        ({"site_id": "graph-site", "webUrl": "https://contoso-my.sharepoint.com/personal/a/file"}, None, "personal", "onedrive"),
+        ({"site_id": "graph-site"}, None, "personal", "onedrive"),
+        ({"site_id": "site", "webUrl": "https://contoso.sharepoint.com/sites/Finance/file"}, "site", "personal", "sharepoint"),
+        ({"site_id": "site"}, None, "documentLibrary", "sharepoint"),
+    ],
+)
+def test_graph_item_provider_distinguishes_personal_site_metadata(record, site_id, drive_type, expected):
+    assert resolve_graph_item_provider(record, site_id=site_id, drive_type=drive_type) == expected
 
 
 def test_event_mapper_identifies_slack_and_jira_and_rejects_lookalikes():

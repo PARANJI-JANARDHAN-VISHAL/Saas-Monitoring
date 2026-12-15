@@ -72,6 +72,13 @@ ALLOWED_DELTA_ACTIONS = {
     ActionEnum.PERMISSION_CHANGE,
 }
 
+
+def resolve_graph_item_provider(record: Dict[str, Any], *, site_id: Optional[str], drive_type: Optional[str]) -> str:
+    """Classify personal drives using the drive type and URL, retaining explicit site targets."""
+    # Graph can return parentReference.siteId for personal OneDrive items.
+    item_site_id = None if drive_type == "personal" else record.get("site_id")
+    return resolve_microsoft_provider(site_id=site_id or item_site_id, web_url=record.get("webUrl"))
+
 _GENERIC_TENANTS = {"", "common", "consumers", "organizations"}
 DEFAULT_GRAPH_LEASE_TTL_SECONDS = DEFAULT_LEASE_TTL_SECONDS
 
@@ -909,9 +916,8 @@ async def sync_drive_delta(
                     identity_status = "VERIFIED"
                     identity_reason = "verified_graph_delta_actor"
 
-            resolved_provider = resolve_microsoft_provider(
-                site_id=rec.get("site_id") or site_id,
-                web_url=rec.get("webUrl"),
+            resolved_provider = resolve_graph_item_provider(
+                rec, site_id=site_id, drive_type=getattr(svc, "_drive_type", None),
             )
 
             ts = change.get("timestamp") or datetime.now(timezone.utc)

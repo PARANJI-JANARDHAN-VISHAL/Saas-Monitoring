@@ -602,7 +602,10 @@ async def download_cloud_file(
         timestamp=timestamp, metadata={"file_type": file.get("mime_type"), "outcome": "success",
                                        "endpoint": "/api/files/{file_id}/download", "source": source,
                                        "event_origin": "app_mediated_action",
-                                       "collection_method": "application_mediated_action"},
+                                       "collection_method": "application_mediated_action",
+                                       "identity_verified": True,
+                                       "identity_status": "VERIFIED",
+                                       "identity_reason": "authenticated_app_session"},
     )
     try:
         inserted = await log_event(event)
