@@ -58,6 +58,7 @@ async def test_subscription_creation_and_pending_sync(monkeypatch):
         await svc.maintain_subscription(SimpleNamespace(system_config=collection), service)
     assert graph.call_args.args[0:2] == ("POST", "/subscriptions")
     assert graph.call_args.args[3]["changeType"] == "updated"
+    assert collection.update_one.call_args_list[0].args[1]["$setOnInsert"]["key"] == svc.record_id(namespace)
     sync.assert_awaited_once()
 
 
@@ -68,5 +69,6 @@ async def test_memory_samples_are_bounded():
     await sample_memory(db)
     update = collection.update_one.call_args.args[1]
     assert update["$push"]["samples"]["$slice"] == -288
+    assert update["$set"]["key"]
     assert (await memory_health(db))["sample_count"] == 0
     assert "container_bytes" in memory_snapshot()

@@ -44,7 +44,7 @@ async def sample_memory(db):
     await db.system_config.update_one(
         {"_id": KEY},
         {"$push": {"samples": {"$each": [sample], "$slice": -288}},
-         "$set": {"latest": sample}},
+         "$set": {"key": KEY, "latest": sample}},
         upsert=True,
     )
 

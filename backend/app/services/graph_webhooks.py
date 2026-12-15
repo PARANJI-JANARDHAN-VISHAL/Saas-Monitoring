@@ -83,7 +83,7 @@ async def maintain_subscription(db, service=onedrive_service):
     owner = str(uuid4())
     await db.system_config.update_one(
         {"_id": ident},
-        {"$setOnInsert": {"record_type": RECORD_TYPE, "account_namespace": namespace,
+        {"$setOnInsert": {"key": ident, "record_type": RECORD_TYPE, "account_namespace": namespace,
                           "pending_version": 0, "handled_version": 0}},
         upsert=True,
     )
