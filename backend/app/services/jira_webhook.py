@@ -30,6 +30,7 @@ from app.core.config import settings
 from app.models.cloud_activity import CollectionMethod, EventOrigin
 from app.models.event import ActionEnum, EventModel
 from app.services.event_metadata_sanitizer import sanitize_event_field
+from app.services.provider_identity import account_namespace, jira_site_identity, resolve_provider_identity
 
 logger = logging.getLogger(__name__)
 
@@ -250,12 +251,22 @@ async def normalize_jira_webhook_payload(
     identity_verified = False
     identity_status = "UNVERIFIED"
     identity_reason = "missing_jira_actor"
+    site = jira_site_identity(getattr(settings, "JIRA_BASE_URL", ""))
+    namespace = account_namespace("jira", site) if site else None
 
     # Strict identity rule: only bind internal user_id when an explicit verified
     # jira_account_id mapping exists in db.users. Never infer from displayName or emailAddress.
     if actor_account_id:
         identity_reason = "unmapped_jira_actor"
-        if db is not None:
+        if db is not None and namespace:
+            resolved_user_id = await resolve_provider_identity(
+                db, provider="jira", account_namespace_value=namespace, provider_actor_id=actor_account_id
+            )
+            if resolved_user_id:
+                identity_verified = True
+                identity_status = "VERIFIED"
+                identity_reason = "explicit_provider_mapping"
+        if db is not None and not resolved_user_id:
             user_doc = await db.users.find_one({"jira_account_id": actor_account_id})
             if user_doc and user_doc.get("user_id"):
                 resolved_user_id = str(user_doc["user_id"])
@@ -272,6 +283,8 @@ async def normalize_jira_webhook_payload(
     )
 
     metadata: Dict[str, Any] = {
+        "actor_id": actor_account_id if namespace else None,
+        "account_namespace": namespace,
         "jira_event_type": webhook_event,
         "issue_event_type_name": str(payload.get("issue_event_type_name") or "")[:64] or None,
         "jira_actor_account_id": actor_account_id,

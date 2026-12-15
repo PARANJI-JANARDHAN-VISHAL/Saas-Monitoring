@@ -23,6 +23,7 @@ from app.core.config import settings
 from app.models.cloud_activity import CollectionMethod, EventOrigin
 from app.models.event import ActionEnum, EventModel
 from app.services.event_metadata_sanitizer import sanitize_event_field
+from app.services.provider_identity import account_namespace, resolve_provider_identity
 
 logger = logging.getLogger(__name__)
 
@@ -217,12 +218,22 @@ async def normalize_slack_event_callback(
     identity_verified = False
     identity_status = "UNVERIFIED"
     identity_reason = "missing_slack_actor"
+    team_id = payload.get("team_id")
+    namespace = account_namespace("slack", team_id) if isinstance(team_id, str) and team_id.strip() and len(team_id) <= 128 and not any(ord(c) < 32 for c in team_id) else None
 
     # Strict identity rule: only bind internal user_id when an explicit verified
     # slack_user_id mapping exists in db.users. Never infer from display name or email.
     if slack_actor_id:
         identity_reason = "unmapped_slack_actor"
-        if db is not None:
+        if db is not None and namespace:
+            resolved_user_id = await resolve_provider_identity(
+                db, provider="slack", account_namespace_value=namespace, provider_actor_id=slack_actor_id
+            )
+            if resolved_user_id:
+                identity_verified = True
+                identity_status = "VERIFIED"
+                identity_reason = "explicit_provider_mapping"
+        if db is not None and not resolved_user_id:
             user_doc = await db.users.find_one({"slack_user_id": slack_actor_id})
             if user_doc and user_doc.get("user_id"):
                 resolved_user_id = str(user_doc["user_id"])
@@ -235,6 +246,8 @@ async def normalize_slack_event_callback(
 
     # Metadata-only allowlist: never store message text, blocks, tokens, or raw payloads.
     metadata: Dict[str, Any] = {
+        "actor_id": slack_actor_id if namespace else None,
+        "account_namespace": namespace,
         "team_id": str(payload.get("team_id") or "")[:64] or None,
         "api_app_id": str(payload.get("api_app_id") or "")[:64] or None,
         "slack_event_id": str(payload.get("event_id") or "")[:64] or None,

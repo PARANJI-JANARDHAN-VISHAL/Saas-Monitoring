@@ -30,6 +30,56 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+class EventView(EventModel):
+    """Read-only presentation field resolved from the application directory."""
+
+    user_display_name: Optional[str] = None
+    display_identity_status: Optional[str] = None
+
+
+async def event_views(db, events: list[dict]) -> list[dict]:
+    """Resolve current display mappings without rewriting stored identity evidence."""
+    actor_keys = {}
+    for event in events:
+        meta = event.get("metadata") or {}
+        if not event.get("user_id") and event.get("source") in {"provider_api", "provider_webhook"}:
+            key = (event.get("saas_app"), meta.get("account_namespace"), meta.get("actor_id"))
+            if all(isinstance(part, str) and part for part in key):
+                actor_keys[key] = None
+    if actor_keys:
+        clauses = [
+            {"provider": p, "account_namespace": n, "provider_actor_id": a}
+            for p, n, a in actor_keys
+        ]
+        mappings = await db.provider_identities.find(
+            {"active": True, "$or": clauses},
+            {"_id": 0, "provider": 1, "account_namespace": 1, "provider_actor_id": 1, "user_id": 1},
+        ).to_list(length=len(clauses))
+        for mapping in mappings:
+            key = (mapping.get("provider"), mapping.get("account_namespace"), mapping.get("provider_actor_id"))
+            if key in actor_keys:
+                actor_keys[key] = mapping.get("user_id")
+    resolved = []
+    for event in events:
+        meta = event.get("metadata") or {}
+        key = (event.get("saas_app"), meta.get("account_namespace"), meta.get("actor_id"))
+        mapped = actor_keys.get(key) if all(isinstance(part, str) for part in key) and event.get("source") in {"provider_api", "provider_webhook"} else None
+        resolved.append((event, event.get("user_id") or mapped, bool(mapped and not event.get("user_id"))))
+    ids = {uid for _, uid, _ in resolved if isinstance(uid, str)}
+    names = {}
+    if ids:
+        users = await db.users.find(
+            {"user_id": {"$in": list(ids)}, "is_active": {"$ne": False}},
+            {"_id": 0, "user_id": 1, "display_name": 1}
+        ).to_list(length=len(ids))
+        names = {user["user_id"]: user.get("display_name") for user in users if user.get("user_id")}
+    return [
+        {**event, "user_display_name": names.get(uid),
+         "display_identity_status": "CURRENT_MAPPING" if mapped and uid in names else None}
+        for event, uid, mapped in resolved
+    ]
+
+
 class _DuplicateEventIdRedactionFilter(logging.Filter):
     """Keep duplicate diagnostics useful without writing caller IDs to logs."""
 
@@ -303,7 +353,7 @@ async def create_event(
         raise HTTPException(status_code=500, detail="Event ingestion failed")
 
 
-@router.get("/events", response_model=List[EventModel])
+@router.get("/events", response_model=List[EventView])
 async def get_events(
     response: Response,
     limit: int = Query(50, ge=1, le=200),
@@ -367,7 +417,7 @@ async def get_events(
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     response.headers["Pragma"] = "no-cache"
     cursor = db.events.find(query).sort("timestamp", -1).skip(skip).limit(limit)
-    return await cursor.to_list(length=limit)
+    return await event_views(db, await cursor.to_list(length=limit))
 
 
 @router.get("/events/{event_id}", response_model=EventModel)

@@ -329,7 +329,10 @@ export default function LiveActivity() {
                     <td className="font-mono text-[11px] text-slate-300">{event.event_type}</td>
                     <td><Badge tone="neutral">{event.action}</Badge></td>
                     <td><Badge tone={sourceTone(event.source)}>{formatSourceLabel(event.source)}</Badge></td>
-                    <td className="text-slate-600 dark:text-slate-300">{event.user_id || <span className="font-medium text-amber-700 dark:text-amber-400">unverified</span>}</td>
+                    <td className="text-slate-600 dark:text-slate-300">
+                      {event.user_display_name || event.user_id || <span className="font-medium text-amber-700 dark:text-amber-400">unverified</span>}
+                      {event.display_identity_status === 'CURRENT_MAPPING' && <span className="ml-1 text-xs text-slate-500" title="Mapped after capture">· mapped</span>}
+                    </td>
                     <td><Badge tone={providerTone(event.saas_app)}>{formatProviderLabel(event.saas_app)}</Badge></td>
                     <td className="max-w-[16rem] truncate text-slate-400" title={event.resource_name || event.resource_id || ''}>{event.resource_name || event.resource_id || '—'}</td>
                     <td className="max-w-[10rem] truncate text-[11px] text-slate-500" title={event.device_id || ''}>{event.device_info?.hostname || event.device_id || '—'}</td>
@@ -357,7 +360,7 @@ export default function LiveActivity() {
               <KeyValue label="Action">{context.event?.action}</KeyValue>
               <KeyValue label="Source">{formatSourceLabel(context.event?.source)}</KeyValue>
               <KeyValue label="Timestamp">{formatDateTime(context.event?.timestamp)}</KeyValue>
-              <KeyValue label="User">{context.event?.user_id || <span className="font-medium text-amber-700 dark:text-amber-300">{unverifiedLabel(context.event)}</span>}</KeyValue>
+              <KeyValue label="User">{selected?.user_display_name || context.event?.user_id || <span className="font-medium text-amber-700 dark:text-amber-300">{unverifiedLabel(context.event)}</span>}</KeyValue>
               <KeyValue label="Device">{context.event?.device_info?.hostname || context.event?.device_id || '—'}</KeyValue>
               <KeyValue label="Provider">{formatProviderLabel(context.event?.saas_app)}</KeyValue>
               <KeyValue label="Resource">{context.event?.resource_name || context.event?.resource_id || '—'}</KeyValue>

@@ -22,7 +22,7 @@ async def list_actor_observations(current=Depends(get_current_admin_user)):
     if db is None:
         raise HTTPException(503, "Database not connected")
     cursor = db.events.find(
-        {"source": "provider_api", "metadata.actor_id": {"$type": "string"},
+        {"source": {"$in": ["provider_api", "provider_webhook"]}, "metadata.actor_id": {"$type": "string"},
          "metadata.account_namespace": {"$regex": "^sha256:[a-f0-9]{64}$"}},
         {"_id": 0, "saas_app": 1, "metadata.actor_id": 1, "metadata.account_namespace": 1, "timestamp": 1},
     ).sort("timestamp", -1).limit(200)
@@ -31,7 +31,7 @@ async def list_actor_observations(current=Depends(get_current_admin_user)):
     for event in await cursor.to_list(length=200):
         meta = event.get("metadata") or {}
         key = (event.get("saas_app"), meta.get("account_namespace"), meta.get("actor_id"))
-        if key in seen or key[0] not in {"google_drive", "onedrive", "sharepoint"}:
+        if key in seen or key[0] not in {"google_drive", "onedrive", "sharepoint", "slack", "jira"}:
             continue
         seen.add(key)
         observations.append({"provider": key[0], "account_namespace": key[1],

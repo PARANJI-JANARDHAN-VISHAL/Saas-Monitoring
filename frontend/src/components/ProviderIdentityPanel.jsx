@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { attestProviderIdentity, errorMessage, getProviderIdentities, getProviderIdentityObservations, getGraphNotificationStatus, revokeProviderIdentity } from '../api';
+import { attestProviderIdentity, errorMessage, getProviderIdentities, getProviderIdentityObservations, getGraphNotificationStatus, getUsers, revokeProviderIdentity } from '../api';
 import { btnSecondary, InlineNotice, inputClass, Panel } from './ui';
 
 const initial = { provider: 'google_drive', account_namespace: '', provider_actor_id: '', user_id: '' };
@@ -11,16 +11,19 @@ export default function ProviderIdentityPanel() {
   const [mappings, setMappings] = useState([]);
   const [observations, setObservations] = useState([]);
   const [graphStatus, setGraphStatus] = useState(null);
+  const [users, setUsers] = useState([]);
   const [notice, setNotice] = useState(null);
   const [busy, setBusy] = useState(false);
   const load = async () => {
     try {
-      const [mappingResult, observed, graph] = await Promise.all([
-        getProviderIdentities(), getProviderIdentityObservations(), getGraphNotificationStatus()
+      const [mappingResult, observed, graph, directory] = await Promise.all([
+        getProviderIdentities(), getProviderIdentityObservations(), getGraphNotificationStatus(),
+        getUsers({ include_pending: true, limit: 200 })
       ]);
       setMappings(mappingResult.mappings || []);
       setObservations(observed.observations || []);
       setGraphStatus(graph);
+      setUsers(Array.isArray(directory) ? directory : []);
     }
     catch (err) { setNotice({ tone: 'danger', text: errorMessage(err, 'Identity mappings unavailable.') }); }
   };
@@ -57,8 +60,15 @@ export default function ProviderIdentityPanel() {
         <select className={inputClass} aria-label="Mapping provider" value={form.provider} onChange={e => setForm({ ...form, provider: e.target.value })}>
           {['google_drive', 'onedrive', 'sharepoint', 'slack', 'jira'].map(p => <option key={p}>{p}</option>)}
         </select>
-        {[['account_namespace', 'Account namespace (sha256:…)'], ['provider_actor_id', 'Provider actor ID'], ['user_id', 'Application user ID']].map(([key, label]) =>
+        {[['account_namespace', 'Account namespace (sha256:…)'], ['provider_actor_id', 'Provider actor ID']].map(([key, label]) =>
           <input key={key} className={inputClass} aria-label={label} placeholder={label} required value={form[key]} onChange={e => setForm({ ...form, [key]: e.target.value.trim() })} />)}
+        <select className={inputClass} aria-label="Application user" required value={form.user_id}
+          onChange={e => { setForm({ ...form, user_id: e.target.value }); setAttested(false); }}>
+          <option value="">Select a monitoring user</option>
+          {users.filter(u => u.is_active !== false).map(u => <option key={u.user_id} value={u.user_id}>
+            {u.display_name || u.user_id} ({u.user_id})
+          </option>)}
+        </select>
         <input className={inputClass} type="password" aria-label="Mapping MFA code" placeholder="MFA code if required" value={mfa} onChange={e => setMfa(e.target.value)} autoComplete="one-time-code" />
         <label className="flex items-center gap-2"><input type="checkbox" checked={attested} onChange={e => setAttested(e.target.checked)} /> I have verified this identity mapping.</label>
         <button type="submit" className={btnSecondary} disabled={busy || !attested}>Save mapping</button>

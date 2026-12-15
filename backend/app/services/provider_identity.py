@@ -5,8 +5,20 @@ from __future__ import annotations
 import hashlib
 import re
 from typing import Optional
+from urllib.parse import urlsplit
 
 from app.services.providers import normalize_provider
+
+
+def jira_site_identity(base_url: str) -> Optional[str]:
+    """Use the configured HTTPS Jira site as the webhook identity boundary."""
+    try:
+        parsed = urlsplit(base_url or "")
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            return None
+        return f"https://{parsed.netloc.lower()}"
+    except ValueError:
+        return None
 
 
 def account_namespace(provider: str, stable_account_id: str) -> str:
