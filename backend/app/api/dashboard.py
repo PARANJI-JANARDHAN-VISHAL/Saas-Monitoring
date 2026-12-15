@@ -150,9 +150,9 @@ async def _dashboard_overview(current_user: UserModel, personal: bool = False):
     for level in ("LOW", "MEDIUM", "HIGH", "CRITICAL"):
         risk_by_category.setdefault(level, 0)
 
-    # Build continuous 24-hour timeline ending at the current hour (UTC)
+    # A rolling 24-hour interval can overlap 25 UTC calendar hours.
     current_hour = now.replace(minute=0, second=0, microsecond=0)
-    bucket_datetimes = [current_hour - timedelta(hours=23 - i) for i in range(24)]
+    bucket_datetimes = [current_hour - timedelta(hours=24 - i) for i in range(25)]
     counts_by_hour = {row["_id"]: row["count"] for row in hourly_rows}
     by_hour = [
         {

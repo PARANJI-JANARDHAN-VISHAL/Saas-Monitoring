@@ -6,7 +6,7 @@ by halting the request in the mitmproxy request lifecycle and responding with
 a safe HTTP 403 Forbidden payload.
 
 Adheres strictly to the IEEE Access 2026 base research paper:
-- Enforces fail-open for general traffic during backend outages to maintain SaaS availability.
+- Fails open for general traffic during backend outages and fails closed for sensitive/destructive actions.
 - Enforces local fail-closed security invariants for destructive actions with invalid/expired tokens.
 - Uses only information genuinely available prior to upstream execution.
 - Redacts credentials completely; never leaks authorization headers or secrets.
@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from enum import Enum
 import html
 import logging
+import uuid
 from typing import Any, Dict, Optional, Set
 from urllib.parse import urlsplit
 
@@ -27,7 +28,9 @@ from app.models.event import ActionEnum
 from app.services.token_validator import (
     IdentityValidationResult,
     IdentityValidationStatus,
+    generate_identity_proof,
 )
+from app.services.providers import normalize_provider
 
 logger = logging.getLogger(__name__)
 
@@ -333,9 +336,14 @@ class InlineEnforcementEngine:
         backend_client: Optional[httpx.AsyncClient] = None,
         backend_url: Optional[str] = None,
         timeout: float = 1.5,
+        evaluation_id: Optional[str] = None,
     ) -> EnforcementEvaluationResult:
         """Evaluate request enforcement combining local rules and backend policies."""
-        user_id = validation_result.user_id
+        user_id = (
+            validation_result.user_id
+            if validation_result.status == IdentityValidationStatus.VERIFIED
+            else None
+        )
 
         # Step 1: Check strict local invariants first
         local_result = cls.evaluate_local_rules(
@@ -351,12 +359,34 @@ class InlineEnforcementEngine:
         # Step 2: Query backend evaluation service if available
         if backend_client and backend_url:
             eval_url = f"{backend_url.rstrip('/')}{settings.API_V1_STR}/enforcement/evaluate-request"
+            evaluation_id = evaluation_id or str(uuid.uuid4())
+            issued_at = int(datetime.now(timezone.utc).timestamp())
+            provider = normalize_provider(saas_app)
+            tenant_id = (validation_result.claims_summary or {}).get("tenant_id")
+            request_context = {
+                "action": action,
+                "resource_id": resource_id or "",
+                "tenant_id": tenant_id or "",
+                "issued_at": issued_at,
+            }
+            identity_proof = generate_identity_proof(
+                status=validation_result.status.value,
+                user_id=validation_result.user_id,
+                session_id=validation_result.session_id,
+                provider=provider,
+                event_id=evaluation_id,
+                request_context=request_context,
+            )
             payload = {
+                "evaluation_id": evaluation_id,
+                "issued_at": issued_at,
+                "identity_proof": identity_proof,
                 "user_id": user_id,
                 "session_id": validation_result.session_id,
-                "saas_app": saas_app,
+                "saas_app": provider,
                 "action": action,
                 "resource_id": resource_id,
+                "tenant_id": tenant_id,
                 "identity_status": validation_result.status.value,
                 "method": method,
                 "path": path,
@@ -366,7 +396,7 @@ class InlineEnforcementEngine:
                 resp = await backend_client.post(eval_url, json=payload, timeout=timeout)
                 if resp.status_code == 200:
                     data = resp.json()
-                    decision_str = str(data.get("decision", "ALLOW")).upper()
+                    decision_str = str(data.get("decision", "")).upper()
                     if decision_str == EnforcementDecision.BLOCK.value:
                         reason = data.get("reason", EnforcementReason.BACKEND_BLOCKED.value)
                         policy_id = data.get("policy_id", "POL-BACKEND-BLOCK")
@@ -386,62 +416,71 @@ class InlineEnforcementEngine:
                             ),
                             details=data,
                         )
+                    if decision_str == EnforcementDecision.ALLOW.value:
+                        return EnforcementEvaluationResult(
+                            decision=EnforcementDecision.ALLOW,
+                            status_code=200,
+                            reason=str(data.get("reason") or EnforcementReason.ALLOWED_BENIGN.value),
+                            policy_id=str(data.get("policy_id") or "POL-INLINE-DEFAULT-ALLOW"),
+                            details=data,
+                        )
+                    return cls.backend_failure_result(action, "backend_malformed_response", {"http_status": 200})
                 elif resp.status_code >= 400:
-                    # Backend returned an error response: fail-open for general availability
+                    failure_reason = (
+                        "backend_authentication_failed"
+                        if resp.status_code in (401, 403)
+                        else "backend_service_unconfigured_or_unavailable"
+                        if resp.status_code == 503
+                        else "backend_http_error"
+                    )
                     logger.warning(
-                        "Backend returned HTTP %s during enforcement eval, failing open gracefully",
+                        "Backend returned HTTP %s during enforcement eval",
                         resp.status_code,
                     )
-                    return EnforcementEvaluationResult(
-                        decision=EnforcementDecision.ALLOW,
-                        status_code=200,
-                        reason=EnforcementReason.BACKEND_MALFORMED_FAIL_OPEN.value,
-                        policy_id="POL-INLINE-FAIL-OPEN",
-                        details={"fail_open": True, "http_status": resp.status_code},
-                    )
+                    return cls.backend_failure_result(action, failure_reason, {"http_status": resp.status_code})
+                return cls.backend_failure_result(action, "backend_malformed_response", {"http_status": resp.status_code})
             except httpx.TimeoutException:
-                # Backend timed out: fail-open for general traffic per IEEE paper
                 logger.warning(
-                    "Backend enforcement evaluation timed out after %.2fs, failing open gracefully",
+                    "Backend enforcement evaluation timed out after %.2fs",
                     timeout,
                 )
-                return EnforcementEvaluationResult(
-                    decision=EnforcementDecision.ALLOW,
-                    status_code=200,
-                    reason=EnforcementReason.BACKEND_TIMEOUT_FAIL_OPEN.value,
-                    policy_id="POL-INLINE-FAIL-OPEN",
-                    details={"fail_open": True, "error": "timeout"},
-                )
+                return cls.backend_failure_result(action, "backend_timeout", {"error": "timeout"})
             except (httpx.ConnectError, httpx.NetworkError) as exc:
-                # Backend unavailable: fail-open for general traffic per IEEE paper
                 logger.warning(
-                    "Backend unavailable during enforcement eval (%s), failing open gracefully",
+                    "Backend unavailable during enforcement eval (%s)",
                     type(exc).__name__,
                 )
-                return EnforcementEvaluationResult(
-                    decision=EnforcementDecision.ALLOW,
-                    status_code=200,
-                    reason=EnforcementReason.BACKEND_UNAVAILABLE_FAIL_OPEN.value,
-                    policy_id="POL-INLINE-FAIL-OPEN",
-                    details={"fail_open": True, "error": type(exc).__name__},
-                )
+                return cls.backend_failure_result(action, "backend_unavailable", {"error": type(exc).__name__})
             except Exception as exc:
-                logger.warning(
-                    "Unexpected error during backend enforcement evaluation: %s, failing open gracefully",
-                    exc,
-                )
-                return EnforcementEvaluationResult(
-                    decision=EnforcementDecision.ALLOW,
-                    status_code=200,
-                    reason=EnforcementReason.BACKEND_MALFORMED_FAIL_OPEN.value,
-                    policy_id="POL-INLINE-FAIL-OPEN",
-                    details={"fail_open": True, "error": str(exc)},
-                )
+                logger.warning("Unexpected backend enforcement response (%s)", type(exc).__name__)
+                return cls.backend_failure_result(action, "backend_malformed_response", {"error": type(exc).__name__})
 
-        # Step 3: Default benign allow
+        return cls.backend_failure_result(action, "backend_not_configured", {})
+
+    @classmethod
+    def backend_failure_result(cls, action: str, reason: str, details: dict) -> EnforcementEvaluationResult:
+        """Fail closed for sensitive/destructive actions and explicitly fail open otherwise."""
+        protected = {"DOWNLOAD", "DELETE", "PERMISSION_CHANGE"}
+        if str(action).upper() in protected:
+            policy_id = "POL-INLINE-BACKEND-UNAVAILABLE-BLOCK"
+            safe_body = cls.make_safe_response_body(
+                reason=f"{reason}_fail_closed",
+                saas_app="unknown_saas",
+                action=str(action),
+                policy_id=policy_id,
+            )
+            return EnforcementEvaluationResult(
+                decision=EnforcementDecision.BLOCK,
+                status_code=403,
+                reason=f"{reason}_fail_closed",
+                policy_id=policy_id,
+                safe_response_body=safe_body,
+                details={**details, "fail_closed": True},
+            )
         return EnforcementEvaluationResult(
             decision=EnforcementDecision.ALLOW,
             status_code=200,
-            reason=EnforcementReason.ALLOWED_BENIGN.value,
-            policy_id="POL-INLINE-DEFAULT-ALLOW",
+            reason=f"{reason}_fail_open",
+            policy_id="POL-INLINE-FAIL-OPEN",
+            details={**details, "fail_open": True},
         )

@@ -6,6 +6,20 @@ from conftest import create_user, login
 
 
 @pytest.mark.asyncio
+async def test_demo_never_dispatches_external_notifications(db, monkeypatch):
+    from app.services.demo import generate_demo_run
+    from app.services import slack, jira
+
+    def unexpected_dispatch(*args, **kwargs):
+        pytest.fail("Synthetic demo must not dispatch external notifications")
+
+    monkeypatch.setattr(slack, "send_slack_notification", unexpected_dispatch)
+    monkeypatch.setattr(jira, "create_jira_issue", unexpected_dispatch)
+    result = await generate_demo_run(db)
+    assert result["alerts_created"] >= 1
+
+
+@pytest.mark.asyncio
 async def test_admin_demo_generation_and_safe_reset(client, db):
     await create_user("demo-admin", role="ADMIN")
     headers = {"Authorization": f"Bearer {(await login(client, 'demo-admin'))['access_token']}"}

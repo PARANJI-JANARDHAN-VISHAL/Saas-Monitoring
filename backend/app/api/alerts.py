@@ -86,7 +86,9 @@ async def get_alert(alert_id: str, current_user: UserModel = Depends(get_current
     alert = await db.alerts.find_one({"_id": _object_id(alert_id)})
     if not alert:
         raise HTTPException(status_code=404, detail="Alert not found")
-    ensure_self_or_admin(current_user, alert.get("user_id"))
+    # Visitors can read the same alerts returned by the organization-wide list.
+    if current_user.role != "VISITOR":
+        ensure_self_or_admin(current_user, alert.get("user_id"))
     return _to_response(alert)
 
 

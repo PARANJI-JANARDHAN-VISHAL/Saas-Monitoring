@@ -174,7 +174,7 @@ export default function Ueba() {
       <PageHeader
         eyebrow="Identity & behaviour"
         title="User and entity behaviour analytics"
-        subtitle="EWMA activity baselines and transparent business-role checks on attributed endpoint events. Findings are derived from live authorised activity; account and enrollment administration lives under Users."
+        subtitle="EWMA activity baselines and business-role checks on trusted, attributed events. Account and enrollment administration lives under Users."
         actions={
           <button type="button" onClick={() => load({ silent: true })} className={btnSecondary} disabled={refreshing}>
             <RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} />

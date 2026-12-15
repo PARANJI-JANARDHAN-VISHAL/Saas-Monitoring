@@ -57,9 +57,13 @@ def test_listing_is_folder_scoped_and_paginates():
     assert [f["id"] for f in service.list_files()] == ["f1", "f2"]
     call = client.files().list.call_args.kwargs
     assert "'approved-folder' in parents" in call["q"]
-    assert "supportsAllDrives" not in call
-    assert "includeItemsFromAllDrives" not in call
-    client.files().get.assert_called_once_with(fileId="approved-folder", fields="id,name,mimeType,driveId")
+    assert call["supportsAllDrives"] is True
+    assert call["includeItemsFromAllDrives"] is True
+    client.files().get.assert_called_once_with(
+        fileId="approved-folder",
+        fields="id,name,mimeType,driveId",
+        supportsAllDrives=True,
+    )
 
 
 def test_listing_reports_folder_probe_404():
@@ -72,13 +76,30 @@ def test_listing_reports_folder_probe_404():
     )
     service = GoogleDriveService("key", "inaccessible-folder")
     service.service = client
-    with pytest.raises(RuntimeError, match=r"cannot access configured folder \(HTTP 404\)"):
+    with pytest.raises(RuntimeError, match=r"cannot access configured folder \(HTTP 404,"):
         service.list_files()
     client.files().list.assert_not_called()
 
 
+def test_safe_http_error_details_include_google_reason_and_message():
+    from googleapiclient.errors import HttpError
+    from httplib2 import Response
+
+    error = HttpError(
+        Response({"status": "403"}),
+        b'{"error":{"code":403,"message":"API disabled","status":"PERMISSION_DENIED",'
+        b'"errors":[{"reason":"SERVICE_DISABLED"}]}}',
+    )
+    assert GoogleDriveService.safe_http_error_details(error) == {
+        "status": 403,
+        "reason": "SERVICE_DISABLED",
+        "message": "API disabled",
+    }
+
+
 def test_download_uses_get_media_and_rejects_path_traversal(monkeypatch):
     client = MagicMock()
+    client.files().get.return_value.execute.return_value = {"mimeType": "text/plain"}
     request = MagicMock()
     request.headers = {"content-type": "text/plain"}
     client.files().get_media.return_value = request
@@ -100,6 +121,35 @@ def test_download_uses_get_media_and_rejects_path_traversal(monkeypatch):
         service.download_file("../secret")
 
 
+def test_download_exports_native_google_workspace_files(monkeypatch):
+    client = MagicMock()
+    client.files().get.return_value.execute.return_value = {
+        "mimeType": "application/vnd.google-apps.spreadsheet"
+    }
+    request = MagicMock()
+    request.headers = {}
+    client.files().export_media.return_value = request
+
+    class Downloader:
+        def __init__(self, output, _request):
+            self.output = output
+        def next_chunk(self):
+            self.output.write(b"xlsx bytes")
+            return None, True
+
+    monkeypatch.setattr(google_drive, "MediaIoBaseDownload", Downloader)
+    service = GoogleDriveService("key", "folder")
+    service.service = client
+    stream, mime = service.download_file("sheet-id")
+    assert stream.read() == b"xlsx bytes"
+    assert mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    client.files().export_media.assert_called_once_with(
+        fileId="sheet-id",
+        mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    client.files().get_media.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_roles_shared_file_access_and_download_events(client, db, monkeypatch):
     from app.api import files as file_api
@@ -114,10 +164,10 @@ async def test_roles_shared_file_access_and_download_events(client, db, monkeypa
         calls.append(event)
         await db.events.insert_one(event.model_dump())
         return True
-    async def analyze(*args, **kwargs):
+    async def analyze(db_arg, event):
         calls.append("ewma")
     monkeypatch.setattr(file_api, "log_event", event_log)
-    monkeypatch.setattr("app.behavior.service.analyze_behavior", analyze)
+    monkeypatch.setattr("app.services.risk_pipeline.evaluate_persisted_endpoint_event", analyze)
     monkeypatch.setattr(file_api.drive_service, "download_file", lambda _id: (io.BytesIO(b"file"), "application/pdf"))
 
     for role, uid in [("ADMIN", "drive-admin"), ("USER", "drive-user"), ("VISITOR", "drive-visitor")]:

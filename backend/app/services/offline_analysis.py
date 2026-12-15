@@ -82,14 +82,23 @@ async def start_offline_analysis_job(
     await db.analysis_jobs.insert_one(job_doc)
 
     # Launch background processing task
-    asyncio.create_task(
-        run_offline_analysis(
-            user_id=user_id,
-            file_ids=file_ids,
-            force_reanalyze=force_reanalyze,
-            job_id=job_id,
-        )
-    )
+    async def run_job_safely() -> None:
+        try:
+            await run_offline_analysis(
+                user_id=user_id,
+                file_ids=file_ids,
+                force_reanalyze=force_reanalyze,
+                job_id=job_id,
+            )
+        except Exception as exc:
+            logger.exception("Offline analysis job %s aborted", job_id)
+            await db.analysis_jobs.update_one(
+                {"job_id": job_id, "status": "RUNNING"},
+                {"$set": {"status": "FAILED", "error": str(exc)[:250],
+                          "completed_at": datetime.now(timezone.utc)}},
+            )
+
+    asyncio.create_task(run_job_safely())
 
     return {
         "job_id": job_id,
@@ -326,7 +335,10 @@ async def _run_offline_analysis_locked(
 
             if last_analyzed_at >= modified_time:
                 # File has not changed since last analysis; ensure vector indexed
-                vector_service.index_file(file_id, file_doc)
+                try:
+                    vector_service.index_file(file_id, file_doc)
+                except Exception:
+                    logger.exception("Vector refresh failed for unchanged file %s", file_id)
                 skipped += 1
                 if (file_doc.get("sensitivity_score") or 0) >= 60:
                     high_risk_count += 1
@@ -408,8 +420,13 @@ async def _run_offline_analysis_locked(
 
         # 3. Extract text from supported formats (.txt, .docx, .xlsx, .pdf, images)
         try:
+            extraction_mime = (
+                content_type
+                if str(mime_type).startswith("application/vnd.google-apps.")
+                else mime_type or content_type
+            )
             extracted_text, engine, page_count = extract_file_content(
-                raw_payload, filename, mime_type or content_type
+                raw_payload, filename, extraction_mime
             )
         except Exception as exc:
             logger.warning("Extraction error for %s (%s): %s", file_id, filename, exc)
@@ -421,26 +438,24 @@ async def _run_offline_analysis_locked(
         try:
             now = datetime.now(timezone.utc)
             if extracted_text and extracted_text.strip():
-                truncated_text = extracted_text[: settings.PII_MAX_TEXT_LENGTH]
-                del extracted_text  # Free full text from memory
-
                 finding = await analyze_text(
-                    PrivacyAnalysisRequest(text=truncated_text, file_id=file_id),
+                    PrivacyAnalysisRequest(text=extracted_text, file_id=file_id),
                     user_id=user_id,
                     source="offline_cloud_analysis",
                     ocr_engine=engine,
                     file_type=Path(filename).suffix.lower(),
                     page_count=page_count,
+                    allow_large_text=True,
                 )
+                del extracted_text  # Free source text immediately after analysis
                 score = finding.sensitivity_score
                 tier = finding.category
                 finding_id = finding.finding_id
                 entities_summary = [e.model_dump() for e in finding.entities]
             else:
-                score = 0
-                tier = "SAFE"
-                finding_id = None
-                entities_summary = []
+                raise ValueError(
+                    "No text could be extracted. The file may be image-only, encrypted, empty, or unsupported."
+                )
 
             # 5. Collect permission/sharing topology & historical access frequency, persist derived metadata
             context_info = await _collect_file_context(db, file_doc)
@@ -458,6 +473,8 @@ async def _run_offline_analysis_locked(
                 "last_analyzed_at": now,
                 "sensitivity_score": score,
                 "sensitivity_tier": tier,
+                "critical_credentials_detected": finding.critical_credentials_detected,
+                "policy_action": finding.policy_action,
                 "finding_id": finding_id,
                 "entities_summary": entities_summary,
                 "analysis_error": None,
@@ -511,7 +528,13 @@ async def _run_offline_analysis_locked(
                 logger.debug("Auxiliary baseline metadata update skipped for %s: %s", file_id, exc)
 
             # 6. Index safe metadata in vector service
-            vector_service.index_file(file_id, {**updated_doc, **update_data})
+            try:
+                vector_service.index_file(file_id, {**updated_doc, **update_data})
+            except Exception:
+                logger.exception("Vector indexing failed for analyzed file %s", file_id)
+                await db.files.update_one(
+                    {"file_id": file_id}, {"$set": {"vector_indexed": False}}
+                )
 
             processed += 1
             if score >= 60:

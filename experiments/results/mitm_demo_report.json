@@ -1,6 +1,6 @@
 {
   "demonstration": "mitm_proxy_end_to_end_validation",
-  "timestamp_utc": "2026-12-04T16:17:47.757942+00:00",
+  "timestamp_utc": "2026-12-04T17:11:50.556773+00:00",
   "ingested_blocked_events_in_db": 2,
   "scenarios": {
     "sni_selective_bypass": {
@@ -9,13 +9,13 @@
       "sanctioned_saas_host": "www.googleapis.com",
       "saas_intercepted": true,
       "sni_bypassed_count": 1,
-      "latency_ms": 0.658
+      "latency_ms": 1.054
     },
     "allowed_benign_saas": {
       "method": "GET",
       "saas_app": "google_drive",
       "forwarded_upstream": true,
-      "latency_ms": 111.99
+      "latency_ms": 76.603
     },
     "blocked_browser_html_fig8": {
       "status_code": 403,
@@ -25,7 +25,7 @@
       "contains_branded_heading": true,
       "query_secret_stripped": true,
       "bearer_secret_stripped": true,
-      "latency_ms": 3.612
+      "latency_ms": 7.252
     },
     "blocked_api_json": {
       "status_code": 403,
@@ -33,14 +33,14 @@
       "policy_action": "BLOCK",
       "policy_id": "POL-INLINE-DESTRUCTIVE-INVALID-TOKEN",
       "status": "BLOCKED",
-      "latency_ms": 2.216
+      "latency_ms": 5.948
     },
     "restricted_user_inline_block": {
       "decision": "BLOCK",
       "status_code": 403,
       "policy_id": "POL-INLINE-RESTRICTED-USER",
       "reason": "user_account_restricted",
-      "latency_ms": 0.016
+      "latency_ms": 0.035
     }
   },
   "limitations": [

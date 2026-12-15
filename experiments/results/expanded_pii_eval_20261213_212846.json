@@ -1,0 +1,418 @@
+{
+  "created_at_utc": "2026-12-13T15:58:14.038824+00:00",
+  "method": "Same local analyzer applied independently to each dataset; no model is trained on these examples.",
+  "results": {
+    "regex": {
+      "openpii_english": {
+        "dataset": "openpii_english_sample_1000.jsonl",
+        "dataset_kind": "public_synthetic",
+        "records": 1000,
+        "records_with_evaluated_entities": 947,
+        "evaluated_labels": [
+          "CREDIT_CARD",
+          "DATE_TIME",
+          "EMAIL_ADDRESS",
+          "PERSON",
+          "PHONE_NUMBER"
+        ],
+        "entity_label_pairs": {
+          "tp": 942,
+          "fp": 173,
+          "fn": 1872,
+          "tn": 2013
+        },
+        "micro": {
+          "precision": 0.8448,
+          "recall": 0.3348,
+          "f1": 0.4795,
+          "accuracy": 0.591
+        },
+        "per_label": {
+          "CREDIT_CARD": {
+            "tp": 80,
+            "fp": 0,
+            "fn": 164,
+            "tn": 756,
+            "precision": 1.0,
+            "recall": 0.3279,
+            "f1": 0.4938
+          },
+          "DATE_TIME": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 750,
+            "tn": 250,
+            "precision": 1.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "EMAIL_ADDRESS": {
+            "tp": 576,
+            "fp": 0,
+            "fn": 21,
+            "tn": 403,
+            "precision": 1.0,
+            "recall": 0.9648,
+            "f1": 0.9821
+          },
+          "PERSON": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 780,
+            "tn": 220,
+            "precision": 1.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "PHONE_NUMBER": {
+            "tp": 286,
+            "fp": 173,
+            "fn": 157,
+            "tn": 384,
+            "precision": 0.6231,
+            "recall": 0.6456,
+            "f1": 0.6341
+          }
+        },
+        "ignored_public_source_label_mentions": 4221,
+        "ignored_public_source_label_counts": {
+          "AGE": 377,
+          "BUILDINGNUM": 398,
+          "CITY": 596,
+          "DRIVERLICENSENUM": 242,
+          "GENDER": 261,
+          "IDCARDNUM": 259,
+          "PASSPORTNUM": 173,
+          "SEX": 162,
+          "SOCIALNUM": 185,
+          "STREET": 421,
+          "TAXNUM": 218,
+          "TITLE": 566,
+          "ZIPCODE": 363
+        },
+        "scoring_note": "Document-level entity-type presence; this does not measure exact span boundaries. Public labels are mapped only where equivalent; unsupported labels are excluded."
+      },
+      "project_generated": {
+        "dataset": "expanded_pii_synthetic.jsonl",
+        "dataset_kind": "project_generated_synthetic",
+        "records": 1100,
+        "records_with_evaluated_entities": 1000,
+        "evaluated_labels": [
+          "AADHAAR",
+          "CREDIT_CARD",
+          "DATE_TIME",
+          "EMAIL_ADDRESS",
+          "IP_ADDRESS",
+          "PASSWORD",
+          "PERSON",
+          "PHONE_NUMBER",
+          "US_SSN"
+        ],
+        "entity_label_pairs": {
+          "tp": 935,
+          "fp": 0,
+          "fn": 264,
+          "tn": 8701
+        },
+        "micro": {
+          "precision": 1.0,
+          "recall": 0.7798,
+          "f1": 0.8763,
+          "accuracy": 0.9733
+        },
+        "per_label": {
+          "AADHAAR": {
+            "tp": 136,
+            "fp": 0,
+            "fn": 0,
+            "tn": 964,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "CREDIT_CARD": {
+            "tp": 139,
+            "fp": 0,
+            "fn": 0,
+            "tn": 961,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "DATE_TIME": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 127,
+            "tn": 973,
+            "precision": 1.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "EMAIL_ADDRESS": {
+            "tp": 133,
+            "fp": 0,
+            "fn": 0,
+            "tn": 967,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "IP_ADDRESS": {
+            "tp": 131,
+            "fp": 0,
+            "fn": 0,
+            "tn": 969,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "PASSWORD": {
+            "tp": 135,
+            "fp": 0,
+            "fn": 0,
+            "tn": 965,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "PERSON": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 137,
+            "tn": 963,
+            "precision": 1.0,
+            "recall": 0.0,
+            "f1": 0.0
+          },
+          "PHONE_NUMBER": {
+            "tp": 125,
+            "fp": 0,
+            "fn": 0,
+            "tn": 975,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "US_SSN": {
+            "tp": 136,
+            "fp": 0,
+            "fn": 0,
+            "tn": 964,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          }
+        },
+        "ignored_public_source_label_mentions": 0,
+        "ignored_public_source_label_counts": {},
+        "scoring_note": "Document-level entity-type presence; this does not measure exact span boundaries. Public labels are mapped only where equivalent; unsupported labels are excluded."
+      }
+    },
+    "presidio": {
+      "openpii_english": {
+        "dataset": "openpii_english_sample_1000.jsonl",
+        "dataset_kind": "public_synthetic",
+        "records": 1000,
+        "records_with_evaluated_entities": 947,
+        "evaluated_labels": [
+          "CREDIT_CARD",
+          "DATE_TIME",
+          "EMAIL_ADDRESS",
+          "PERSON",
+          "PHONE_NUMBER"
+        ],
+        "entity_label_pairs": {
+          "tp": 2336,
+          "fp": 321,
+          "fn": 478,
+          "tn": 1865
+        },
+        "micro": {
+          "precision": 0.8792,
+          "recall": 0.8301,
+          "f1": 0.854,
+          "accuracy": 0.8402
+        },
+        "per_label": {
+          "CREDIT_CARD": {
+            "tp": 90,
+            "fp": 0,
+            "fn": 154,
+            "tn": 756,
+            "precision": 1.0,
+            "recall": 0.3689,
+            "f1": 0.5389
+          },
+          "DATE_TIME": {
+            "tp": 705,
+            "fp": 122,
+            "fn": 45,
+            "tn": 128,
+            "precision": 0.8525,
+            "recall": 0.94,
+            "f1": 0.8941
+          },
+          "EMAIL_ADDRESS": {
+            "tp": 597,
+            "fp": 0,
+            "fn": 0,
+            "tn": 403,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "PERSON": {
+            "tp": 629,
+            "fp": 35,
+            "fn": 151,
+            "tn": 185,
+            "precision": 0.9473,
+            "recall": 0.8064,
+            "f1": 0.8712
+          },
+          "PHONE_NUMBER": {
+            "tp": 315,
+            "fp": 164,
+            "fn": 128,
+            "tn": 393,
+            "precision": 0.6576,
+            "recall": 0.7111,
+            "f1": 0.6833
+          }
+        },
+        "ignored_public_source_label_mentions": 4221,
+        "ignored_public_source_label_counts": {
+          "AGE": 377,
+          "BUILDINGNUM": 398,
+          "CITY": 596,
+          "DRIVERLICENSENUM": 242,
+          "GENDER": 261,
+          "IDCARDNUM": 259,
+          "PASSPORTNUM": 173,
+          "SEX": 162,
+          "SOCIALNUM": 185,
+          "STREET": 421,
+          "TAXNUM": 218,
+          "TITLE": 566,
+          "ZIPCODE": 363
+        },
+        "scoring_note": "Document-level entity-type presence; this does not measure exact span boundaries. Public labels are mapped only where equivalent; unsupported labels are excluded."
+      },
+      "project_generated": {
+        "dataset": "expanded_pii_synthetic.jsonl",
+        "dataset_kind": "project_generated_synthetic",
+        "records": 1100,
+        "records_with_evaluated_entities": 1000,
+        "evaluated_labels": [
+          "AADHAAR",
+          "CREDIT_CARD",
+          "DATE_TIME",
+          "EMAIL_ADDRESS",
+          "IP_ADDRESS",
+          "PASSWORD",
+          "PERSON",
+          "PHONE_NUMBER",
+          "US_SSN"
+        ],
+        "entity_label_pairs": {
+          "tp": 1112,
+          "fp": 49,
+          "fn": 87,
+          "tn": 8652
+        },
+        "micro": {
+          "precision": 0.9578,
+          "recall": 0.9274,
+          "f1": 0.9424,
+          "accuracy": 0.9863
+        },
+        "per_label": {
+          "AADHAAR": {
+            "tp": 136,
+            "fp": 0,
+            "fn": 0,
+            "tn": 964,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "CREDIT_CARD": {
+            "tp": 139,
+            "fp": 0,
+            "fn": 0,
+            "tn": 961,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "DATE_TIME": {
+            "tp": 122,
+            "fp": 47,
+            "fn": 5,
+            "tn": 926,
+            "precision": 0.7219,
+            "recall": 0.9606,
+            "f1": 0.8243
+          },
+          "EMAIL_ADDRESS": {
+            "tp": 133,
+            "fp": 0,
+            "fn": 0,
+            "tn": 967,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "IP_ADDRESS": {
+            "tp": 131,
+            "fp": 0,
+            "fn": 0,
+            "tn": 969,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "PASSWORD": {
+            "tp": 135,
+            "fp": 0,
+            "fn": 0,
+            "tn": 965,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "PERSON": {
+            "tp": 55,
+            "fp": 2,
+            "fn": 82,
+            "tn": 961,
+            "precision": 0.9649,
+            "recall": 0.4015,
+            "f1": 0.567
+          },
+          "PHONE_NUMBER": {
+            "tp": 125,
+            "fp": 0,
+            "fn": 0,
+            "tn": 975,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          },
+          "US_SSN": {
+            "tp": 136,
+            "fp": 0,
+            "fn": 0,
+            "tn": 964,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0
+          }
+        },
+        "ignored_public_source_label_mentions": 0,
+        "ignored_public_source_label_counts": {},
+        "scoring_note": "Document-level entity-type presence; this does not measure exact span boundaries. Public labels are mapped only where equivalent; unsupported labels are excluded."
+      }
+    }
+  }
+}

@@ -47,6 +47,7 @@ const SOURCES = [
   { value: 'privacy_scan', label: 'Privacy Scan' },
   { value: 'provider_api', label: 'Provider API' },
   { value: 'provider_webhook', label: 'Provider Webhook' },
+  { value: 'application_action', label: 'Application action' },
 ];
 
 const PROVIDER_LABELS = Object.fromEntries(PROVIDERS.map((p) => [p.value, p.label]));

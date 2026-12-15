@@ -95,6 +95,38 @@ class TestContentExtractors:
         assert "CreditCard" in text
         assert engine == "xlsx_extractor"
 
+    def test_extract_xlsx_numeric_cells_for_pii_scanning(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(
+                "xl/worksheets/sheet1.xml",
+                '<?xml version="1.0"?><worksheet '
+                'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<sheetData><row r='1'>"
+                "<c r='A1' t='n'><v>4111222233334444</v></c>"
+                "<c r='A2' t='n'><v>123456789012</v></c>"
+                "</row></sheetData></worksheet>",
+            )
+
+        text, engine, _ = extract_file_content(buffer.getvalue(), "numeric_ids.xlsx")
+        assert "4111222233334444" in text
+        assert "123456789012" in text
+        assert engine == "xlsx_extractor"
+
+    def test_extract_jsonl_and_refuse_silent_text_truncation(self, monkeypatch):
+        from app.core.config import settings
+        from app.privacy.extractors import ContentExtractionError
+
+        text, engine, _ = extract_file_content(
+            b'{"email":"user@example.com"}\n', "records.jsonl", "application/octet-stream"
+        )
+        assert "user@example.com" in text
+        assert engine == "text_extractor"
+
+        monkeypatch.setattr(settings, "PII_MAX_FILE_TEXT_LENGTH", 8)
+        with pytest.raises(ContentExtractionError, match="configured file-analysis limit"):
+            extract_file_content(b"prefix 4111222233334444", "long.txt")
+
     def test_extract_empty_payload(self):
         text, engine, count = extract_file_content(b"", "empty.txt")
         assert text == ""

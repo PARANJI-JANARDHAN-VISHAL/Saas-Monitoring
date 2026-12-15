@@ -40,7 +40,7 @@ def print_comparison_table(report):
         "FNR",
         "Avg Latency",
         "Alerts",
-        "Slack/Jira",
+        "Simulated Slack/Jira",
     ]
 
     col_widths = {h: len(h) for h in headers}

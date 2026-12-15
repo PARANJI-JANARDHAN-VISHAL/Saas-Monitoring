@@ -1,6 +1,7 @@
 """Expanded 50-document blind PII evaluation and critical-credential policy tests."""
 
 from app.privacy.presidio_analyzer import PresidioAnalyzerEngine, RegexAnalyzerEngine
+from app.core.config import settings
 from app.privacy.schemas import PrivacyAnalysisRequest
 from app.privacy.sensitivity import (
     calculate_sensitivity_score,
@@ -87,3 +88,33 @@ def test_regex_fallback_50_doc_structured_pii():
     for structured in ("AADHAAR", "US_SSN", "CREDIT_CARD", "PASSWORD", "EMAIL_ADDRESS", "PHONE_NUMBER", "IP_ADDRESS"):
         assert metrics["per_entity"][structured]["precision"] == 1.0
         assert metrics["per_entity"][structured]["recall"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_large_cloud_text_is_scanned_in_chunks_without_duplicate_counts(db, monkeypatch):
+    monkeypatch.setattr(settings, "PII_MAX_TEXT_LENGTH", 64)
+    monkeypatch.setattr(settings, "PII_MAX_FILE_TEXT_LENGTH", 1000)
+    monkeypatch.setattr("app.privacy.service.get_analyzer", lambda: RegexAnalyzerEngine())
+    card = "4111-2222-3333-4444"
+    text = ("x" * 55) + card + ("y" * 20) + card + ("z" * 30) + card
+
+    finding = await analyze_text(
+        PrivacyAnalysisRequest(text=text, file_id="long-cloud-document"),
+        user_id="pii-chunk-test-user",
+        source="offline_cloud_analysis",
+        allow_large_text=True,
+    )
+
+    assert finding.high_count == 3
+    assert finding.sensitivity_score == 30
+    assert finding.text_length == len(text)
+
+
+@pytest.mark.asyncio
+async def test_ordinary_text_analysis_keeps_configured_size_limit(db, monkeypatch):
+    monkeypatch.setattr(settings, "PII_MAX_TEXT_LENGTH", 32)
+    with pytest.raises(ValueError, match="maximum length of 32 characters"):
+        await analyze_text(
+            PrivacyAnalysisRequest(text="x" * 33),
+            user_id="pii-size-test-user",
+        )

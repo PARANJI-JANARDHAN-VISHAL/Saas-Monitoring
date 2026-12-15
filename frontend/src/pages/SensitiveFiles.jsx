@@ -33,6 +33,7 @@ import {
   getUserFileRelationships,
   getUsers,
   runOfflineAnalysis,
+  retryFailedOfflineAnalysis,
   scanOcrDocument,
   startOneDriveOAuth,
   syncDriveFiles,
@@ -245,9 +246,12 @@ export default function SensitiveFiles() {
   const syncFiles = async () => {
     setSyncing(true);
     setError('');
+    setOfflineNotice('Refreshing Google Drive metadata…');
     try {
-      await syncDriveFiles();
+      const result = await syncDriveFiles();
       await load({ silent: true });
+      setOfflineNotice(`Google Drive refreshed ${result?.synchronized ?? 0} file records. Starting content analysis…`);
+      await triggerOfflineAnalysis(false);
     } catch (err) {
       setError(errorMessage(err, 'Could not synchronize Google Drive metadata.'));
     } finally {
@@ -258,9 +262,11 @@ export default function SensitiveFiles() {
   const syncOneDrive = async () => {
     setOneDriveSyncing(true);
     setError('');
+    setOfflineNotice('Syncing OneDrive file metadata…');
     try {
-      await syncOneDriveFiles();
+      const result = await syncOneDriveFiles();
       await load({ silent: true });
+      setOfflineNotice(`OneDrive sync complete: ${result?.synchronized ?? 0} file records refreshed. Use Sync Drive to scan all available cloud files.`);
     } catch (err) {
       setError(errorMessage(err, 'Could not synchronize Microsoft OneDrive metadata.'));
     } finally {
@@ -283,12 +289,14 @@ export default function SensitiveFiles() {
     }
   };
 
-  const triggerOfflineAnalysis = async (force = false) => {
+  const triggerOfflineAnalysis = async (force = false, retryOnly = false) => {
     setOfflineBusy(true);
     setOfflineNotice('');
     setError('');
     try {
-      const res = await runOfflineAnalysis({ force, background: true });
+      const res = retryOnly
+        ? await retryFailedOfflineAnalysis(true)
+        : await runOfflineAnalysis({ force, background: true });
       if (res?.job_id && res?.status === 'RUNNING') {
         setOfflineNotice(res.message || 'Offline content analysis initiated in background. Tracking progress…');
         let attempts = 0;
@@ -299,7 +307,7 @@ export default function SensitiveFiles() {
             if (job?.status === 'COMPLETED') {
               clearInterval(interval);
               setOfflineNotice(
-                `Offline analysis complete: ${job.processed || 0} processed, ${job.skipped || 0} unchanged (skipped), ${job.failed || 0} failed. Sensitive files: ${job.sensitive_count || 0}.`
+                `Offline analysis finished: ${job.processed || 0} analyzed, ${job.skipped || 0} unchanged, ${job.failed || 0} failed. ${job.failed ? 'Open failed files to see the error, then retry failed files.' : ''} Sensitive files: ${job.sensitive_count || 0}.`
               );
               setOfflineBusy(false);
               await load({ silent: true });
@@ -308,14 +316,25 @@ export default function SensitiveFiles() {
               setError(`Offline analysis job failed: ${job.error || 'Execution failure'}`);
               setOfflineBusy(false);
               await load({ silent: true });
-            } else if (attempts >= 40) {
+            } else if (attempts >= 600) {
               clearInterval(interval);
-              setOfflineNotice('Offline analysis is continuing in the background. Refresh in a moment for final metrics.');
+              setOfflineNotice('Analysis is still running in the background. The file list refreshes when you reload this page.');
               setOfflineBusy(false);
               await load({ silent: true });
             } else {
+              const completed = (job?.processed || 0) + (job?.skipped || 0) + (job?.failed || 0);
+              const total = job?.total || 0;
+              if (total > 0) {
+                setAnalysisSummary((previous) => ({
+                  ...(previous || {}),
+                  total,
+                  completed: (job?.processed || 0) + (job?.skipped || 0),
+                  failed: job?.failed || 0,
+                  pending: Math.max(0, total - completed),
+                }));
+              }
               setOfflineNotice(
-                `Analyzing cloud content in background… (${job?.processed || 0} processed, ${job?.failed || 0} failed)`
+                `Analyzing cloud content… ${completed}/${total} files checked (${job?.processed || 0} scanned, ${job?.skipped || 0} unchanged, ${job?.failed || 0} failed)`
               );
             }
           } catch {
@@ -327,7 +346,7 @@ export default function SensitiveFiles() {
         }, 2500);
       } else {
         setOfflineNotice(
-          `Offline analysis complete: ${res.processed || 0} processed, ${res.skipped || 0} unchanged (skipped), ${res.failed || 0} failed. Sensitive files: ${res.sensitive_count || 0}.`
+          `Offline analysis finished: ${res.processed || 0} analyzed, ${res.skipped || 0} unchanged, ${res.failed || 0} failed. ${res.failed ? 'Open failed files to see the error, then retry failed files.' : ''} Sensitive files: ${res.sensitive_count || 0}.`
         );
         setOfflineBusy(false);
         await load({ silent: true });
@@ -372,7 +391,27 @@ export default function SensitiveFiles() {
     setOcrBusy(true);
     try {
       const result = await scanOcrDocument(ocrFile);
-      setOcrResult(result);
+      // The OCR endpoint wraps the actual privacy finding in `finding`, with
+      // engine, page count and risk assessment alongside it. Normalize that
+      // response for the result card instead of reading score/category from
+      // the wrapper (which left the UI showing only "/100").
+      const finding = result?.finding || result;
+      const rawScore = finding?.sensitivity_score;
+      const scoreValue = rawScore == null || rawScore === '' ? Number.NaN : Number(rawScore);
+      const sensitivityScore = Number.isFinite(scoreValue) ? scoreValue : null;
+      const category = finding?.category || (
+        sensitivityScore == null ? 'UNKNOWN' : sensitivityScore >= 60 ? 'HIGH_RISK' : sensitivityScore >= 20 ? 'SENSITIVE' : 'SAFE'
+      );
+      setOcrResult({
+        ...finding,
+        category,
+        critical_credentials_detected: Boolean(finding?.critical_credentials_detected),
+        sensitivity_score: sensitivityScore,
+        ocr_engine: result?.ocr_engine || finding?.ocr_engine,
+        page_count: result?.page_count ?? finding?.page_count ?? 1,
+        risk_assessment: result?.risk_assessment ?? null,
+        scanned_file_name: ocrFile.name,
+      });
       setOcrFile(null);
       load({ silent: true });
     } catch (err) {
@@ -464,6 +503,18 @@ export default function SensitiveFiles() {
               </div>
               {['ADMIN', 'USER'].includes(user?.role) ? (
                 <div className="flex items-center gap-2">
+                  {(analysisSummary?.failed || 0) > 0 ? (
+                    <button
+                      type="button"
+                      className={btnSecondary}
+                      onClick={() => triggerOfflineAnalysis(false, true)}
+                      disabled={offlineBusy}
+                      title="Retry only files whose last content analysis failed"
+                    >
+                      <RefreshCw size={13} className={offlineBusy ? 'animate-spin' : ''} />
+                      Retry Failed ({analysisSummary.failed})
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className={btnSecondary}
@@ -551,8 +602,8 @@ export default function SensitiveFiles() {
               <div className="flex flex-wrap gap-2">
                 {user?.role === 'ADMIN' ? (
                   <>
-                    <button className={btnSecondary} onClick={syncFiles} disabled={syncing}>
-                      <RefreshCw size={14} className={syncing ? 'animate-spin' : ''} /> Sync Drive
+                    <button className={btnSecondary} onClick={syncFiles} disabled={syncing || offlineBusy}>
+                      <RefreshCw size={14} className={syncing || offlineBusy ? 'animate-spin' : ''} /> {syncing ? 'Syncing Drive…' : offlineBusy ? 'Analyzing…' : 'Sync Drive'}
                     </button>
                     {oneDriveStatus?.oauth_app_configured &&
                     !oneDriveStatus?.oauth_connected &&
@@ -562,7 +613,7 @@ export default function SensitiveFiles() {
                       </button>
                     ) : (
                       <button className={btnSecondary} onClick={syncOneDrive} disabled={oneDriveSyncing}>
-                        <RefreshCw size={14} className={oneDriveSyncing ? 'animate-spin' : ''} /> Sync OneDrive
+                        <RefreshCw size={14} className={oneDriveSyncing ? 'animate-spin' : ''} /> {oneDriveSyncing ? 'Syncing OneDrive…' : 'Sync OneDrive'}
                       </button>
                     )}
                   </>
@@ -1270,21 +1321,62 @@ export default function SensitiveFiles() {
         {ocrResult ? (
           <div className="mt-5 rounded-lg border border-slate-800 bg-slate-900/40 p-4">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-300">OCR scan result</span>
-              <Badge tone={CATEGORY_TONE[ocrResult.category] || 'neutral'}>{ocrResult.category}</Badge>
+              <div className="min-w-0">
+                <span className="block text-xs font-semibold text-slate-300">OCR scan result</span>
+                {ocrResult.scanned_file_name ? (
+                  <span className="mt-1 block truncate text-[11px] text-slate-500" title={ocrResult.scanned_file_name}>
+                    {ocrResult.scanned_file_name}
+                  </span>
+                ) : null}
+              </div>
+              <Badge
+                tone={ocrResult.critical_credentials_detected ? 'red' : CATEGORY_TONE[ocrResult.category] || 'neutral'}
+              >
+                {ocrResult.critical_credentials_detected ? 'CRITICAL CREDENTIAL' : ocrResult.category}
+              </Badge>
             </div>
-            <p className="mt-2 text-xs text-slate-400">
-              Sensitivity score: <span className="font-mono text-slate-200">{ocrResult.sensitivity_score}/100</span>
+            <div className="mt-3 flex items-baseline justify-between gap-3">
+              <span className="text-xs text-slate-400">Sensitivity score</span>
+              <span className="font-mono text-lg font-semibold text-slate-100">
+                {ocrResult.sensitivity_score == null ? 'Unavailable' : `${ocrResult.sensitivity_score}/100`}
+              </span>
+            </div>
+            <div
+              className="mt-2 h-2 overflow-hidden rounded-full bg-slate-800"
+              role="meter"
+              aria-label="OCR sensitivity score"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={ocrResult.sensitivity_score ?? 0}
+            >
+              <div
+                className={`h-full rounded-full transition-all ${ocrResult.critical_credentials_detected || ocrResult.category === 'HIGH_RISK' ? 'bg-red-500' : ocrResult.category === 'SENSITIVE' ? 'bg-amber-400' : ocrResult.category === 'SAFE' ? 'bg-emerald-500' : 'bg-slate-600'}`}
+                style={{ width: `${Math.max(0, Math.min(100, ocrResult.sensitivity_score ?? 0))}%` }}
+              />
+            </div>
+            <p className="mt-2 text-[11px] text-slate-400">
+              {ocrResult.critical_credentials_detected
+                ? 'A high-sensitivity credential was detected. Treat this file as sensitive even when its numeric score is below a tier threshold.'
+                : ocrResult.category === 'SAFE'
+                ? 'No recognized sensitive data was detected in the extracted text.'
+                : ocrResult.category === 'UNKNOWN'
+                  ? 'The scan completed, but the API did not return a usable sensitivity score.'
+                  : `${ocrResult.category === 'HIGH_RISK' ? 'High-risk' : 'Sensitive'} data was detected in the extracted text.`}
             </p>
             <p className="mt-1 text-[11px] text-slate-500">
               Engine: {ocrResult.ocr_engine || 'tesseract'} · Pages: {ocrResult.page_count ?? 1}
             </p>
             <div className="mt-2 text-[11px] text-slate-400">
-              Entities found:{' '}
+              Detected entity types:{' '}
               {(ocrResult.entities || []).length === 0
-                ? 'None'
-                : ocrResult.entities.map((e) => `${e.entity_type} ×${e.count}`).join(', ')}
+                ? 'None recognized'
+                : ocrResult.entities.map((e) => `${e.entity_type} ×${e.count}${e.sensitivity ? ` (${e.sensitivity})` : ''}`).join(', ')}
             </div>
+            {ocrResult.risk_assessment?.combined_score != null ? (
+              <p className="mt-2 text-[11px] text-slate-500">
+                Overall event risk: {Math.round(ocrResult.risk_assessment.combined_score)}/100
+              </p>
+            ) : null}
           </div>
         ) : null}
       </Drawer>

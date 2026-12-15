@@ -355,7 +355,7 @@ class AblationBenchmarkRunner:
                     "Vectors": m.vectors_indexed_count,
                     "PII Scanned": m.pii_detected_count,
                     "Alerts": m.alerts_generated_count,
-                    "Slack/Jira": f"{m.slack_notifications_count}/{m.jira_tickets_count}",
+                    "Simulated Slack/Jira": f"{m.simulated_slack_notifications_count}/{m.simulated_jira_tickets_count}",
                     "Blocked": m.blocked_actions_count,
                 }
             )

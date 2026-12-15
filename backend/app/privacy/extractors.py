@@ -22,7 +22,7 @@ from app.privacy.ocr import OCRInputError, extract_document_text
 logger = logging.getLogger(__name__)
 
 TEXT_EXTENSIONS = {
-    ".txt", ".csv", ".tsv", ".log", ".json", ".xml", ".md",
+    ".txt", ".csv", ".tsv", ".log", ".json", ".jsonl", ".xml", ".md",
     ".yaml", ".yml", ".html", ".htm", ".rtf", ".py", ".sql",
 }
 
@@ -38,6 +38,15 @@ SUPPORTED_EXTENSIONS = (
 
 class ContentExtractionError(ValueError):
     """Raised when document content cannot be extracted safely."""
+
+
+def _validate_file_text_length(text: str) -> str:
+    """Reject oversized extracted text instead of silently scanning a prefix."""
+    if len(text) > settings.PII_MAX_FILE_TEXT_LENGTH:
+        raise ContentExtractionError(
+            "Extracted text exceeds the configured file-analysis limit."
+        )
+    return text
 
 
 def _extract_text_plain(payload: bytes) -> str:
@@ -107,7 +116,7 @@ def _extract_text_xlsx(payload: bytes) -> str:
                         tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
                         if tag in ("v", "t") and elem.text:
                             val = elem.text.strip()
-                            if val and not val.isdigit():  # include non-numeric strings
+                            if val:
                                 text_tokens.append(val)
                 except Exception:
                     continue
@@ -150,20 +159,20 @@ def extract_file_content(
 
     if ext in TEXT_EXTENSIONS or (mime_type and mime_type.startswith("text/")):
         text = _extract_text_plain(payload)
-        return text[:settings.PII_MAX_TEXT_LENGTH], "text_extractor", 1
+        return _validate_file_text_length(text), "text_extractor", 1
 
     if ext in WORD_EXTENSIONS:
         text = _extract_text_docx(payload)
-        return text[:settings.PII_MAX_TEXT_LENGTH], "docx_extractor", 1
+        return _validate_file_text_length(text), "docx_extractor", 1
 
     if ext in EXCEL_EXTENSIONS:
         text = _extract_text_xlsx(payload)
-        return text[:settings.PII_MAX_TEXT_LENGTH], "xlsx_extractor", 1
+        return _validate_file_text_length(text), "xlsx_extractor", 1
 
     if ext in (PDF_EXTENSIONS | IMAGE_EXTENSIONS):
         try:
             extraction = extract_document_text(payload, filename or f"file{ext}")
-            return extraction.text[:settings.PII_MAX_TEXT_LENGTH], extraction.engine, extraction.page_count
+            return extraction.text, extraction.engine, extraction.page_count
         except (OCRInputError, Exception) as exc:
             logger.warning("OCR/PDF extraction failed for %s: %s", filename, exc)
             return "", "ocr_failed", 0
@@ -171,6 +180,6 @@ def extract_file_content(
     # Fallback: attempt plain text if mime type suggests readable text
     if mime_type and ("json" in mime_type or "xml" in mime_type or "yaml" in mime_type or "text" in mime_type):
         text = _extract_text_plain(payload)
-        return text[:settings.PII_MAX_TEXT_LENGTH], "text_extractor", 1
+        return _validate_file_text_length(text), "text_extractor", 1
 
     return "", "unsupported", 0

@@ -20,6 +20,7 @@ async def analyze_text(
     ocr_engine: str | None = None,
     file_type: str | None = None,
     page_count: int | None = None,
+    allow_large_text: bool = False,
 ) -> PrivacyFindingModel:
     """Detect PII in controlled text and persist only derived metadata.
 
@@ -28,17 +29,35 @@ async def analyze_text(
     """
     if not user_id:
         raise ValueError("An owning user is required.")
-    if len(request.text) > settings.PII_MAX_TEXT_LENGTH:
-        raise ValueError(
-            f"Text exceeds the maximum length of {settings.PII_MAX_TEXT_LENGTH} characters."
-        )
+    chunk_size = max(1, int(settings.PII_MAX_TEXT_LENGTH))
+    maximum_length = (
+        settings.PII_MAX_FILE_TEXT_LENGTH if allow_large_text else chunk_size
+    )
+    if len(request.text) > maximum_length:
+        raise ValueError(f"Text exceeds the maximum length of {maximum_length} characters.")
 
     analyzer = get_analyzer()
-    results = analyzer.analyze(text=request.text, language="en")
+    if len(request.text) <= chunk_size:
+        results = analyzer.analyze(text=request.text, language="en")
+    else:
+        # Analyze the complete document in bounded pieces. The overlap retains
+        # entities that cross chunk boundaries, and global spans deduplicate
+        # detections repeated in adjacent chunks.
+        overlap = min(256, max(1, chunk_size // 2))
+        step = max(1, chunk_size - overlap)
+        unique_spans: set[tuple[str, int, int]] = set()
+        for start in range(0, len(request.text), step):
+            chunk = request.text[start : start + chunk_size]
+            for result in analyzer.analyze(text=chunk, language="en"):
+                unique_spans.add(
+                    (result.entity_type, start + result.start, start + result.end)
+                )
+        results = list(unique_spans)
 
     entity_counts: Dict[str, int] = {}
     for result in results:
-        entity_counts[result.entity_type] = entity_counts.get(result.entity_type, 0) + 1
+        entity_type = result[0] if isinstance(result, tuple) else result.entity_type
+        entity_counts[entity_type] = entity_counts.get(entity_type, 0) + 1
 
     high_count = 0
     moderate_count = 0

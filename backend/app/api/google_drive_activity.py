@@ -116,7 +116,21 @@ async def google_drive_oauth_callback(
 
 @router.get("/status")
 async def google_drive_activity_status(current_user: UserModel = Depends(get_current_admin_user)):
-    return await get_collector_health()
+    from app.services.drive_snapshot_monitor import snapshot_key
+    from app.services.google_drive import drive_service
+
+    result = await get_collector_health()
+    db = get_database()
+    configured = drive_service.is_configured()
+    state = await db.system_config.find_one({"key": snapshot_key(drive_service.folder_id)}) if db is not None and configured else None
+    result["folder_monitor"] = {
+        "enabled": settings.GOOGLE_DRIVE_FOLDER_MONITOR_ENABLED,
+        "configured": configured,
+        "interval_seconds": settings.GOOGLE_DRIVE_FOLDER_MONITOR_INTERVAL_SECONDS,
+        "last_successful_collection": (state or {}).get("last_successful_collection"),
+        "last_error_category": (state or {}).get("last_error_category"),
+    }
+    return result
 
 
 @router.get("/activity")

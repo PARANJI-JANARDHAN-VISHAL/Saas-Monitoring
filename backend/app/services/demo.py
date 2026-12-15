@@ -157,7 +157,7 @@ async def generate_demo_run(db) -> dict[str, Any]:
         burst_ts = now - timedelta(seconds=20 - offset * 2)
         event_dict, _ = await _persist_and_analyze(
             db, run_id=run_id, user_id="suspicious.user", event_type="file.downloaded",
-            action=ActionEnum.ACCESS,
+            action=ActionEnum.DOWNLOAD,
             timestamp=burst_ts,
             resource_name=f"confidential_client_record_{offset + 1}.json", category="shared",
         )
@@ -201,7 +201,9 @@ async def generate_demo_run(db) -> dict[str, Any]:
         ),
         endpoint_score=endpoint_signal_for_event(sensitive_event),
     )
-    alerts = await create_alerts_from_risk(db, assessment.model_dump())
+    # Demonstrations exercise internal alert creation without notifying a real
+    # security channel or sending synthetic incidents to external services.
+    alerts = await create_alerts_from_risk(db, assessment.model_dump(), notify_external=False)
 
     # 5. Profile: new.user (SALES) - Exactly 1 event (cold start, insufficient history for anomaly)
     event_dict, _ = await _persist_and_analyze(

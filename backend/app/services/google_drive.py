@@ -1,5 +1,6 @@
 """Backend-only Google Drive access using a mounted service-account key."""
 import io
+import json
 import logging
 import os
 
@@ -21,6 +22,8 @@ class GoogleDriveService:
         self._folder_id = folder_id
         self.service = None
         self.service_account_email = None
+        self.service_account_project_id = None
+        self.service_account_key_id = None
 
     @property
     def credentials_path(self) -> str:
@@ -65,8 +68,17 @@ class GoogleDriveService:
                 path, scopes=SCOPES
             )
             self.service_account_email = credentials.service_account_email
+            self.service_account_project_id = getattr(credentials, "project_id", None)
+            signer = getattr(credentials, "_signer", None)
+            self.service_account_key_id = getattr(signer, "key_id", None)
             self.service = build("drive", "v3", credentials=credentials, cache_discovery=False)
-            logger.info("Google Drive service account authenticated: %s", self.service_account_email)
+            logger.info(
+                "Google Drive service account authenticated: email=%s project_id=%s key_id=%s scope=%s",
+                self.service_account_email,
+                self.service_account_project_id or "unknown",
+                self.service_account_key_id or "unknown",
+                ",".join(SCOPES),
+            )
             return self.service
         except (DefaultCredentialsError, ValueError, OSError) as exc:
             logger.exception("Google Drive service-account authentication failed: %s", exc)
@@ -81,6 +93,26 @@ class GoogleDriveService:
             return None
         return {"emailAddress": self.service_account_email} if self.service_account_email else None
 
+    @staticmethod
+    def safe_http_error_details(exc: HttpError) -> dict:
+        """Extract only the structured Google error; never log request headers/URL."""
+        try:
+            payload = json.loads(exc.content.decode("utf-8", errors="replace"))
+            error = payload.get("error", {}) if isinstance(payload, dict) else {}
+            message = error.get("message", "") if isinstance(error, dict) else ""
+            errors = error.get("errors", []) if isinstance(error, dict) else []
+            reason = next(
+                (item.get("reason") for item in errors if isinstance(item, dict) and item.get("reason")),
+                error.get("status") if isinstance(error, dict) else None,
+            )
+        except (ValueError, AttributeError, TypeError):
+            reason, message = None, "Google API returned a non-JSON error response"
+        return {
+            "status": getattr(getattr(exc, "resp", None), "status", "unknown"),
+            "reason": str(reason or "unknown")[:128],
+            "message": str(message or "No error message supplied")[:512],
+        }
+
     def list_files(self, page_size=100):
         """List all non-trashed direct children of the configured shared folder."""
         if not self.folder_id:
@@ -89,25 +121,33 @@ class GoogleDriveService:
         if client is None:
             raise RuntimeError("Google Drive credentials are not configured")
         logger.info(
-            "Checking Google Drive folder access: folder_id=%s service_account=%s",
+            "Checking Google Drive folder access: folder_id=%s service_account=%s project_id=%s key_id=%s",
             self.folder_id,
             self.service_account_email or "identity_unavailable",
+            self.service_account_project_id or "unknown",
+            self.service_account_key_id or "unknown",
         )
         try:
             folder = client.files().get(
                 fileId=self.folder_id,
                 fields="id,name,mimeType,driveId",
+                supportsAllDrives=True,
             ).execute()
         except HttpError as exc:
-            status = getattr(getattr(exc, "resp", None), "status", "unknown")
+            details = self.safe_http_error_details(exc)
             logger.error(
-                "Google Drive folder probe failed: status=%s folder_id=%s service_account=%s",
-                status,
+                "Google Drive folder probe failed: status=%s reason=%s message=%s folder_id=%s service_account=%s project_id=%s key_id=%s",
+                details["status"],
+                details["reason"],
+                details["message"],
                 self.folder_id,
                 self.service_account_email or "identity_unavailable",
+                self.service_account_project_id or "unknown",
+                self.service_account_key_id or "unknown",
             )
             raise RuntimeError(
-                f"Google Drive cannot access configured folder (HTTP {status}); "
+                f"Google Drive cannot access configured folder (HTTP {details['status']}, "
+                f"{details['reason']}: {details['message']}); "
                 "check the folder ID and sharing with the authenticated service account"
             ) from exc
         if folder.get("id") != self.folder_id or folder.get("mimeType") != "application/vnd.google-apps.folder":
@@ -122,7 +162,7 @@ class GoogleDriveService:
             "Google Drive folder access confirmed: folder_id=%s name=%s drive_id=%s",
             self.folder_id,
             folder.get("name", "[unnamed]"),
-            folder.get("driveId", "my-drive"),
+            folder.get("driveId") or "my-drive",
         )
         files, page_token = [], None
         fields = "nextPageToken,files(id,name,mimeType,size,owners(displayName,emailAddress),createdTime,modifiedTime,trashed)"
@@ -133,13 +173,21 @@ class GoogleDriveService:
                     pageSize=min(max(page_size, 1), 1000),
                     pageToken=page_token,
                     fields=fields,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
                 ).execute()
             except HttpError as exc:
-                status = getattr(getattr(exc, "resp", None), "status", "unknown")
+                details = self.safe_http_error_details(exc)
                 logger.error(
-                    "Google Drive child listing failed after folder probe: status=%s folder_id=%s",
-                    status,
+                    "Google Drive child listing failed after folder probe: status=%s reason=%s message=%s folder_id=%s drive_id=%s service_account=%s project_id=%s key_id=%s",
+                    details["status"],
+                    details["reason"],
+                    details["message"],
                     self.folder_id,
+                    folder.get("driveId") or "my-drive",
+                    self.service_account_email or "identity_unavailable",
+                    self.service_account_project_id or "unknown",
+                    self.service_account_key_id or "unknown",
                 )
                 raise
             batch = result.get("files", [])
@@ -159,7 +207,24 @@ class GoogleDriveService:
         client = self._client()
         if client is None:
             raise RuntimeError("Google Drive credentials are not configured")
-        request = client.files().get_media(fileId=file_id)
+        metadata = client.files().get(
+            fileId=file_id, fields="mimeType", supportsAllDrives=True
+        ).execute()
+        mime_type = metadata.get("mimeType", "application/octet-stream")
+        export_types = {
+            "application/vnd.google-apps.document": ("application/pdf", "application/pdf"),
+            "application/vnd.google-apps.spreadsheet": (
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+            "application/vnd.google-apps.presentation": ("application/pdf", "application/pdf"),
+        }
+        if mime_type in export_types:
+            export_mime, content_type = export_types[mime_type]
+            request = client.files().export_media(fileId=file_id, mimeType=export_mime)
+        else:
+            request = client.files().get_media(fileId=file_id, supportsAllDrives=True)
+            content_type = mime_type
         output = io.BytesIO()
         downloader = MediaIoBaseDownload(output, request)
         done = False
@@ -169,7 +234,7 @@ class GoogleDriveService:
                 output.close()
                 raise ValueError("Cloud file exceeds the 100 MiB download limit")
         output.seek(0)
-        return output, request.headers.get("content-type", "application/octet-stream")
+        return output, request.headers.get("content-type", content_type)
 
 
 drive_service = GoogleDriveService()

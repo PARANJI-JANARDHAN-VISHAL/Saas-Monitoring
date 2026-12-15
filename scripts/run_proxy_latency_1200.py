@@ -168,6 +168,14 @@ async def run_proxy_latency_benchmark(
     original_auto_risk = settings.AUTO_RISK_ENABLED
 
     db = MockDatabase()
+    # The benign download bucket represents already-catalogued low-sensitivity
+    # Drive files. Unknown protected resources correctly fail closed in the API.
+    for idx in range(total_sessions):
+        await db.files.insert_one({
+            "file_id": f"report_{idx}",
+            "source": "google_drive",
+            "sensitivity_score": 0,
+        })
     mongodb.db_client.db = db
     settings.INGESTION_API_KEY = "benchmark-internal-ingestion-key"
     settings.AUTO_RISK_ENABLED = False  # Isolate proxy + backend enforcement/ingestion path

@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import DriveActivityPanel from '../components/DriveActivityPanel';
+import ProviderIdentityPanel from '../components/ProviderIdentityPanel';
 import {
   Activity,
   Database,
@@ -392,6 +394,8 @@ export default function SystemHealth() {
             )}
 
             <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+              <DriveActivityPanel />
+              <ProviderIdentityPanel />
               <Panel title="Service" subtitle="Reported by the running API process">
                 <div className="grid grid-cols-2 gap-3">
                   <KeyValue label="Version">{health.version}</KeyValue>

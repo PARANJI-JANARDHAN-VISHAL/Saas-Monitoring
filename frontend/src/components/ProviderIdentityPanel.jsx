@@ -1,0 +1,49 @@
+import React, { useEffect, useState } from 'react';
+import { attestProviderIdentity, errorMessage, getProviderIdentities, revokeProviderIdentity } from '../api';
+import { btnSecondary, InlineNotice, inputClass, Panel } from './ui';
+
+const initial = { provider: 'google_drive', account_namespace: '', provider_actor_id: '', user_id: '' };
+
+export default function ProviderIdentityPanel() {
+  const [form, setForm] = useState(initial);
+  const [attested, setAttested] = useState(false);
+  const [mfa, setMfa] = useState('');
+  const [mappings, setMappings] = useState([]);
+  const [notice, setNotice] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const load = async () => {
+    try { setMappings((await getProviderIdentities()).mappings || []); }
+    catch (err) { setNotice({ tone: 'danger', text: errorMessage(err, 'Identity mappings unavailable.') }); }
+  };
+  useEffect(() => { load(); }, []);
+  const run = async (id) => {
+    setBusy(true); setNotice(null);
+    try {
+      if (id) await revokeProviderIdentity(id, mfa.trim());
+      else await attestProviderIdentity({ ...form, attested }, mfa.trim());
+      setNotice({ tone: 'success', text: id ? 'Mapping revoked for future events.' : 'Identity mapping saved for future events.' });
+      setForm(initial); setAttested(false); await load();
+    } catch (err) { setNotice({ tone: 'danger', text: errorMessage(err, 'Identity mapping failed.') }); }
+    finally { setBusy(false); setMfa(''); }
+  };
+  return <Panel title="Provider identity mappings" subtitle="Administrator-attested identities for future provider events">
+    <div className="space-y-3 text-xs text-slate-400">
+      <p>Verify the provider actor and application user against trusted records before mapping. Existing events retain their original identity status.</p>
+      <form className="space-y-2" onSubmit={e => { e.preventDefault(); if (attested) run(); }}>
+        <select className={inputClass} aria-label="Mapping provider" value={form.provider} onChange={e => setForm({ ...form, provider: e.target.value })}>
+          {['google_drive', 'onedrive', 'sharepoint', 'slack', 'jira'].map(p => <option key={p}>{p}</option>)}
+        </select>
+        {[['account_namespace', 'Account namespace (sha256:…)'], ['provider_actor_id', 'Provider actor ID'], ['user_id', 'Application user ID']].map(([key, label]) =>
+          <input key={key} className={inputClass} aria-label={label} placeholder={label} required value={form[key]} onChange={e => setForm({ ...form, [key]: e.target.value.trim() })} />)}
+        <input className={inputClass} type="password" aria-label="Mapping MFA code" placeholder="MFA code if required" value={mfa} onChange={e => setMfa(e.target.value)} autoComplete="one-time-code" />
+        <label className="flex items-center gap-2"><input type="checkbox" checked={attested} onChange={e => setAttested(e.target.checked)} /> I have verified this identity mapping.</label>
+        <button type="submit" className={btnSecondary} disabled={busy || !attested}>Save mapping</button>
+      </form>
+      {mappings.map(m => <div key={m.mapping_id || `${m.provider}:${m.provider_actor_id}`}>
+        {m.provider} · {m.provider_actor_id} → {m.user_id}{' '}
+        {m.mapping_id && <button type="button" className={btnSecondary} disabled={busy} onClick={() => run(m.mapping_id)}>Revoke</button>}
+      </div>)}
+      {notice && <InlineNotice tone={notice.tone}>{notice.text}</InlineNotice>}
+    </div>
+  </Panel>;
+}

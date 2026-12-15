@@ -31,6 +31,8 @@ class FileModel(BaseModel):
     analysis_error: Optional[str] = None
     sensitivity_score: Optional[int] = None
     sensitivity_tier: Optional[str] = None  # SAFE, SENSITIVE, HIGH_RISK
+    critical_credentials_detected: Optional[bool] = None
+    policy_action: Optional[str] = None
     finding_id: Optional[str] = None
     vector_indexed: bool = False
     sharing_scope: Optional[str] = "private"  # private, shared_domain, public

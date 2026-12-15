@@ -41,6 +41,31 @@ SAAS_ACTION_WEIGHTS = {
 }
 
 
+async def find_scoped_file(db, event: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Resolve a unique provider-scoped file without mixing provider IDs."""
+    rid = event.get("resource_id")
+    if not rid:
+        return None
+    provider = event.get("saas_app")
+    ids = [{"file_id": str(rid)}]
+    if provider in {"google_drive", "onedrive", "sharepoint"}:
+        ids.append({"provider_file_id": str(rid)})
+        if provider in {"onedrive", "sharepoint"}:
+            ids.append({"file_id": f"onedrive_{rid}"})
+        sources = [{"source": provider}]
+        if provider == "google_drive":
+            sources += [{"source": None}, {"source": {"$exists": False}}]
+        elif provider == "sharepoint":
+            sources.append({"source": "onedrive", "site_id": {"$nin": [None, ""]}})
+        query = {"$and": [{"$or": ids}, {"$or": sources}]}
+        if event.get("tenant_id"):
+            query["$and"].append({"tenant_id": event["tenant_id"]})
+    else:
+        query = {"file_id": str(rid)}
+    matches = await db.files.find(query).limit(2).to_list(length=2)
+    return matches[0] if len(matches) == 1 else None
+
+
 def _extension(filename: Optional[str]) -> str:
     if not filename or "." not in filename:
         return ""

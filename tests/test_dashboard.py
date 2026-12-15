@@ -25,7 +25,7 @@ def _event(event_id: str, user_id: str, timestamp: datetime, **overrides) -> dic
 
 @pytest.mark.asyncio
 async def test_dashboard_hourly_no_events(client, db):
-    """When there are no events, the timeline returns exactly 24 zero-filled hourly buckets."""
+    """When there are no events, the timeline returns 25 calendar-hour buckets covering the rolling 24-hour interval."""
     await create_user("dash-empty-user")
     user = {"Authorization": f"Bearer {(await login(client, 'dash-empty-user'))['access_token']}"}
 
@@ -35,7 +35,7 @@ async def test_dashboard_hourly_no_events(client, db):
 
     assert data["events"]["last_24h"] == 0
     by_hour = data["events"]["by_hour"]
-    assert len(by_hour) == 24
+    assert len(by_hour) == 25
 
     for item in by_hour:
         assert item["count"] == 0
@@ -69,7 +69,7 @@ async def test_dashboard_hourly_one_event(client, db):
 
     assert data["events"]["last_24h"] == 1
     by_hour = data["events"]["by_hour"]
-    assert len(by_hour) == 24
+    assert len(by_hour) == 25
 
     buckets_with_events = [b for b in by_hour if b["count"] > 0]
     assert len(buckets_with_events) == 1
@@ -100,7 +100,7 @@ async def test_dashboard_hourly_multiple_events_same_hour(client, db):
 
     assert data["events"]["last_24h"] == 3
     by_hour = data["events"]["by_hour"]
-    assert len(by_hour) == 24
+    assert len(by_hour) == 25
 
     buckets_with_events = [b for b in by_hour if b["count"] > 0]
     assert len(buckets_with_events) == 1
@@ -136,7 +136,7 @@ async def test_dashboard_hourly_across_different_hours(client, db):
 
     assert data["events"]["last_24h"] == 3
     by_hour = data["events"]["by_hour"]
-    assert len(by_hour) == 24
+    assert len(by_hour) == 25
 
     hour_map = {b["hour"]: b["count"] for b in by_hour}
     assert hour_map[b1] == 1
@@ -168,7 +168,7 @@ async def test_dashboard_hourly_cutoff_and_zero_fill(client, db):
 
     assert data["events"]["last_24h"] == 1
     by_hour = data["events"]["by_hour"]
-    assert len(by_hour) == 24
+    assert len(by_hour) == 25
 
     hour_map = {b["hour"]: b["count"] for b in by_hour}
     assert hour_map[recent_bucket] == 1
@@ -205,7 +205,7 @@ async def test_dashboard_hourly_events_across_midnight(client, db):
 
     assert data["events"]["last_24h"] == 2
     by_hour = data["events"]["by_hour"]
-    assert len(by_hour) == 24
+    assert len(by_hour) == 25
 
     hour_map = {b["hour"]: b["count"] for b in by_hour}
     assert hour_map[bucket_23] == 1
@@ -266,3 +266,26 @@ async def test_dashboard_restricted_count_is_not_capped_by_preview_limit(client,
     assert data["users"]["restricted"] == 25
     assert len(data["enforcement"]["blocked_users"]) == 20
 
+
+@pytest.mark.asyncio
+async def test_dashboard_includes_oldest_partial_hour(client, db, monkeypatch):
+    from app.api import dashboard
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 15, 12, 30, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(dashboard, "datetime", FixedDatetime)
+    await create_user("dash-partial-user")
+    headers = {"Authorization": f"Bearer {(await login(client, 'dash-partial-user'))['access_token']}"}
+    await db.events.insert_many([
+        _event("partial-in", "dash-partial-user", datetime(2026, 12, 14, 12, 45, tzinfo=timezone.utc)),
+        _event("partial-out", "dash-partial-user", datetime(2026, 12, 14, 12, 15, tzinfo=timezone.utc)),
+    ])
+    response = await client.get("/api/dashboard/overview", headers=headers)
+    assert response.status_code == 200
+    events = response.json()["events"]
+    assert events["last_24h"] == 1
+    assert sum(bucket["count"] for bucket in events["by_hour"]) == 1
+    assert events["by_hour"][0]["count"] == 1

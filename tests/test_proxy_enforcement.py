@@ -9,9 +9,9 @@ Verifies all 16 required criteria from the IEEE Access 2026 base research paper:
 6. Unverified identity policy adherence.
 7. Missing identity destructive operations blocked.
 8. Unsupported provider traffic is not blocked (passes unimpeded).
-9. Backend timeout handling (bounded timeout fails open gracefully).
-10. Backend unavailable handling (connection refused fails open gracefully).
-11. Malformed backend response handling (fails open gracefully).
+9. Backend timeout handling (fail-closed for sensitive actions, fail-open for general traffic).
+10. Backend unavailable handling (fail-closed for sensitive actions, fail-open for general traffic).
+11. Malformed backend response handling (fail-closed for sensitive actions, fail-open for general traffic).
 12. Authorization header and credentials redacted with zero leaks.
 13. Duplicate enforcement prevention across request/response lifecycle.
 14. Audit event created and emitted for blocked requests.
@@ -705,4 +705,96 @@ def test_blocked_html_page_escapes_xss_and_strips_query_tokens():
     assert "supersecret" not in rendered
     assert "Microsoft OneDrive Access Blocked" in rendered
     assert "91.5 / 100" in rendered
+
+
+async def _evaluate_backend_action(action, monkeypatch, *, status_code=None, response_text=None, response_json=None, error=None):
+    monkeypatch.setattr(settings, "INGESTION_API_KEY", "inline-test-key")
+    requests = []
+
+    async def handler(request):
+        requests.append(request)
+        if error:
+            raise error
+        if response_text is not None:
+            return httpx.Response(status_code or 200, text=response_text)
+        return httpx.Response(status_code or 200, json=response_json or {"decision": "ALLOW"})
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        headers={"X-Ingestion-Key": "inline-test-key"},
+    )
+    identity = IdentityValidationResult(
+        status=IdentityValidationStatus.VERIFIED,
+        user_id="person@example.com",
+        session_id="session-proxy-test",
+        provider="onedrive",
+        reason="verified_test_identity",
+        claims_summary={"tenant_id": "tenant-a"},
+    )
+    try:
+        result = await InlineEnforcementEngine.evaluate_request(
+            method="GET",
+            host="graph.microsoft.com",
+            path="/v1.0/me/drive/root",
+            query="",
+            headers={},
+            saas_app="onedrive",
+            action=action,
+            resource_id="not-local-sensitive",
+            validation_result=identity,
+            backend_client=client,
+            backend_url="http://monitor.test",
+            evaluation_id="00000000-0000-4000-8000-000000000123",
+        )
+    finally:
+        await client.aclose()
+    return result, requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [401, 403, 503, 500])
+async def test_backend_http_failures_block_sensitive_actions_but_label_general_fail_open(monkeypatch, status_code):
+    protected, _ = await _evaluate_backend_action("DOWNLOAD", monkeypatch, status_code=status_code)
+    general, _ = await _evaluate_backend_action("ACCESS", monkeypatch, status_code=status_code)
+    assert protected.decision == EnforcementDecision.BLOCK
+    assert protected.details["fail_closed"] is True
+    assert general.decision == EnforcementDecision.ALLOW
+    assert general.details["fail_open"] is True
+    assert "fail_open" in general.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx.TimeoutException("timeout"), httpx.ConnectError("offline")])
+async def test_backend_network_failures_block_sensitive_actions(monkeypatch, error):
+    result, _ = await _evaluate_backend_action("DELETE", monkeypatch, error=error)
+    assert result.decision == EnforcementDecision.BLOCK
+    assert result.details["fail_closed"] is True
+
+
+@pytest.mark.asyncio
+async def test_malformed_backend_response_blocks_sensitive_action(monkeypatch):
+    result, _ = await _evaluate_backend_action("PERMISSION_CHANGE", monkeypatch, response_text="not-json")
+    assert result.decision == EnforcementDecision.BLOCK
+    assert result.reason == "backend_malformed_response_fail_closed"
+
+
+@pytest.mark.asyncio
+async def test_backend_response_without_decision_is_malformed_and_fails_closed(monkeypatch):
+    result, _ = await _evaluate_backend_action("DOWNLOAD", monkeypatch, response_json={"unexpected": "value"})
+    assert result.decision == EnforcementDecision.BLOCK
+    assert result.reason == "backend_malformed_response_fail_closed"
+
+
+@pytest.mark.asyncio
+async def test_valid_proxy_backend_request_carries_authenticated_context_and_preserves_response(monkeypatch):
+    result, requests = await _evaluate_backend_action("ACCESS", monkeypatch)
+    assert result.decision == EnforcementDecision.ALLOW
+    request = requests[0]
+    assert request.headers["X-Ingestion-Key"] == "inline-test-key"
+    payload = json.loads(request.content)
+    assert payload["evaluation_id"] == "00000000-0000-4000-8000-000000000123"
+    assert payload["identity_status"] == "VERIFIED"
+    assert payload["user_id"] == "person@example.com"
+    assert payload["tenant_id"] == "tenant-a"
+    assert payload["identity_proof"]
 

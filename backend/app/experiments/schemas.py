@@ -68,6 +68,8 @@ class BenchmarkMetrics(BaseModel):
     alerts_generated_count: int = 0
     slack_notifications_count: int = 0
     jira_tickets_count: int = 0
+    simulated_slack_notifications_count: int = 0
+    simulated_jira_tickets_count: int = 0
     cross_platform_events_count: int = 0
     blocked_actions_count: int = 0
 

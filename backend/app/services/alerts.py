@@ -86,15 +86,20 @@ async def create_alert(
         raise
 
 
-async def create_alerts_from_risk(db, assessment: dict[str, Any]) -> list[dict[str, Any]]:
-    """Generate alerts only for HIGH/CRITICAL risk assessments."""
+async def create_alerts_from_risk(db, assessment: dict[str, Any], *, notify_external: bool = True) -> list[dict[str, Any]]:
+    """Generate high-risk alerts and explicit medium role-policy alerts."""
     category = (assessment.get("risk_category") or "LOW").upper()
-    if category not in {"HIGH", "CRITICAL"}:
+    factors = assessment.get("risk_factors") or []
+    role_mismatch = "ROLE_POLICY_MISMATCH" in factors
+    if category not in {"HIGH", "CRITICAL"} and not (category == "MEDIUM" and role_mismatch):
         return []
 
-    factors = assessment.get("risk_factors") or []
     title = f"{category.title()} risk activity detected"
-    if "BEHAVIORAL_ANOMALY" in factors:
+    if "CONTEXTUAL_LEAKAGE_RISK" in factors:
+        title = "Contextual data leakage risk detected"
+    elif role_mismatch:
+        title = "Role-based access mismatch detected"
+    elif "BEHAVIORAL_ANOMALY" in factors:
         title = f"{category.title()} behavioral anomaly detected"
     elif "HIGH_SENSITIVITY_PII" in factors:
         title = f"{category.title()} sensitive data exposure detected"
@@ -132,7 +137,7 @@ async def create_alerts_from_risk(db, assessment: dict[str, Any]) -> list[dict[s
     )
 
     # Dispatch Slack notification with deduplication (HIGH / CRITICAL only)
-    if alert.get("slack_delivery") != "sent":
+    if notify_external and alert.get("slack_delivery") != "sent":
         try:
             from app.services.slack import send_slack_notification
             slack_status = send_slack_notification(alert)
@@ -146,11 +151,11 @@ async def create_alerts_from_risk(db, assessment: dict[str, Any]) -> list[dict[s
             logger.warning("Slack notification dispatch failed safely: %s", exc)
 
     if category in {"HIGH", "CRITICAL"}:
-        await ensure_incident_for_alert(db, alert)
+        await ensure_incident_for_alert(db, alert, notify_external=notify_external)
     return [alert]
 
 
-async def ensure_incident_for_alert(db, alert: dict[str, Any]) -> Optional[dict[str, Any]]:
+async def ensure_incident_for_alert(db, alert: dict[str, Any], *, notify_external: bool = True) -> Optional[dict[str, Any]]:
     """Attach a HIGH or CRITICAL alert to an open incident, creating one if needed.
 
     Correlation is limited to the same user and a 24 hour window. No unrelated
@@ -225,6 +230,9 @@ async def ensure_incident_for_alert(db, alert: dict[str, Any]) -> Optional[dict[
     }
     result = await db.incidents.insert_one(document)
     document["_id"] = result.inserted_id
+
+    if not notify_external:
+        return document
 
     # Dispatch Jira incident creation with deduplication
     try:

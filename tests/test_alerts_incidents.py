@@ -134,6 +134,21 @@ async def test_invalid_alert_id_is_rejected(client, db):
 
 
 @pytest.mark.asyncio
+async def test_visitor_can_read_listed_alert_but_cannot_modify(client, db):
+    await create_user("alert-visitor", role="VISITOR")
+    alert = await create_alert(db, severity="HIGH", title="Test alert", reason="Synthetic evidence",
+                               user_id="other-user", event_id="visitor-alert-event")
+    headers = {"Authorization": f"Bearer {(await login(client, 'alert-visitor'))['access_token']}"}
+    alert_id = str(alert["_id"])
+    listed = await client.get("/api/alerts", headers=headers)
+    assert any(item["id"] == alert_id for item in listed.json())
+    detail = await client.get(f"/api/alerts/{alert_id}", headers=headers)
+    assert detail.status_code == 200
+    update = await client.patch(f"/api/alerts/{alert_id}/status", json={"status": "ACKNOWLEDGED"}, headers=headers)
+    assert update.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_incident_lifecycle(client, db):
     await create_user("inc-admin", role="ADMIN")
     headers = {"Authorization": f"Bearer {(await login(client, 'inc-admin'))['access_token']}"}

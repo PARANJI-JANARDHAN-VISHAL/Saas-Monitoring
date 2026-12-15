@@ -13,7 +13,7 @@ from typing import Any
 from app.behavior.schemas import BehaviorAnalysisRequest
 from app.behavior.service import analyze_behavior
 from app.core.config import settings
-from app.risk.context import endpoint_signal_for_event, access_signal_for_event, recent_context_scores
+from app.risk.context import endpoint_signal_for_event, access_signal_for_event, recent_context_scores, find_scoped_file
 from app.risk.schemas import RiskAssessmentRequest
 from app.risk.service import analyze_risk
 from app.services.alerts import create_alerts_from_risk
@@ -36,6 +36,8 @@ async def evaluate_persisted_endpoint_event(db, event: dict[str, Any]) -> None:
 
         baseline_time = event.get("ingestion_timestamp") or event.get("timestamp")
         user = await db.users.find_one({"user_id": user_id})
+        file_doc = await find_scoped_file(db, event) if event.get("resource_id") else None
+        analysis_event = {**event, "resource_name": event.get("resource_name") or (file_doc or {}).get("name")}
         finding = await analyze_behavior(
             BehaviorAnalysisRequest(
                 user_id=user_id,
@@ -43,7 +45,7 @@ async def evaluate_persisted_endpoint_event(db, event: dict[str, Any]) -> None:
                 timestamp=baseline_time,
             ),
             business_role=(user or {}).get("business_role", "GENERAL"),
-            event=event,
+            event=analysis_event,
         )
 
         endpoint_score = endpoint_signal_for_event(event)
@@ -58,10 +60,17 @@ async def evaluate_persisted_endpoint_event(db, event: dict[str, Any]) -> None:
         if recent_access is not None:
             access_score = max(access_score, recent_access)
 
+        sensitive_file = bool(file_doc and (file_doc.get("critical_credentials_detected")
+                                           or (file_doc.get("sensitivity_score") or 0) >= 20))
+        if file_doc and file_doc.get("finding_id") and not sensitive_file:
+            file_finding = await db.pii_findings.find_one({"finding_id": file_doc["finding_id"]})
+            sensitive_file = bool(file_finding and (file_finding.get("critical_credentials_detected")
+                                                    or (file_finding.get("sensitivity_score") or 0) >= 20))
         significant = (
             finding.is_anomaly
             or endpoint_score >= 20
             or (access_score or 0.0) >= 35
+            or sensitive_file
             or event.get("event_type") == "failed_login.observed"
         )
         if not significant:

@@ -294,6 +294,18 @@ export const getOcrStatus = () => get('/privacy/ocr-status');
 
 export const getFiles = (params) => get('/files', params);
 export const getDriveStatus = () => get('/files/drive/status');
+export const getGoogleDriveActivityStatus = () => get('/google-drive/status');
+export const getProviderIdentities = () => get('/provider-identities');
+export const attestProviderIdentity = (payload, mfaCode) =>
+  api.post('/provider-identities', payload, mfaCode ? { headers: { 'X-MFA-Code': mfaCode } } : undefined)
+    .then((response) => response.data);
+export const revokeProviderIdentity = (id, mfaCode) =>
+  api.post(`/provider-identities/${encodeURIComponent(id)}/revoke`, {}, mfaCode ? { headers: { 'X-MFA-Code': mfaCode } } : undefined)
+    .then((response) => response.data);
+export const syncGoogleDriveActivity = () => post('/google-drive/sync', {});
+export const startGoogleDriveActivityOAuth = (mfaCode) =>
+  api.post('/google-drive/oauth/start', {}, mfaCode ? { headers: { 'X-MFA-Code': mfaCode } } : undefined)
+    .then((response) => response.data);
 export const syncDriveFiles = () => post('/files/sync', {});
 export const getOneDriveStatus = () => get('/files/onedrive/status');
 export const startOneDriveOAuth = (mfaCode) =>
@@ -310,6 +322,8 @@ export const testOneDriveIntegration = (mfaCode) =>
     .post('/system/integrations/onedrive/test', {}, mfaCode ? { headers: { 'X-MFA-Code': mfaCode } } : undefined)
     .then((response) => response.data);
 export const runOfflineAnalysis = (payload = {}) => post('/files/analyze-offline', payload);
+export const retryFailedOfflineAnalysis = (background = true) =>
+  post(`/files/analyze-offline/retry-failed?background=${background}`, {});
 export const getOfflineAnalysisJob = (jobId) => get(`/files/analysis-jobs/${encodeURIComponent(jobId)}`);
 export const getFileAnalysisSummary = () => get('/files/analysis-summary');
 export const getSimilarFiles = (fileId, params) =>

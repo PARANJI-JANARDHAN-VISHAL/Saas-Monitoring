@@ -87,6 +87,13 @@ def test_audit_logs_ttl_index_definition():
     assert doc.get("key") == {"timestamp": ASCENDING}
 
 
+def test_inline_evaluation_nonces_have_ttl_index():
+    indexes = INDEX_DEFINITIONS.get("inline_evaluation_nonces", [])
+    ttl_indexes = [idx for idx in indexes if idx.document.get("expireAfterSeconds") == 0]
+    assert len(ttl_indexes) == 1
+    assert ttl_indexes[0].document.get("name") == "inline_evaluation_nonces_ttl_idx"
+
+
 def test_no_retention_ttl_on_other_collections():
     """Verify TTL indexes are NOT introduced on users, files, alerts, incidents, or pii_findings."""
     restricted_collections = ["users", "alerts", "incidents", "pii_findings", "devices", "behavior_profiles"]

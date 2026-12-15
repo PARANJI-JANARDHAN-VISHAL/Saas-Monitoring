@@ -18,7 +18,10 @@ def generate_risk_explanation(
     explanation: List[str] = []
 
     if privacy_finding:
-        if privacy_score >= 60:
+        if privacy_finding.get("critical_credentials_detected"):
+            risk_factors.append("HIGH_SENSITIVITY_PII")
+            explanation.append("A critical credential or identifier was detected.")
+        elif privacy_score >= 60:
             risk_factors.append("HIGH_SENSITIVITY_PII")
             explanation.append("High privacy sensitivity detected (critical data exposure risk).")
         elif privacy_score >= 20:
@@ -40,10 +43,11 @@ def generate_risk_explanation(
             )
         if anomaly_finding.get("is_anomaly", False):
             risk_factors.append("BEHAVIORAL_ANOMALY")
-            explanation.append(
-                f"Behavioral anomaly detected: {anomaly_finding.get('reason', 'Unknown anomaly')}"
-            )
             anomaly_type = anomaly_finding.get("anomaly_type")
+            if anomaly_type != "ROLE_ACCESS_MISMATCH":
+                explanation.append(
+                    f"Behavioral anomaly detected: {anomaly_finding.get('reason', 'Unknown anomaly')}"
+                )
             if anomaly_type == "ACTIVITY_SPIKE":
                 risk_factors.append("ACTIVITY_SPIKE")
             elif anomaly_type == "DOWNLOAD_BURST":

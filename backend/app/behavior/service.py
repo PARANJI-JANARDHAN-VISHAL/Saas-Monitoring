@@ -138,7 +138,8 @@ async def analyze_behavior(
             finding.anomaly_type = "COMPOUND"
         else:
             finding.anomaly_type = "ROLE_ACCESS_MISMATCH"
-        finding.reason = f"{activity_reason} {finding.role_reason}"
+        finding.reason = (finding.role_reason if finding.anomaly_type == "ROLE_ACCESS_MISMATCH"
+                          else f"{activity_reason} {finding.role_reason}")
     
     # 6. Compute updated baseline with continuous-time interval scaling.
     # Dampen rate during an active anomaly to prevent baseline poisoning from attacks.

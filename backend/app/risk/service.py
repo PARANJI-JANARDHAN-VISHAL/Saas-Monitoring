@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from app.database.mongodb import get_database
-from app.risk.context import recent_context_scores
+from app.risk.context import recent_context_scores, find_scoped_file
 from app.risk.factors import generate_risk_explanation
 from app.risk.schemas import RiskAssessmentModel, RiskAssessmentRequest
 from app.risk.scoring import (
@@ -46,28 +46,30 @@ async def analyze_risk(
     event = await db.events.find_one({"event_id": request.event_id})
     if event and event.get("user_id") and event.get("user_id") != request.user_id:
         raise ValueError("Event does not belong to the specified user")
+    for finding in (privacy_finding, anomaly_finding):
+        if finding and finding.get("event_id") and finding["event_id"] != request.event_id:
+            raise ValueError("Finding does not belong to the specified event")
 
     # If privacy finding was not provided directly, check whether the event
     # operates on a cloud file that already has completed offline analysis.
-    if not privacy_finding and event and event.get("resource_id"):
-        rid = str(event["resource_id"])
-        file_doc = await db.files.find_one(
-            {"$or": [{"file_id": rid}, {"provider_file_id": rid}, {"file_id": f"onedrive_{rid}"}]}
-        )
-        if file_doc:
-            if file_doc.get("finding_id"):
-                privacy_finding = await db.pii_findings.find_one({"finding_id": file_doc["finding_id"]})
-            elif file_doc.get("sensitivity_score") is not None:
-                privacy_finding = {
-                    "finding_id": f"file_{file_doc['file_id']}",
-                    "file_id": file_doc["file_id"],
-                    "user_id": request.user_id,
-                    "sensitivity_score": file_doc.get("sensitivity_score", 0),
-                    "category": file_doc.get("sensitivity_tier", "SAFE"),
-                    "engine": "offline_analysis",
-                    "source": "offline_cloud_analysis",
-                    "entities": file_doc.get("entities_summary", []),
-                }
+    file_doc = None
+    if event and event.get("resource_id"):
+        file_doc = await find_scoped_file(db, event)
+    if not privacy_finding and file_doc:
+        if file_doc.get("finding_id"):
+            privacy_finding = await db.pii_findings.find_one({"finding_id": file_doc["finding_id"]})
+        elif file_doc.get("sensitivity_score") is not None:
+            privacy_finding = {
+                "finding_id": f"file_{file_doc['file_id']}",
+                "file_id": file_doc["file_id"],
+                "user_id": request.user_id,
+                "sensitivity_score": file_doc.get("sensitivity_score", 0),
+                "critical_credentials_detected": file_doc.get("critical_credentials_detected", False),
+                "category": file_doc.get("sensitivity_tier", "SAFE"),
+                "engine": "offline_analysis",
+                "source": "offline_cloud_analysis",
+                "entities": file_doc.get("entities_summary", []),
+            }
 
     if endpoint_score is None and access_score is None and request.include_context_signals:
         endpoint_score, access_score = await recent_context_scores(db, request.user_id, event)
@@ -111,6 +113,12 @@ async def analyze_risk(
         signals_used = [name for name, value in signals.items() if value is not None]
         is_partial = len(signals_used) < 4
 
+    # A detected critical credential triggers a documented policy floor even
+    # when the count-based sensitivity score is low. Preserve the original
+    # privacy score and record the override in the explanation.
+    credential_override = bool(privacy_finding and privacy_finding.get("critical_credentials_detected"))
+    if credential_override:
+        combined_score = max(80.0, combined_score)
     risk_category = determine_overall_risk_category(combined_score)
     risk_factors, explanation = generate_risk_explanation(
         privacy_score=privacy_score,
@@ -121,11 +129,24 @@ async def analyze_risk(
         access_score=access_score,
         event=event,
     )
+    if credential_override:
+        risk_factors.append("CRITICAL_CREDENTIAL_DETECTED")
+        explanation.append("Critical credential policy sets a minimum combined risk of 80/100.")
+    sensitive_context = bool(privacy_finding and (privacy_score >= 20 or credential_override))
+    role_mismatch = bool(anomaly_finding and anomaly_finding.get("role_mismatch"))
+    external_share = bool(event and str(event.get("action", "")).upper() in {"SHARE", "PERMISSION_CHANGE"}
+                          and file_doc and (file_doc.get("sharing_scope") in {"public", "external", "shared_external"}
+                                            or file_doc.get("external_recipients")))
+    if sensitive_context and (role_mismatch or external_share):
+        combined_score = max(50.0, combined_score)
+        risk_category = determine_overall_risk_category(combined_score)
+        risk_factors.append("CONTEXTUAL_LEAKAGE_RISK")
+        explanation.append("Sensitive content and role mismatch or external sharing indicate potential leakage. Policy sets a minimum risk of 50/100.")
 
     assessment = RiskAssessmentModel(
         user_id=request.user_id,
         event_id=request.event_id,
-        privacy_finding_id=request.privacy_finding_id,
+        privacy_finding_id=request.privacy_finding_id or (file_doc or {}).get("finding_id"),
         anomaly_id=request.anomaly_id,
         privacy_score=privacy_score,
         behavioral_score=behavioral_score,

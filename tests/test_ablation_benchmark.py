@@ -262,8 +262,10 @@ def test_zero_real_slack_or_jira_network_requests():
         # But verify in-memory alert counting worked in C5 and C6
         res_c5 = next(r for r in report.results if r.config_id == ConfigurationId.C5)
         assert res_c5.metrics.alerts_generated_count > 0
-        assert res_c5.metrics.slack_notifications_count > 0
-        assert res_c5.metrics.jira_tickets_count > 0
+        assert res_c5.metrics.simulated_slack_notifications_count > 0
+        assert res_c5.metrics.simulated_jira_tickets_count > 0
+        assert res_c5.metrics.slack_notifications_count == 0
+        assert res_c5.metrics.jira_tickets_count == 0
 
 
 # -----------------------------------------------------------------------------

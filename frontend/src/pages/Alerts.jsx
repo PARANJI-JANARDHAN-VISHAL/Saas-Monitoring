@@ -432,7 +432,7 @@ export default function Alerts() {
                     </button>
                   </div>
 
-                  <div className="mt-4 border-t border-slate-800 pt-3">
+                  {isAdmin ? <div className="mt-4 border-t border-slate-800 pt-3">
                     <label className={labelClass} htmlFor="alert-note">Append note</label>
                     <textarea id="alert-note" rows={2} value={noteInput} onChange={(event) => setNoteInput(event.target.value)} maxLength={2000} placeholder="Add analyst context to the alert history" className={inputClass} />
                     <div className="mt-2 flex justify-end">
@@ -441,9 +441,9 @@ export default function Alerts() {
                         Add note
                       </button>
                     </div>
-                  </div>
+                  </div> : null}
 
-                  <div className="mt-4 border-t border-slate-800 pt-3">
+                  {isAdmin ? <div className="mt-4 border-t border-slate-800 pt-3">
                     <p className="text-[11px] leading-relaxed text-slate-500">
                       Create an incident that references this alert. The incident starts as OPEN and
                       can be assigned and tracked on the Incidents page.
@@ -456,7 +456,7 @@ export default function Alerts() {
                       <Link to="/incidents" className="text-xs font-semibold text-blue-400 hover:text-blue-300">Open incidents →</Link>
                     </div>
                     {incidentMessage ? <InlineNotice tone="success" className="mt-2">{incidentMessage}</InlineNotice> : null}
-                  </div>
+                  </div> : null}
                 </section>
               </>
             ) : (

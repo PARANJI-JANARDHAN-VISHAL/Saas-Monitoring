@@ -226,6 +226,7 @@ class APIMonitorProxy:
             backend_client=self.client,
             backend_url=self.backend_url,
             timeout=1.5,
+            evaluation_id=event_id,
         )
 
         # 5. Execute BLOCK Decision if triggered

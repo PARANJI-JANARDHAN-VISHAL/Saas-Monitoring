@@ -453,6 +453,7 @@ async def test_onedrive_download_endpoint_and_telemetry():
     mock_db.files = MagicMock()
     mock_db.users = MagicMock()
     mock_db.events = MagicMock()
+    mock_db.events.find_one = AsyncMock(return_value={"event_id": "download-event"})
     mock_db.audit_logs = MagicMock()
 
     private_onedrive_doc = {
@@ -496,7 +497,7 @@ async def test_onedrive_download_endpoint_and_telemetry():
          patch("app.api.files.onedrive_service.download_file", return_value=(io.BytesIO(b"Shared file stream"), "application/pdf")), \
          patch("app.api.files.log_event", AsyncMock(return_value=True)) as mock_log_event, \
          patch("app.api.files.record_audit", AsyncMock()), \
-         patch("app.behavior.service.analyze_behavior", AsyncMock()):
+         patch("app.services.risk_pipeline.evaluate_persisted_endpoint_event", AsyncMock()) as mock_risk_pipeline:
 
         response = await download_cloud_file("onedrive_shared_1", request=mock_request, current_user=unauthorized_user)
         assert response.status_code == 200
@@ -507,6 +508,7 @@ async def test_onedrive_download_endpoint_and_telemetry():
         logged_event = mock_log_event.call_args[0][0]
         assert logged_event.saas_app == "onedrive"
         assert logged_event.resource_id == "onedrive_shared_1"
+        mock_risk_pipeline.assert_awaited_once_with(mock_db, {"event_id": "download-event"})
 
 
 def test_onedrive_get_file_permissions_extracts_external_recipients():

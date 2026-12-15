@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from enum import Enum
 import hashlib
 import hmac
+import json
 import logging
 import re
 import secrets
@@ -71,6 +72,7 @@ def generate_identity_proof(
     provider: str,
     event_id: Optional[str] = None,
     secret_key: Optional[str] = None,
+    request_context: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Generate a tamper-proof HMAC proof confirming proxy-validated identity evidence.
 
@@ -85,6 +87,10 @@ def generate_identity_proof(
     ).encode("utf-8")
 
     canonical_message = f"{status}|{user_id or ''}|{session_id or ''}|{provider}|{event_id or ''}".encode("utf-8")
+    if request_context is not None:
+        canonical_message += b"|" + json.dumps(
+            request_context, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
     return hmac.new(secret, canonical_message, hashlib.sha256).hexdigest()
 
 
@@ -96,16 +102,21 @@ def verify_identity_proof(
     proof: Optional[str],
     event_id: Optional[str] = None,
     secret_key: Optional[str] = None,
+    request_context: Optional[Dict[str, Any]] = None,
+    allow_legacy: bool = True,
 ) -> bool:
     """Verify that identity validation metadata was signed by our trusted internal proxy."""
     if not proof or not isinstance(proof, str):
         return False
     # Check with event_id binding first (primary replay-resistant check)
     expected_with_id = generate_identity_proof(
-        status, user_id, session_id, provider, event_id=event_id, secret_key=secret_key
+        status, user_id, session_id, provider, event_id=event_id, secret_key=secret_key,
+        request_context=request_context,
     )
     if secrets.compare_digest(proof, expected_with_id):
         return True
+    if not allow_legacy or request_context is not None:
+        return False
     # Fallback to legacy unbounded check for backward compatibility
     expected_legacy = generate_identity_proof(
         status, user_id, session_id, provider, event_id=None, secret_key=secret_key
@@ -466,6 +477,7 @@ class SaaSTokenValidator:
                     "audience": verified_claims.get("aud"),
                     "algorithm": alg,
                     "key_id": kid,
+                    "tenant_id": verified_claims.get("tid"),
                 }
                 return IdentityValidationResult(
                     status=IdentityValidationStatus.VERIFIED,

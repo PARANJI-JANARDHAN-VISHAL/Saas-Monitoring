@@ -107,8 +107,8 @@ def compute_metrics(
         high_sensitivity_files_count=high_sensitivity_count,
         vectors_indexed_count=vectors_count,
         alerts_generated_count=alerts_count,
-        slack_notifications_count=slack_count,
-        jira_tickets_count=jira_count,
+        simulated_slack_notifications_count=slack_count,
+        simulated_jira_tickets_count=jira_count,
         cross_platform_events_count=cross_platform_count,
         blocked_actions_count=blocked_count,
     )

@@ -76,11 +76,15 @@ class RollbackRequest(BaseModel):
 
 
 class InlineEvaluationRequest(BaseModel):
+    evaluation_id: str
+    issued_at: int
+    identity_proof: str
     user_id: Optional[str] = None
     session_id: Optional[str] = None
     saas_app: str
     action: str
     resource_id: Optional[str] = None
+    tenant_id: Optional[str] = None
     identity_status: Optional[str] = None
     method: Optional[str] = None
     path: Optional[str] = None

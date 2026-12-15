@@ -11,10 +11,7 @@ from io import BytesIO
 import logging
 import os
 from pathlib import Path
-import platform
 import shutil
-import subprocess
-import threading
 from typing import Any
 
 from app.core.config import settings
@@ -24,72 +21,6 @@ logger = logging.getLogger(__name__)
 SUPPORTED_FILE_TYPES = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 MAX_OCR_IMAGE_PIXELS = 25_000_000
 MAX_OCR_PAGE_EDGE = 3_000
-
-_linux_provision_lock = threading.Lock()
-_linux_provision_attempted = False
-
-
-def _ensure_linux_tesseract() -> str | None:
-    """Download and unpack portable Linux Tesseract AppImage if missing system-wide."""
-    global _linux_provision_attempted
-    if platform.system() != "Linux":
-        return None
-
-    backend_dir = Path(__file__).resolve().parents[2]
-    apprun = backend_dir / ".tesseract" / "squashfs-root" / "AppRun"
-    if apprun.is_file() and os.access(apprun, os.X_OK):
-        return str(apprun)
-
-    tmp_apprun = Path("/tmp/.tesseract/squashfs-root/AppRun")
-    if tmp_apprun.is_file() and os.access(tmp_apprun, os.X_OK):
-        return str(tmp_apprun)
-
-    with _linux_provision_lock:
-        if apprun.is_file() and os.access(apprun, os.X_OK):
-            return str(apprun)
-        if tmp_apprun.is_file() and os.access(tmp_apprun, os.X_OK):
-            return str(tmp_apprun)
-        if _linux_provision_attempted:
-            return None
-        _linux_provision_attempted = True
-
-        target_dir = backend_dir / ".tesseract"
-        try:
-            target_dir.mkdir(parents=True, exist_ok=True)
-            chosen_apprun = target_dir / "squashfs-root" / "AppRun"
-        except Exception:
-            target_dir = Path("/tmp/.tesseract")
-            target_dir.mkdir(parents=True, exist_ok=True)
-            chosen_apprun = target_dir / "squashfs-root" / "AppRun"
-
-        appimage_path = target_dir / "tesseract.AppImage"
-        try:
-            logger.info("Setting up standalone Tesseract for Linux runtime at %s...", target_dir)
-            import urllib.request
-            url = "https://github.com/AlexanderP/tesseract-appimage/releases/download/v5.4.1/tesseract-5.4.1-x86_64.AppImage"
-            urllib.request.urlretrieve(url, appimage_path)
-            appimage_path.chmod(0o755)
-            logger.info("Extracting Tesseract AppImage...")
-            subprocess.run(
-                [str(appimage_path), "--appimage-extract"],
-                cwd=str(target_dir),
-                check=True,
-                capture_output=True,
-                timeout=120,
-            )
-            if appimage_path.is_file():
-                appimage_path.unlink()
-            if chosen_apprun.is_file():
-                chosen_apprun.chmod(0o755)
-                tess_bin = target_dir / "squashfs-root" / "usr" / "bin" / "tesseract"
-                if tess_bin.is_file():
-                    tess_bin.chmod(0o755)
-                logger.info("Standalone Linux Tesseract ready at %s", chosen_apprun)
-                return str(chosen_apprun)
-        except Exception as exc:
-            logger.warning("Could not auto-provision Linux Tesseract AppImage: %s", exc)
-            return None
-
 
 def _resolve_tesseract_cmd() -> str | None:
     if settings.TESSERACT_CMD.strip() and Path(settings.TESSERACT_CMD.strip()).exists():
@@ -113,10 +44,6 @@ def _resolve_tesseract_cmd() -> str | None:
         if c.is_file():
             return str(c)
 
-    if platform.system() == "Linux":
-        installed = _ensure_linux_tesseract()
-        if installed:
-            return installed
 
     return settings.TESSERACT_CMD.strip() or None
 
@@ -249,6 +176,24 @@ def extract_document_text(payload: bytes, filename: str | None) -> OCRExtraction
                     # If page contains sufficient native text (e.g. digital resume, report), use it directly
                     if len(embedded_text) >= 20:
                         extracted.append(embedded_text)
+                        # A digital page may also contain a scanned form or screenshot.
+                        # Inspect substantial raster regions that native text extraction misses.
+                        page_area = float(page.rect.get_area())
+                        seen_regions = set()
+                        for image_info in page.get_image_info():
+                            region = pymupdf.Rect(image_info["bbox"]) & page.rect
+                            region_key = tuple(round(v, 2) for v in region)
+                            if (region.is_empty or page_area <= 0 or region.get_area() < page_area * 0.10
+                                    or region_key in seen_regions):
+                                continue
+                            seen_regions.add(region_key)
+                            pytesseract, Image = require_ocr()
+                            scale = min(150 / 72, MAX_OCR_PAGE_EDGE / max(region.width, region.height))
+                            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=region, alpha=False)
+                            with Image.open(BytesIO(pixmap.tobytes("png"))) as image:
+                                image_text = _ocr_image(image, pytesseract).strip()
+                            if image_text:
+                                extracted.append(image_text)
                     else:
                         pytesseract, Image = require_ocr()
                         # 2. Fall back to OCR for scanned, image-only, or sparse pages
@@ -266,26 +211,29 @@ def extract_document_text(payload: bytes, filename: str | None) -> OCRExtraction
                                 elif embedded_text:
                                     extracted.append(embedded_text)
                         except OCRInputError:
-                            if embedded_text:
-                                extracted.append(embedded_text)
-                            else:
-                                raise
+                            # A short text layer can be only a header. Never report
+                            # a successful scan when the image pass failed.
+                            raise
                         except Exception as exc:
-                            if embedded_text:
-                                extracted.append(embedded_text)
-                            else:
-                                raise OCRInputError(f"Could not render page {page_idx + 1} for OCR scanning.") from exc
+                            raise OCRInputError(f"Could not render page {page_idx + 1} for OCR scanning.") from exc
 
                     if sum(map(len, extracted)) > settings.PII_MAX_TEXT_LENGTH:
                         raise OCRInputError("Extracted text exceeds the configured analysis limit.")
         else:
             pytesseract, Image = require_ocr()
             with Image.open(BytesIO(payload)) as image:
-                if image.width * image.height > MAX_OCR_IMAGE_PIXELS:
-                    raise OCRInputError("The image exceeds the configured pixel limit.")
-                image.load()
-                extracted.append(_ocr_image(image, pytesseract))
-    except OCRInputError:
+                page_count = getattr(image, "n_frames", 1) if extension in {".tif", ".tiff"} else 1
+                if page_count > settings.OCR_MAX_PAGES:
+                    raise OCRInputError(f"The image exceeds the configured {settings.OCR_MAX_PAGES}-page limit.")
+                for frame in range(page_count):
+                    image.seek(frame)
+                    if image.width * image.height > MAX_OCR_IMAGE_PIXELS:
+                        raise OCRInputError("The image exceeds the configured pixel limit.")
+                    image.load()
+                    extracted.append(_ocr_image(image, pytesseract))
+                    if sum(map(len, extracted)) > settings.PII_MAX_TEXT_LENGTH:
+                        raise OCRInputError("Extracted text exceeds the configured analysis limit.")
+    except (OCRInputError, OCRUnavailableError):
         raise
     except Exception as exc:
         raise OCRInputError("The uploaded file is invalid or could not be decoded.") from exc

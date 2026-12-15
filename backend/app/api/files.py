@@ -26,6 +26,7 @@ from app.services.google_drive import drive_service
 from app.services.graph_delta_sync import CollectorLeaseConflictError, sync_drive_delta
 from app.services.onedrive import onedrive_service
 from app.services.monitoring import log_event, persist_files
+from app.services.drive_snapshot_monitor import sync_folder_snapshot
 from app.services.audit import record_audit
 from app.services.offline_analysis import (
     get_analysis_job,
@@ -95,27 +96,21 @@ async def sync_drive_files(
     if db is None:
         raise HTTPException(status_code=503, detail="Database not connected")
     try:
-        records = await asyncio.to_thread(drive_service.list_files)
-        for record in records:
-            record["_folder_id"] = drive_service.folder_id
-        count = await persist_files(records)
-        drive_ids = [item["id"] for item in records]
-        # Scope cleanup to this provider and configured folder only; no cloud data is deleted.
-        await db.files.update_many(
-            {"source": "google_drive", "folder_id": drive_service.folder_id,
-             "file_id": {"$nin": drive_ids}},
-            {"$set": {"available": False}},
-        )
-        await db.files.update_many(
-            {"source": "google_drive", "folder_id": drive_service.folder_id,
-             "file_id": {"$in": drive_ids}},
-            {"$set": {"available": True, "folder_id": drive_service.folder_id}},
-        )
+        count, changes_observed = await sync_folder_snapshot(db)
+        # This is an authenticated application action, not an upstream file action.
+        await log_event(EventModel(
+            event_id=str(uuid4()), event_type="google_drive.metadata_sync",
+            user_id=current_user.user_id, source="application_action", saas_app="google_drive",
+            action=ActionEnum.SYSTEM,
+            metadata={"event_origin": "app_mediated_action", "identity_verified": True,
+                      "identity_status": "VERIFIED", "identity_reason": "authenticated_app_session",
+                      "file_count": count, "changes_observed": changes_observed},
+        ))
         await record_audit(db, current_user.user_id, current_user.role, "drive.files.synced",
                            "drive_folder", drive_service.folder_id, "success",
                            metadata={"file_count": count},
                            client_ip=request.client.host if request.client else None)
-        return {"synchronized": count}
+        return {"synchronized": count, "changes_observed": changes_observed}
     except RuntimeError as rerr:
         logger.warning("Google Drive configuration error during sync: %s", rerr)
         await record_audit(db, current_user.user_id, current_user.role, "drive.files.synced",
@@ -351,19 +346,8 @@ async def sync_onedrive_files(
                 {**drive_scope_filter, "file_id": {"$in": synced_ids}},
                 {"$set": {"available": True, "drive_id": resolved_drive_id}},
             )
-        vector_items = [
-            (
-                item["id"],
-                {
-                    **item,
-                    "mime_type": item.get("mimeType") or item.get("mime_type") or "",
-                },
-            )
-            for item in records
-            if item.get("id")
-        ]
-        if vector_items:
-            await asyncio.to_thread(vector_service.index_files_batch, vector_items)
+        # Metadata sync should return promptly. Vector embedding and upsert are
+        # performed by the offline analysis pipeline after file content is scanned.
         await record_audit(db, current_user.user_id, current_user.role, "onedrive.files.synced",
                            "onedrive_drive", resolved_drive_id or None, "success",
                            metadata={"file_count": count},
@@ -623,16 +607,13 @@ async def download_cloud_file(
     try:
         inserted = await log_event(event)
         if inserted:
-            from app.behavior.schemas import BehaviorAnalysisRequest
-            from app.behavior.service import analyze_behavior
-            user_doc = await db.users.find_one({"user_id": current_user.user_id})
-            await analyze_behavior(
-                BehaviorAnalysisRequest(user_id=current_user.user_id, event_id=event_id, timestamp=timestamp),
-                business_role=(user_doc or {}).get("business_role", "GENERAL"),
-                event=event.model_dump(),
-            )
+            from app.services.risk_pipeline import evaluate_persisted_endpoint_event
+
+            persisted_event = await db.events.find_one({"event_id": event_id})
+            if persisted_event:
+                await evaluate_persisted_endpoint_event(db, persisted_event)
     except Exception:
-        logger.exception("Download event persistence/EWMA processing failed")
+        logger.exception("Download event persistence/behavior processing failed")
         content.close()
         await record_audit(db, current_user.user_id, current_user.role, "file.download",
                            "file", file_id, "failure", reason="Monitoring pipeline unavailable",

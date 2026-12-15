@@ -1,6 +1,9 @@
 import warnings
 import pymupdf
 import pytest
+from io import BytesIO
+from PIL import Image
+from app.privacy import ocr
 from app.privacy.ocr import extract_document_text, OCRInputError
 
 
@@ -34,3 +37,54 @@ def test_pdf_extraction_handles_empty_or_corrupt_files():
 
     with pytest.raises(OCRInputError, match="file is empty"):
         extract_document_text(b"", "empty.pdf")
+
+
+def test_hybrid_pdf_inspects_large_image_alongside_native_text(monkeypatch):
+    image = BytesIO()
+    Image.new("RGB", (300, 300), "white").save(image, format="PNG")
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((30, 40), "Document header with native text")
+        page.insert_image(pymupdf.Rect(50, 100, 550, 600), stream=image.getvalue())
+        payload = doc.tobytes()
+    monkeypatch.setattr(ocr, "get_ocr_status", lambda: {"available": True})
+    monkeypatch.setattr(ocr, "_configure_pytesseract", lambda _: None)
+    monkeypatch.setattr(ocr, "_ocr_image", lambda *args: "Synthetic image email test@example.com")
+    result = extract_document_text(payload, "hybrid.pdf")
+    assert "Document header" in result.text
+    assert "test@example.com" in result.text
+
+
+def test_missing_ocr_engine_reports_unavailable_for_scanned_pdf(monkeypatch):
+    with pymupdf.open() as doc:
+        doc.new_page()
+        payload = doc.tobytes()
+    monkeypatch.setattr(ocr, "get_ocr_status", lambda: {"available": False, "reason": "OCR unavailable"})
+    with pytest.raises(ocr.OCRUnavailableError):
+        extract_document_text(payload, "scan.pdf")
+
+
+def test_sparse_pdf_ocr_failure_cannot_report_partial_success(monkeypatch):
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((40, 40), "Header")
+        payload = doc.tobytes()
+    monkeypatch.setattr(ocr, "get_ocr_status", lambda: {"available": True})
+    monkeypatch.setattr(ocr, "_configure_pytesseract", lambda _: None)
+    def fail_ocr(*args):
+        raise OCRInputError("OCR timed out")
+    monkeypatch.setattr(ocr, "_ocr_image", fail_ocr)
+    with pytest.raises(OCRInputError, match="timed out"):
+        extract_document_text(payload, "scan.pdf")
+
+
+def test_multipage_tiff_scans_all_frames(monkeypatch):
+    payload = BytesIO()
+    Image.new("RGB", (60, 60), "white").save(payload, format="TIFF", save_all=True,
+                                              append_images=[Image.new("RGB", (60, 60), "black")])
+    monkeypatch.setattr(ocr, "get_ocr_status", lambda: {"available": True})
+    monkeypatch.setattr(ocr, "_configure_pytesseract", lambda _: None)
+    monkeypatch.setattr(ocr, "_ocr_image", lambda image, _: "first" if image.getpixel((0, 0)) == (255, 255, 255) else "second")
+    result = extract_document_text(payload.getvalue(), "scan.tiff")
+    assert result.page_count == 2
+    assert result.text == "first\nsecond"

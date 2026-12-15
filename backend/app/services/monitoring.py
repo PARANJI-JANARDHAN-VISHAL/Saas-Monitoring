@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List
@@ -53,7 +54,11 @@ def ensure_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-async def log_event(event_data: EventModel) -> bool:
+async def log_event(
+    event_data: EventModel,
+    *,
+    preserve_ingestion_timestamp: bool = False,
+) -> bool:
     """Persist an event. Returns False when the event_id already exists.
 
     Endpoint-sourced fields (user/device/source) must be assigned by the caller
@@ -65,7 +70,10 @@ async def log_event(event_data: EventModel) -> bool:
 
     document = event_data.model_dump()
     document["timestamp"] = ensure_utc(document["timestamp"])
-    document["ingestion_timestamp"] = datetime.now(timezone.utc)
+    if not preserve_ingestion_timestamp or document.get("ingestion_timestamp") is None:
+        document["ingestion_timestamp"] = datetime.now(timezone.utc)
+    else:
+        document["ingestion_timestamp"] = ensure_utc(document["ingestion_timestamp"])
     if document.get("metadata") is not None:
         document["metadata"] = sanitize_metadata(document["metadata"])
     document = normalize_event_document(document)
@@ -84,8 +92,9 @@ async def persist_files(files_data: List[Dict[str, Any]]) -> int:
     db = get_database()
     if db is None:
         raise RuntimeError("Database connection not established")
-    count = 0
-    for item in files_data:
+    semaphore = asyncio.Semaphore(25)
+
+    async def persist_one(item: Dict[str, Any]) -> None:
         owner_email = None
         if item.get("owners"):
             owner_email = item["owners"][0].get("emailAddress")
@@ -108,16 +117,28 @@ async def persist_files(files_data: List[Dict[str, Any]]) -> int:
             container_id=item.get("container_id") or item.get("_folder_id") or item.get("folder_id") or item.get("drive_id"),
             web_url=item.get("webUrl"),
         )
-        document = file_model.model_dump()
+        # Refresh provider metadata without overwriting analysis results on existing files.
+        # Initialize analysis fields only when inserting a new file.
+        document = file_model.model_dump(exclude_unset=True)
+        document["retrieved_timestamp"] = file_model.retrieved_timestamp
         document["folder_id"] = item.get("_folder_id") or item.get("folder_id")
         document["available"] = True
-        await db.files.update_one(
-            {"file_id": file_model.file_id, "source": file_model.source},
-            {"$set": {key: value for key, value in document.items() if value is not None}},
-            upsert=True,
-        )
-        count += 1
-    return count
+        async with semaphore:
+            await db.files.update_one(
+                {"file_id": file_model.file_id, "source": file_model.source},
+                {
+                    "$set": {key: value for key, value in document.items() if value is not None},
+                    "$setOnInsert": {
+                        "analysis_status": file_model.analysis_status,
+                        "vector_indexed": file_model.vector_indexed,
+                        "sharing_scope": file_model.sharing_scope,
+                    },
+                },
+                upsert=True,
+            )
+
+    await asyncio.gather(*(persist_one(item) for item in files_data))
+    return len(files_data)
 
 
 async def persist_user(user_data: Dict[str, Any]) -> None:

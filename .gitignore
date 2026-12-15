@@ -10,6 +10,11 @@ credentials/
 credentials/credentials.json
 credentials/token.json
 .pytest_cache/
+.pytest-*/
+.phase-b-pytest-temp/
+tmp/
+experiments/datasets/extracted_for_drive_upload/
+experiments/datasets/SaaS_Security_Monitor_Datasets.zip
 node_modules/
 dist/
 *.log

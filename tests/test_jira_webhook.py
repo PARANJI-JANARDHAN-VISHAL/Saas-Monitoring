@@ -89,6 +89,47 @@ async def test_jira_webhook_auth_failures_malformed_and_query_secret_rejection(c
 
 
 @pytest.mark.asyncio
+async def test_jira_webhook_hmac_uses_exact_raw_body_without_timestamp_header(client, monkeypatch):
+    """Jira's signed payload timestamp is valid without a timestamp HTTP header; HMAC covers exact bytes."""
+    monkeypatch.setenv("JIRA_WEBHOOK_SECRET", TEST_JIRA_SECRET)
+    now_ms = int(time.time() * 1000)
+    # Deliberately retain whitespace and UTF-8 bytes so signing a re-serialized
+    # JSON object would produce a different signature.
+    raw_body = (
+        '{ "webhookEvent" : "project_created", "timestamp" : '
+        f'{now_ms}, "project" : {{"id":"10011","key":"RAW","name":"Café"}} }}'
+    ).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "X-Hub-Signature": compute_jira_signature(TEST_JIRA_SECRET, raw_body),
+        "X-Atlassian-Webhook-Identifier": "jira-raw-body-test",
+    }
+    assert "X-Timestamp" not in headers
+
+    accepted = await client.post("/api/webhooks/jira", content=raw_body, headers=headers)
+    assert accepted.status_code == 200
+    assert accepted.json()["status"] == "ingested"
+
+    # Reusing the signature with even a one-byte-different body must fail.
+    changed_body = raw_body.replace(b"RAW", b"TAMPERED")
+    rejected = await client.post("/api/webhooks/jira", content=changed_body, headers=headers)
+    assert rejected.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signature", ["sha1=deadbeef", "sha256=not-hex", "sha256="])
+async def test_jira_webhook_rejects_malformed_hub_signature_headers(client, monkeypatch, signature):
+    """Only a well-formed Jira Cloud SHA-256 signature header is accepted."""
+    monkeypatch.setenv("JIRA_WEBHOOK_SECRET", TEST_JIRA_SECRET)
+    payload = {"webhookEvent": "jira:issue_created", "timestamp": int(time.time() * 1000)}
+    raw_body, headers = _signed_jira(payload)
+    headers["X-Hub-Signature"] = signature
+
+    response = await client.post("/api/webhooks/jira", content=raw_body, headers=headers)
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
 async def test_jira_webhook_enforces_https_in_production(client, monkeypatch):
     """In production mode, plaintext HTTP requests are rejected with 403 while X-Forwarded-Proto: https succeeds."""
     from app.core.config import settings

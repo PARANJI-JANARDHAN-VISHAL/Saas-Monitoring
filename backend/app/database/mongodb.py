@@ -193,6 +193,9 @@ INDEX_DEFINITIONS: dict[str, list[IndexModel]] = {
         ),
         IndexModel([("user_id", ASCENDING)]),
     ],
+    "inline_evaluation_nonces": [
+        IndexModel([("expires_at", ASCENDING)], expireAfterSeconds=0, name="inline_evaluation_nonces_ttl_idx"),
+    ],
 }
 
 

@@ -52,6 +52,39 @@ def test_risk_categories():
     assert determine_overall_risk_category(80) == "CRITICAL"
 
 
+@pytest.mark.asyncio
+async def test_critical_credential_policy_and_event_binding(db):
+    await db.events.insert_one({"event_id": "cred-event", "user_id": "cred-user", "source": "privacy_scan"})
+    await db.pii_findings.insert_one({"finding_id": "cred-finding", "user_id": "cred-user",
+                                      "event_id": "cred-event", "sensitivity_score": 10,
+                                      "critical_credentials_detected": True})
+    assessment = await analyze_risk(RiskAssessmentRequest(user_id="cred-user", event_id="cred-event",
+                                                          privacy_finding_id="cred-finding"))
+    assert assessment.privacy_score == 10
+    assert assessment.combined_score == 80
+    assert assessment.risk_category == "CRITICAL"
+    assert "CRITICAL_CREDENTIAL_DETECTED" in assessment.risk_factors
+    with pytest.raises(ValueError, match="specified event"):
+        await analyze_risk(RiskAssessmentRequest(user_id="cred-user", event_id="different-event",
+                                                privacy_finding_id="cred-finding"))
+
+
+@pytest.mark.asyncio
+async def test_sensitive_external_share_uses_scoped_file_context(db):
+    await db.files.insert_many([
+        {"file_id": "shared-drive", "provider_file_id": "item-1", "source": "google_drive",
+         "sensitivity_score": 30, "sharing_scope": "external"},
+        {"file_id": "onedrive_item-1", "provider_file_id": "item-1", "source": "onedrive",
+         "sensitivity_score": 0, "sharing_scope": "private"},
+    ])
+    await db.events.insert_one({"event_id": "share-event", "user_id": "share-user", "source": "provider_api",
+                                "saas_app": "google_drive", "resource_id": "item-1", "action": "SHARE"})
+    assessment = await analyze_risk(RiskAssessmentRequest(user_id="share-user", event_id="share-event"))
+    assert assessment.privacy_score == 30
+    assert assessment.combined_score >= 50
+    assert "CONTEXTUAL_LEAKAGE_RISK" in assessment.risk_factors
+
+
 def test_endpoint_signal_tolerates_null_application():
     # Persisted endpoint events store application=null when the agent has no
     # application metadata. Signal derivation must not fail on that shape.

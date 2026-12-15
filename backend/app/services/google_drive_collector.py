@@ -1095,7 +1095,8 @@ async def get_collector_health(db=None) -> dict[str, Any]:
         top_status = "partial"
     else:
         top_status = "degraded"
-    return {"status": top_status, "configured_accounts": len(accounts), "accounts": output, "limitations": _LIMITATIONS}
+    return {"status": top_status, "oauth_configured": is_oauth_configured(),
+            "configured_accounts": len(accounts), "accounts": output, "limitations": _LIMITATIONS}
 
 
 _LIMITATIONS = [

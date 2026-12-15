@@ -244,6 +244,10 @@ class MockCollection:
         if "_id" not in d:
             d["_id"] = str(ObjectId())
 
+        if self.name == "inline_evaluation_nonces" and any(existing.get("_id") == d["_id"] for existing in self.docs):
+            from pymongo.errors import DuplicateKeyError
+            raise DuplicateKeyError("E11000 duplicate key error collection: inline_evaluation_nonces index: _id")
+
         # Enforce unique index simulation for mock
         if self.name == "alerts" and "dedupe_key" in d and d["dedupe_key"]:
             if any(existing.get("dedupe_key") == d["dedupe_key"] for existing in self.docs):

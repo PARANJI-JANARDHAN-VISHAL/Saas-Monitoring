@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     # secret-file path and GOOGLE_DRIVE_FOLDER_ID to the approved shared folder.
     GOOGLE_APPLICATION_CREDENTIALS: str = ""
     GOOGLE_DRIVE_FOLDER_ID: str = ""
+    GOOGLE_DRIVE_FOLDER_MONITOR_ENABLED: bool = True
+    GOOGLE_DRIVE_FOLDER_MONITOR_INTERVAL_SECONDS: int = 300
 
     # Separate user-authorized Google Drive activity collector. The account
     # email is only an OAuth allowlist guard; stable storage keys use OIDC sub.
@@ -64,6 +66,9 @@ class Settings(BaseSettings):
     # PII engine selection: auto | presidio | regex
     PII_ENGINE: str = "auto"
     PII_MAX_TEXT_LENGTH: int = 100000
+    # Large cloud documents are analyzed in bounded chunks. This caps expanded
+    # text size before analysis to avoid unbounded memory use from office files.
+    PII_MAX_FILE_TEXT_LENGTH: int = 2000000
 
     # Vector metadata database (Pinecone integration with persistent local fallback)
     PINECONE_API_KEY: str = ""

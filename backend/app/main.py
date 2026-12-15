@@ -56,6 +56,7 @@ async def lifespan(app: FastAPI):
     scheduler_task = None
     graph_delta_task = None
     google_drive_activity_task = None
+    drive_folder_task = None
     if settings.APP_ENV != "test":
         import threading
         from app.privacy.ocr import _resolve_tesseract_cmd
@@ -76,6 +77,11 @@ async def lifespan(app: FastAPI):
         scheduler_task = asyncio.create_task(
             periodic_offline_scheduler(interval_seconds=1800, stop_event=scheduler_stop)
         )
+        if settings.GOOGLE_DRIVE_FOLDER_MONITOR_ENABLED:
+            from app.services.drive_snapshot_monitor import periodic_drive_snapshot
+            drive_folder_task = asyncio.create_task(periodic_drive_snapshot(
+                scheduler_stop, settings.GOOGLE_DRIVE_FOLDER_MONITOR_INTERVAL_SECONDS,
+            ))
         if settings.GRAPH_DELTA_SYNC_ENABLED:
             graph_delta_task = asyncio.create_task(
                 periodic_graph_delta_scheduler(
@@ -94,6 +100,15 @@ async def lifespan(app: FastAPI):
     logger.info("API startup complete for environment '%s'", settings.APP_ENV)
     yield
     scheduler_stop.set()
+    if drive_folder_task is not None:
+        try:
+            await asyncio.wait_for(drive_folder_task, timeout=10.0)
+        except asyncio.TimeoutError:
+            drive_folder_task.cancel()
+            try:
+                await drive_folder_task
+            except asyncio.CancelledError:
+                pass
     if graph_delta_task is not None:
         try:
             await asyncio.wait_for(graph_delta_task, timeout=10.0)
@@ -183,6 +198,8 @@ app.include_router(relationships.router, prefix=settings.API_V1_STR, tags=["rela
 app.include_router(system.router, prefix=settings.API_V1_STR, tags=["system"])
 app.include_router(webhooks.router, prefix=settings.API_V1_STR + "/webhooks", tags=["webhooks"])
 app.include_router(google_drive_activity.router, prefix=settings.API_V1_STR + "/google-drive", tags=["google-drive-activity"])
+from app.api import provider_identities
+app.include_router(provider_identities.router, prefix=settings.API_V1_STR + "/provider-identities", tags=["provider-identities"])
 
 
 @app.head("/", include_in_schema=False)
