@@ -30,7 +30,7 @@ from app.core.config import settings
 from app.models.cloud_activity import CollectionMethod, EventOrigin
 from app.models.event import ActionEnum, EventModel
 from app.services.event_metadata_sanitizer import sanitize_event_field
-from app.services.provider_identity import account_namespace, jira_site_identity, resolve_provider_identity
+from app.services.provider_identity import account_namespace, jira_webhook_site, resolve_provider_identity
 
 logger = logging.getLogger(__name__)
 
@@ -251,7 +251,7 @@ async def normalize_jira_webhook_payload(
     identity_verified = False
     identity_status = "UNVERIFIED"
     identity_reason = "missing_jira_actor"
-    site = jira_site_identity(getattr(settings, "JIRA_BASE_URL", ""))
+    site = jira_webhook_site(getattr(settings, "JIRA_BASE_URL", ""), payload)
     namespace = account_namespace("jira", site) if site else None
 
     # Strict identity rule: only bind internal user_id when an explicit verified

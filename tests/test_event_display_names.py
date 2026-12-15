@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.api.events import event_views
-from app.services.provider_identity import jira_site_identity
+from app.services.provider_identity import jira_site_identity, jira_webhook_site
 
 
 @pytest.mark.asyncio
@@ -23,6 +23,12 @@ def test_jira_site_identity_requires_https_and_uses_origin():
     assert jira_site_identity("https://Example.atlassian.net/rest/api/3") == "https://example.atlassian.net"
     assert jira_site_identity("http://example.atlassian.net") is None
     assert jira_site_identity("https://user:pass@example.atlassian.net") is None
+
+
+def test_jira_webhook_uses_signed_cloud_issue_origin_when_unconfigured():
+    assert jira_webhook_site("", {"issue": {"self": "https://example.atlassian.net/rest/api/3/issue/12"}}) == "https://example.atlassian.net"
+    assert jira_webhook_site("", {"issue": {"self": "https://evil.example/rest/api/3/issue/12"}}) is None
+    assert jira_webhook_site("https://configured.atlassian.net", {"issue": {"self": "https://other.atlassian.net/issue/12"}}) == "https://configured.atlassian.net"
 
 
 @pytest.mark.asyncio

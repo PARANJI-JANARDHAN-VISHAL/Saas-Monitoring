@@ -21,6 +21,18 @@ def jira_site_identity(base_url: str) -> Optional[str]:
         return None
 
 
+def jira_webhook_site(configured_url: str, payload: dict) -> Optional[str]:
+    """Use the configured site or the signed Jira Cloud issue's site origin."""
+    configured = jira_site_identity(configured_url)
+    if configured:
+        return configured
+    issue = payload.get("issue") if isinstance(payload.get("issue"), dict) else {}
+    candidate = jira_site_identity(str(issue.get("self") or ""))
+    if candidate and (urlsplit(candidate).hostname or "").endswith(".atlassian.net"):
+        return candidate
+    return None
+
+
 def account_namespace(provider: str, stable_account_id: str) -> str:
     """Return a stable opaque namespace without retaining the raw account ID."""
     if not isinstance(provider, str) or not isinstance(stable_account_id, str):
