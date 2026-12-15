@@ -244,6 +244,16 @@ async def normalize_slack_event_callback(
 
     slack_type = str(event_obj.get("type") or "").strip().lower()
     action = SUPPORTED_SLACK_EVENT_ACTIONS.get(slack_type)
+    if slack_type == "message":
+        # Explicit opt-in only. Slack's message.channels events can include text.
+        # Accept ordinary public-channel posts and replies, retaining metadata only.
+        if (not getattr(settings, "SLACK_PUBLIC_MESSAGE_METADATA_ENABLED", False)
+                or event_obj.get("channel_type") != "channel"
+                or event_obj.get("subtype") or event_obj.get("bot_id")
+                or not isinstance(event_obj.get("user"), str)
+                or not isinstance(event_obj.get("channel"), str)):
+            return None
+        action = ActionEnum.MODIFY
     if action is None:
         return None
 

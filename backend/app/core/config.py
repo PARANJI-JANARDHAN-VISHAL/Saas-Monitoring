@@ -96,6 +96,8 @@ class Settings(BaseSettings):
     SLACK_SIGNING_SECRET: str = ""
     # Optional bot token with users:read for provider-reported actor names.
     SLACK_BOT_TOKEN: str = ""
+    # Opt in to public-channel message activity metadata. Message content is discarded.
+    SLACK_PUBLIC_MESSAGE_METADATA_ENABLED: bool = False
     SLACK_WEBHOOK_TOLERANCE_SECONDS: int = 300
     JIRA_BASE_URL: str = ""
     JIRA_EMAIL: str = ""
