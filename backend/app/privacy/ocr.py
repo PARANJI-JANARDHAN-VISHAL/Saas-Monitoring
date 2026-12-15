@@ -16,6 +16,7 @@ import threading
 from typing import Any
 
 from app.core.config import settings
+from app.core.memory import release_temporary_memory
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +126,10 @@ def extract_document_text(payload: bytes, filename: str | None) -> OCRExtraction
     # PDF rasterization and Tesseract can each allocate large buffers. Serialize
     # scans across uploads and cloud analysis in the web process.
     with _document_scan_lock:
-        return _extract_document_text(payload, filename)
+        try:
+            return _extract_document_text(payload, filename)
+        finally:
+            release_temporary_memory()
 
 
 def _extract_document_text(payload: bytes, filename: str | None) -> OCRExtraction:

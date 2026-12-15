@@ -177,6 +177,14 @@ class TestVectorMetadataService:
 
 
 class TestOfflineAnalysisPipeline:
+    def test_analysis_heartbeat_distinguishes_live_and_interrupted_jobs(self):
+        from app.services.offline_analysis import _job_is_stale
+
+        now = datetime.now(timezone.utc)
+        assert not _job_is_stale({"heartbeat_at": now - timedelta(seconds=30)}, now)
+        assert _job_is_stale({"heartbeat_at": now - timedelta(seconds=121)}, now)
+        assert _job_is_stale({"started_at": now - timedelta(minutes=16)}, now)
+
     def test_ocr_error_preserves_actionable_reason(self, monkeypatch):
         from app.privacy.ocr import OCRInputError
 

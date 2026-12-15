@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 import uuid
 
 from app.core.config import settings
+from app.core.memory import release_temporary_memory
 from app.database.mongodb import get_database
 from app.metadata.vector import build_metadata_vector_text, vector_service
 from app.privacy.extractors import ContentExtractionError, extract_file_content
@@ -309,9 +310,16 @@ async def periodic_offline_scheduler(
         except asyncio.TimeoutError:
             pass
     while stop_event is None or not stop_event.is_set():
+        active = None
         try:
             db = get_database()
             if db is not None:
+                active = await db.analysis_jobs.find_one({"status": "RUNNING"})
+                if active and _job_is_stale(active, datetime.now(timezone.utc)):
+                    # Resume incrementally after a worker restart. Completed files
+                    # are retained even if the interrupted run was forced.
+                    await start_offline_analysis_job(user_id=active.get("user_id") or "system-scheduler",
+                        file_ids=active.get("file_ids") or None, force_reanalyze=False)
                 pending_count = await db.files.count_documents(
                     {
                         "available": {"$ne": False},
@@ -331,7 +339,7 @@ async def periodic_offline_scheduler(
 
         if stop_event is not None:
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+                await asyncio.wait_for(stop_event.wait(), timeout=min(interval_seconds, 30) if active else interval_seconds)
             except asyncio.TimeoutError:
                 continue
         else:
@@ -399,10 +407,11 @@ async def _run_offline_analysis_locked(
 
             if last_analyzed_at >= modified_time:
                 # File has not changed since last analysis; ensure vector indexed
-                try:
-                    await asyncio.to_thread(vector_service.index_file, file_id, file_doc)
-                except Exception:
-                    logger.exception("Vector refresh failed for unchanged file %s", file_id)
+                if not file_doc.get("vector_indexed"):
+                    try:
+                        await asyncio.to_thread(vector_service.index_file, file_id, file_doc)
+                    except Exception:
+                        logger.exception("Vector refresh failed for unchanged file %s", file_id)
                 skipped += 1
                 if (file_doc.get("sensitivity_score") or 0) >= 60:
                     high_risk_count += 1
@@ -642,6 +651,8 @@ async def _run_offline_analysis_locked(
                     {"job_id": job_id},
                     {"$set": {"failed": failed}},
                 )
+        finally:
+            await asyncio.to_thread(release_temporary_memory)
 
     result = {
         "job_id": job_id,
