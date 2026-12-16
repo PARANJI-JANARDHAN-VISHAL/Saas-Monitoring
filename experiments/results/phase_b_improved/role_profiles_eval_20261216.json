@@ -1,0 +1,123 @@
+{
+  "timestamp_utc": "2026-12-16T13:10:01.579682+00:00",
+  "role_eval": {
+    "cases": 11616,
+    "category_cases": 11520,
+    "abstention_and_unverified_controls": 96,
+    "overall": {
+      "cases": 11616,
+      "tp": 7584,
+      "fp": 0,
+      "tn": 4032,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "accuracy": 1.0
+    },
+    "by_role": {
+      "DEVELOPER": {
+        "cases": 3840,
+        "tp": 2304,
+        "fp": 0,
+        "tn": 1536,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "HR": {
+        "cases": 3840,
+        "tp": 2784,
+        "fp": 0,
+        "tn": 1056,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "FINANCE": {
+        "cases": 3840,
+        "tp": 2496,
+        "fp": 0,
+        "tn": 1344,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      }
+    },
+    "by_source": {
+      "provider_api": {
+        "cases": 1936,
+        "tp": 1264,
+        "fp": 0,
+        "tn": 672,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "provider_webhook": {
+        "cases": 1936,
+        "tp": 1264,
+        "fp": 0,
+        "tn": 672,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "saas_proxy": {
+        "cases": 1936,
+        "tp": 1264,
+        "fp": 0,
+        "tn": 672,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "endpoint_agent": {
+        "cases": 1936,
+        "tp": 1264,
+        "fp": 0,
+        "tn": 672,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "sensitive_files": {
+        "cases": 1936,
+        "tp": 1264,
+        "fp": 0,
+        "tn": 672,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "application_action": {
+        "cases": 1936,
+        "tp": 1264,
+        "fp": 0,
+        "tn": 672,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      }
+    },
+    "scope": "Synthetic conformance sweep derived from the configured role vocabulary; it is not a population/generalization estimate."
+  }
+}

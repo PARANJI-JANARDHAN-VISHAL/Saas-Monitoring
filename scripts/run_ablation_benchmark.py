@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+import logging
 from pathlib import Path
 import sys
 
@@ -17,7 +18,7 @@ import sys
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR / "backend"))
 
-from app.experiments.dataset import generate_benchmark_dataset
+from app.experiments.dataset import generate_benchmark_dataset, generate_generalization_datasets
 from app.experiments.runner import AblationBenchmarkRunner
 
 
@@ -90,7 +91,13 @@ def main():
     parser.add_argument(
         "--generalize",
         action="store_true",
-        help="Run independent C1-C6 generalization evaluation across 10 diverse synthetic datasets",
+        help="Run C1-C6 evaluation across the synthetic scenario families",
+    )
+    parser.add_argument(
+        "--replicates",
+        type=int,
+        default=1,
+        help="Seeded repetitions of the 10 scenario families (1-20; use with --generalize)",
     )
     parser.add_argument(
         "--output-dir",
@@ -103,10 +110,16 @@ def main():
     output_dir = Path(args.output_dir)
 
     if args.generalize:
-        print("\n[+] Running Independent C1-C6 Generalization Suite across 10 diverse datasets...")
+        if not 1 <= args.replicates <= 20:
+            parser.error("--replicates must be between 1 and 20")
+        scenarios = generate_generalization_datasets(replicates=args.replicates)
+        # The detector intentionally emits a WARNING for each synthetic attack;
+        # suppress those per-event messages during aggregate benchmark runs.
+        logging.disable(logging.WARNING)
+        print(f"\n[+] Running C1-C6 evaluation across 10 scenario families × {args.replicates} seeded replicates...")
         runner = AblationBenchmarkRunner(seed=args.seed)
-        gen_report = runner.run_generalization_suite()
-        print(f"[+] Evaluated {gen_report.num_datasets} distinct datasets ({gen_report.total_events_across_datasets} total events):")
+        gen_report = runner.run_generalization_suite(scenarios=scenarios)
+        print(f"[+] Evaluated {gen_report.num_datasets} scenario instances ({gen_report.total_events_across_datasets} total events):")
         for ds in gen_report.dataset_summaries:
             print(f"    - {ds['dataset_id']}: N={ds['events']} (pos={ds['anomalies']}, neg={ds['benign']}, cross_cloud={ds['cross_cloud']}, users={ds['unique_users']})")
         print("\n[+] Aggregated C1-C6 Results (Confusion Matrix Totals, Mean +/- Std, 95% Student's-t CI):")

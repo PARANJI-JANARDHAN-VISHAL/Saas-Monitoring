@@ -396,3 +396,14 @@ def test_ten_distinct_generalization_datasets_and_statistics():
     assert std == pytest.approx(0.1, abs=1e-4)
     assert lo < mean < hi
 
+
+def test_generalization_seed_replicates_expand_scenario_instances_deterministically():
+    first = generate_generalization_datasets(replicates=3)
+    second = generate_generalization_datasets(replicates=3)
+    assert len(first) == len(second) == 30
+    assert [d.dataset_id for d in first] == [d.dataset_id for d in second]
+    assert [d.seed for d in first] == [d.seed for d in second]
+    assert first[0].dataset_id == "DS01_Baseline_Paper_Mix"
+    assert first[10].dataset_id.endswith("R02")
+    assert first[0].events[0].event_id == second[0].events[0].event_id
+

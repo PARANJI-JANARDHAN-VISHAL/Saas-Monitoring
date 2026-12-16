@@ -1,0 +1,214 @@
+{
+  "timestamp_utc": "2026-12-16T13:11:15.518488+00:00",
+  "pii_engine": "presidio",
+  "ocr_engine": "5.5.3.20260724",
+  "ocr": {
+    "png": {
+      "documents": 100,
+      "native_text_only": {
+        "tp": 0,
+        "fp": 0,
+        "tn": 50,
+        "fn": 50,
+        "precision": 0,
+        "recall": 0.0,
+        "f1": 0,
+        "accuracy": 0.5
+      },
+      "ocr_then_pii": {
+        "tp": 50,
+        "fp": 0,
+        "tn": 50,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "extraction_failures": 0,
+      "character_error_rate_successful": 0.2226,
+      "shared_type_document_micro": {
+        "tp": 129,
+        "fp": 19,
+        "tn": 329,
+        "fn": 23,
+        "precision": 0.8716,
+        "recall": 0.8487,
+        "f1": 0.86,
+        "accuracy": 0.916
+      },
+      "shared_type_document_metrics": {
+        "CREDIT_CARD": {
+          "tp": 6,
+          "fp": 0,
+          "tn": 87,
+          "fn": 7,
+          "precision": 1.0,
+          "recall": 0.4615,
+          "f1": 0.6316,
+          "accuracy": 0.93
+        },
+        "DATE_TIME": {
+          "tp": 34,
+          "fp": 10,
+          "tn": 53,
+          "fn": 3,
+          "precision": 0.7727,
+          "recall": 0.9189,
+          "f1": 0.8395,
+          "accuracy": 0.87
+        },
+        "EMAIL_ADDRESS": {
+          "tp": 30,
+          "fp": 0,
+          "tn": 68,
+          "fn": 2,
+          "precision": 1.0,
+          "recall": 0.9375,
+          "f1": 0.9677,
+          "accuracy": 0.98
+        },
+        "PERSON": {
+          "tp": 42,
+          "fp": 2,
+          "tn": 53,
+          "fn": 3,
+          "precision": 0.9545,
+          "recall": 0.9333,
+          "f1": 0.9438,
+          "accuracy": 0.95
+        },
+        "PHONE_NUMBER": {
+          "tp": 17,
+          "fp": 7,
+          "tn": 68,
+          "fn": 8,
+          "precision": 0.7083,
+          "recall": 0.68,
+          "f1": 0.6939,
+          "accuracy": 0.85
+        }
+      },
+      "elapsed_seconds": 46.465
+    },
+    "pdf": {
+      "documents": 100,
+      "native_text_only": {
+        "tp": 0,
+        "fp": 0,
+        "tn": 50,
+        "fn": 50,
+        "precision": 0,
+        "recall": 0.0,
+        "f1": 0,
+        "accuracy": 0.5
+      },
+      "ocr_then_pii": {
+        "tp": 50,
+        "fp": 0,
+        "tn": 50,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "accuracy": 1.0
+      },
+      "extraction_failures": 0,
+      "character_error_rate_successful": 0.2223,
+      "shared_type_document_micro": {
+        "tp": 129,
+        "fp": 18,
+        "tn": 330,
+        "fn": 23,
+        "precision": 0.8776,
+        "recall": 0.8487,
+        "f1": 0.8629,
+        "accuracy": 0.918
+      },
+      "shared_type_document_metrics": {
+        "CREDIT_CARD": {
+          "tp": 6,
+          "fp": 0,
+          "tn": 87,
+          "fn": 7,
+          "precision": 1.0,
+          "recall": 0.4615,
+          "f1": 0.6316,
+          "accuracy": 0.93
+        },
+        "DATE_TIME": {
+          "tp": 34,
+          "fp": 9,
+          "tn": 54,
+          "fn": 3,
+          "precision": 0.7907,
+          "recall": 0.9189,
+          "f1": 0.85,
+          "accuracy": 0.88
+        },
+        "EMAIL_ADDRESS": {
+          "tp": 30,
+          "fp": 0,
+          "tn": 68,
+          "fn": 2,
+          "precision": 1.0,
+          "recall": 0.9375,
+          "f1": 0.9677,
+          "accuracy": 0.98
+        },
+        "PERSON": {
+          "tp": 42,
+          "fp": 2,
+          "tn": 53,
+          "fn": 3,
+          "precision": 0.9545,
+          "recall": 0.9333,
+          "f1": 0.9438,
+          "accuracy": 0.95
+        },
+        "PHONE_NUMBER": {
+          "tp": 17,
+          "fp": 7,
+          "tn": 68,
+          "fn": 8,
+          "precision": 0.7083,
+          "recall": 0.68,
+          "f1": 0.6939,
+          "accuracy": 0.85
+        }
+      },
+      "elapsed_seconds": 47.158
+    }
+  },
+  "roles": {
+    "cases": 16,
+    "role_rules": {
+      "tp": 9,
+      "fp": 0,
+      "tn": 7,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "accuracy": 1.0
+    },
+    "baseline_no_role_signal": {
+      "tp": 0,
+      "fp": 0,
+      "tn": 7,
+      "fn": 9,
+      "precision": 0,
+      "recall": 0.0,
+      "f1": 0,
+      "accuracy": 0.4375
+    },
+    "scope": "Hand-authored rule regression cases; not an independent population estimate."
+  },
+  "limitations": [
+    "Synthetic labeled documents and hand-authored role cases.",
+    "Presence of any PII and mapped shared entity types are scored per document, without span matching.",
+    "Shared labels map OpenPII names, email, phone, date and card categories to project labels.",
+    "PNG and PDF versions share source text and are not independent samples.",
+    "No live SaaS traffic or external notification delivery is measured."
+  ]
+}

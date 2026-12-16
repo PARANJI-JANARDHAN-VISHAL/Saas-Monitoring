@@ -99,6 +99,27 @@ def test_regex_engine_detects_identifiers():
     assert "PHONE_NUMBER" in types
 
 
+def test_regex_fallback_detects_contextual_person_and_date_without_bare_number_false_positive():
+    engine = RegexAnalyzerEngine()
+    text = (
+        "Hi Sheila Anoma, call +26 28.246 0883 on 18th October 1982. "
+        "Account reference 1234567890 is not a phone number."
+    )
+    findings = engine.analyze(text)
+    by_type = {item.entity_type: text[item.start:item.end] for item in findings}
+    assert by_type["PERSON"] == "Sheila Anoma"
+    assert by_type["DATE_TIME"] == "18th October 1982"
+    assert by_type["PHONE_NUMBER"] == "+26 28.246 0883"
+    assert "1234567890" not in by_type.values()
+
+
+def test_regex_person_detection_does_not_treat_section_headings_as_names():
+    engine = RegexAnalyzerEngine()
+    text = "Date: April 20th, 1941\nLocation: Hamilton Township\nNext Steps: review policy\nName: Avery Sample is assigned."
+    people = [text[item.start:item.end] for item in engine.analyze(text) if item.entity_type == "PERSON"]
+    assert people == ["Avery Sample"]
+
+
 def test_regex_engine_is_deterministic_and_ignores_empty():
     engine = RegexAnalyzerEngine()
     assert engine.analyze("") == []

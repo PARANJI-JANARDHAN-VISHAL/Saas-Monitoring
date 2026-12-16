@@ -1,0 +1,16 @@
+{
+  "timestamp_utc": "2026-12-16T13:10:01.577681+00:00",
+  "policy_eval": {
+    "cases": 1152,
+    "confusion": {
+      "tp": 576,
+      "fp": 0,
+      "tn": 576,
+      "fn": 0
+    },
+    "precision": 1.0,
+    "recall": 1.0,
+    "accuracy": 1.0,
+    "scope": "Exhaustive conformance test of this project's explicit policy matrix; synthetic contexts, not an estimate of real-world permission detection accuracy."
+  }
+}

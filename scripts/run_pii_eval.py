@@ -41,6 +41,13 @@ class PIISample:
     sample_id: str
     text: str
     expected_entities: Set[str]
+    expected_entity_count: int | None = None
+
+    @property
+    def true_entity_count(self) -> int:
+        # Each current paper-style fixture has one instance of each listed
+        # category. Explicit counts support repeated values in future fixtures.
+        return self.expected_entity_count if self.expected_entity_count is not None else len(self.expected_entities)
 
 
 def build_blind_pii_dataset() -> List[PIISample]:

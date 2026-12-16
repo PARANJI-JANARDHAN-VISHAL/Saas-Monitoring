@@ -12,6 +12,8 @@ from app.privacy.sensitivity import (
 from app.privacy.service import analyze_text
 import pytest
 from scripts.run_pii_eval import TARGET_ENTITIES, build_blind_pii_dataset, evaluate_pii_engine
+from scripts.run_presidio_vs_ollama import evaluate_engine_timed
+from scripts.run_pii_eval import PIISample
 
 
 def test_presidio_50_doc_all_9_entities_and_blind_metrics():
@@ -55,6 +57,18 @@ def test_single_credit_card_preserves_eq1_score_and_triggers_critical_credential
     assert policy["policy_action"] == "BLOCK_CRITICAL_CREDENTIAL"
 
 
+def test_card_ending_context_detects_synthetic_pan_without_matching_generic_ids():
+    engine = PresidioAnalyzerEngine()
+    text = "Your card ending in 38646939070729 is on file."
+
+    cards = [item for item in engine.analyze(text) if item.entity_type == "CREDIT_CARD"]
+    assert len(cards) == 1
+    assert text[cards[0].start:cards[0].end] == "38646939070729"
+
+    unrelated = engine.analyze("Reference number 38646939070729 is on file.")
+    assert "CREDIT_CARD" not in {item.entity_type for item in unrelated}
+
+
 @pytest.mark.asyncio
 async def test_analyze_text_surfaces_critical_credential_policy(db):
     finding = await analyze_text(
@@ -88,6 +102,43 @@ def test_regex_fallback_50_doc_structured_pii():
     for structured in ("AADHAAR", "US_SSN", "CREDIT_CARD", "PASSWORD", "EMAIL_ADDRESS", "PHONE_NUMBER", "IP_ADDRESS"):
         assert metrics["per_entity"][structured]["precision"] == 1.0
         assert metrics["per_entity"][structured]["recall"] == 1.0
+
+
+def test_paper_entity_count_uses_occurrences_and_not_distinct_type_count():
+    from app.privacy.presidio_analyzer import PIIEntity
+
+    sample = PIISample(
+        "REPEATED_EMAILS",
+        "alice@example.com and bob@example.com",
+        {"EMAIL_ADDRESS"},
+        expected_entity_count=2,
+    )
+
+    class _TwoEmails:
+        def analyze(self, text):
+            return [
+                PIIEntity("EMAIL_ADDRESS", 0, 17),
+                PIIEntity("EMAIL_ADDRESS", 22, 37),
+            ]
+
+    result = evaluate_engine_timed(_TwoEmails(), [sample], warmup_count=0)
+
+    assert result["entity_count_accuracy"] == 1.0
+    assert result["per_file"][0]["true_entity_count"] == 2
+    assert result["per_file"][0]["detected_entity_count"] == 2
+
+
+def test_contextual_person_names_are_detected_without_counting_identifier_labels():
+    engine = RegexAnalyzerEngine()
+    text = "Michael Carter authorized vendor access on March 14, 2026."
+    findings = engine.analyze(text)
+    spans = {(item.entity_type, text[item.start:item.end]) for item in findings}
+    assert ("PERSON", "Michael Carter") in spans
+    assert ("DATE_TIME", "March 14, 2026") in spans
+
+    label_text = "Employee UIDAI ID 876543210987 verified."
+    label_findings = engine.analyze(label_text)
+    assert "PERSON" not in {item.entity_type for item in label_findings}
 
 
 @pytest.mark.asyncio

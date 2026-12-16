@@ -1,0 +1,61 @@
+{
+  "benchmark": "ieee_sec_vc_1200_session_proxy_latency",
+  "timestamp_utc": "2026-12-16T11:56:05.848878+00:00",
+  "measurement_type": "real_local_proxy_asgi_in_memory_db",
+  "environment": {
+    "python": "3.12.14",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 186 Stepping 2, GenuineIntel",
+    "cpu_count": 16,
+    "proxy_class": "app.proxy.monitor.APIMonitorProxy",
+    "backend_transport": "httpx.ASGITransport(app=app.main.app)",
+    "database": "in_memory_mock_mongodb"
+  },
+  "parameters": {
+    "warmup_sessions": 25,
+    "total_sessions": 1200,
+    "wall_time_seconds": 18.546,
+    "throughput_sessions_per_sec": 64.71,
+    "error_count": 0,
+    "error_rate_pct": 0.0,
+    "blocked_html_responses": 120,
+    "blocked_json_responses": 120
+  },
+  "latency": {
+    "all_sessions": {
+      "count": 1200,
+      "mean_ms": 14.41,
+      "median_ms": 14.102,
+      "p95_ms": 21.185,
+      "p99_ms": 32.174,
+      "max_ms": 105.454
+    },
+    "allowed_sessions": {
+      "count": 960,
+      "mean_ms": 14.343,
+      "median_ms": 14.288,
+      "p95_ms": 21.291,
+      "p99_ms": 32.405,
+      "max_ms": 105.454
+    },
+    "blocked_sessions": {
+      "count": 240,
+      "mean_ms": 14.678,
+      "median_ms": 13.438,
+      "p95_ms": 20.881,
+      "p99_ms": 26.204,
+      "max_ms": 89.478
+    }
+  },
+  "ieee_paper_reference": {
+    "simulated_sessions": 1200,
+    "avg_end_to_end_latency_ms": 279,
+    "download_burst_block_ms": 180,
+    "cross_domain_alert_ms": 210
+  },
+  "limitations": [
+    "Measured using real APIMonitorProxy.request() + real FastAPI ASGI backend, but with an in-memory MockDatabase and without external WAN RTT to MongoDB Atlas or upstream cloud SaaS endpoints.",
+    "Distributed production deployments add network RTT (~50-200ms) depending on region and upstream SaaS response times."
+  ]
+}

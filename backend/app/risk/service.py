@@ -3,6 +3,7 @@ from typing import Any, Optional
 
 from app.database.mongodb import get_database
 from app.risk.context import recent_context_scores, find_scoped_file
+from app.risk.contextual_leakage import has_contextual_leakage_signal
 from app.risk.factors import generate_risk_explanation
 from app.risk.schemas import RiskAssessmentModel, RiskAssessmentRequest
 from app.risk.scoring import (
@@ -132,12 +133,7 @@ async def analyze_risk(
     if credential_override:
         risk_factors.append("CRITICAL_CREDENTIAL_DETECTED")
         explanation.append("Critical credential policy sets a minimum combined risk of 80/100.")
-    sensitive_context = bool(privacy_finding and (privacy_score >= 20 or credential_override))
-    role_mismatch = bool(anomaly_finding and anomaly_finding.get("role_mismatch"))
-    external_share = bool(event and str(event.get("action", "")).upper() in {"SHARE", "PERMISSION_CHANGE"}
-                          and file_doc and (file_doc.get("sharing_scope") in {"public", "external", "shared_external"}
-                                            or file_doc.get("external_recipients")))
-    if sensitive_context and (role_mismatch or external_share):
+    if has_contextual_leakage_signal(event, file_doc, privacy_finding, anomaly_finding):
         combined_score = max(50.0, combined_score)
         risk_category = determine_overall_risk_category(combined_score)
         risk_factors.append("CONTEXTUAL_LEAKAGE_RISK")

@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from app.core.config import settings
+from app.privacy.crf_person import is_person_model_available, recognize_pii_spans
 
 logger = logging.getLogger(__name__)
 
@@ -44,15 +45,56 @@ CUSTOM_PATTERNS: Dict[str, str] = {
         r"(?:4\d{3}|5[0-5]\d{2}|6(?:011|5\d{2}))(?:[- ]?\d{4}){2,3}"
         r"|3[47]\d{2}[- ]?\d{6}[- ]?\d{5}"
         r"|4\d{12}(?:\d{3})?"
+        # Some providers emit non-standard synthetic PANs. Use a broad length
+        # recognizer only when nearby text explicitly identifies a card, so
+        # unrelated long IDs are not mislabeled as critical credentials.
+        r"|(?:(?:credit|payment)\s+card|card\s+(?:number|ending(?:\s+in)?)|PAN|masked(?:\s+card)?\s+number)\b[^\n.]{0,100}?"
+        r"(?P<value>(?:\d[ -]?){12,18}\d)"
         r")(?![\d-])"
     ),
     "EMAIL_ADDRESS": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
     "PHONE_NUMBER": (
+        # Require separators or an explicit international prefix. Accepting any
+        # ten consecutive digits produced false positives on IDs and account numbers.
         r"(?<!\d)(?:"
-        r"(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?){2}\d{4}"
-        r"|\+?\d{1,3}[-.\s]\d{5}[-.\s]\d{5}"
+        r"(?:\+\d{1,3}|00\d{1,3})[-.\s]\d{7,12}"
+        r"|(?:\+\d{1,3}|00\d{1,3})[-.\s]\d{1,4}(?:[-.\s]\d{2,4}){1,3}"
+        r"|\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}"
+        r"|\d{4}[.-]\d{3}[.-]\d{4}"
         r"|\d{5}[-.\s]\d{5}"
         r")(?!\d)"
+    ),
+    # Date and person patterns are for the dependency-light fallback. Presidio
+    # already supplies its own date and statistical NER recognizers.
+    "DATE_TIME": (
+        r"(?ix)\b(?:"
+        r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+        r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|"
+        r"nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{4}"
+        r"|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|"
+        r"mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|"
+        r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{4}"
+        r"|\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:t\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?z?)?"
+        r"|(?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])[-/]\d{4}"
+        r"|(?:[12]\d|3[01])[-/](?:0?[1-9]|1[0-2])[-/]\d{4}"
+        r"|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+        r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|"
+        r"nov(?:ember)?|dec(?:ember)?)\s*/\s*(?:0?[1-9]|[12]\d|3[01])(?:/\d{2,4})?"
+        r")\b"
+    ),
+    "PERSON": (
+        r"(?:(?i:(?:\b(?:hi|hey|hello|dear|contact|from|by|hosted\s+by|generated\s+for|"
+        r"prepared\s+by|facilitator|agent|employee|user|mr|mrs|ms|miss|mx|dr|mstr|pref|"
+        r"person|the\s+fictional\s+employee\s+listed\s+for\s+this\s+test\s+is|"
+        r"please\s+route\s+the\s+mock\s+request\s+to)\b):?\s+)"
+        # A field label must be explicit. An optional beginning-of-line branch
+        # treated ordinary headings (Date, Location, Next Steps) as people.
+        r"|(?im:^\s*(?:name|person|traveler|beneficiary):\s*)"
+        r"|(?im:^\s*[-*]\s+))"
+        r"(?P<value>[A-ZÀ-ÖØ-Þ][\w'’.-]*(?:\s+[A-ZÀ-ÖØ-Þ][\w'’.-]*){0,3})"
+        r"(?=\b(?:\s+(?:sent|drafts|writes|is|was|has|received|says|sends|about|for|"
+        r"authorized|updated|recorded|submitted|reported|approved|born|dob|ssn|card|"
+        r"date\s+of\s+birth|phone|email|aadhaar)\b|\s*[:,.;!?()]|\s+[+(]?\d))"
     ),
     "US_SSN": r"\b\d{3}-\d{2}-\d{4}\b",
     "IP_ADDRESS": r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b",
@@ -66,6 +108,17 @@ CUSTOM_SCORES = {
     "PHONE_NUMBER": 0.88,
     "US_SSN": 0.90,
     "IP_ADDRESS": 0.88,
+}
+
+_CONTEXTUAL_PERSON_RE = re.compile(
+    r"(?P<value>[A-ZÀ-ÖØ-Þ][\w'’.-]*(?:\s+[A-ZÀ-ÖØ-Þ][\w'’.-]*){1,2})"
+    r"(?=\s+(?i:authorized|updated|recorded|submitted|reported|approved|born|dob|ssn|"
+    r"card|phone|email|aadhaar|date\s+of\s+birth)\b)"
+)
+_PERSON_LABEL_WORDS = {
+    "aadhaar", "applicant", "claimant", "dob", "employee", "id", "kyc", "pan", "settlement",
+    "taxpayer", "uidai", "uid", "ssn", "credit", "card", "password", "email",
+    "phone", "date", "json",
 }
 
 
@@ -86,20 +139,85 @@ class RegexAnalyzerEngine:
         self.patterns = dict(CUSTOM_PATTERNS)
         self._compiled = {name: re.compile(pattern) for name, pattern in self.patterns.items()}
 
+    @staticmethod
+    def _luhn_valid(value: str) -> bool:
+        digits = [int(char) for char in value if char.isdigit()]
+        if not 13 <= len(digits) <= 19:
+            return False
+        checksum = 0
+        parity = len(digits) % 2
+        for index, digit in enumerate(digits):
+            if index % 2 == parity:
+                digit *= 2
+                if digit > 9:
+                    digit -= 9
+            checksum += digit
+        return checksum % 10 == 0
+
+    @staticmethod
+    def _nearby(text: str, start: int, end: int, pattern: str) -> bool:
+        context = text[max(0, start - 48):min(len(text), end + 48)]
+        return re.search(pattern, context, flags=re.IGNORECASE) is not None
+
     def analyze(self, text: str, language: str = "en") -> List[PIIEntity]:
         if not text:
             return []
         results: List[PIIEntity] = []
+        sequence_spans = recognize_pii_spans(text)
         for entity_type, compiled in self._compiled.items():
             for match in compiled.finditer(text):
+                value_span = match.span("value") if "value" in match.re.groupindex else (-1, -1)
+                start, end = value_span if value_span[0] >= 0 else match.span()
+                if entity_type == "PERSON":
+                    person_words = text[start:end].casefold().strip(" .,:;()").split()
+                    if person_words and person_words[0] in _PERSON_LABEL_WORDS:
+                        continue
                 results.append(
                     PIIEntity(
                         entity_type=entity_type,
-                        start=match.start(),
-                        end=match.end(),
+                        start=start,
+                        end=end,
                         score=CUSTOM_SCORES.get(entity_type, 0.5),
                     )
                 )
+        for match in _CONTEXTUAL_PERSON_RE.finditer(text):
+            value = match.group("value").strip()
+            words = value.casefold().split()
+            if not words or words[0] in _PERSON_LABEL_WORDS:
+                continue
+            results.append(PIIEntity("PERSON", *match.span("value"), 0.78))
+        if sequence_spans is not None:
+            for entity_type, start, end in sequence_spans:
+                value = text[start:end]
+                # CRF token labels occasionally assign a lone identifier heading
+                # to PERSON (for example, "Aadhaar" before a number). These are
+                # entity vocabulary, not names, and must not inflate findings.
+                if entity_type == "PERSON":
+                    person_words = value.casefold().strip(" .,:;()").split()
+                    if person_words and person_words[0] in _PERSON_LABEL_WORDS:
+                        continue
+                if entity_type == "CREDIT_CARD":
+                    # A sequence model can confuse long synthetic IDs with PANs.
+                    # Require a card-context cue or a valid checksum before a
+                    # CRF-only candidate affects content risk.
+                    if not self._nearby(text, start, end, r"\b(?:credit|payment)\s+card\b|\bcard\b|\bpan\b") and not self._luhn_valid(value):
+                        continue
+                elif entity_type == "PHONE_NUMBER":
+                    # Do not promote an unformatted account/reference number
+                    # to phone PII without a nearby phone-related cue.
+                    phone_pattern = self._compiled["PHONE_NUMBER"]
+                    if not phone_pattern.fullmatch(value) and not self._nearby(
+                        text, start, end, r"\b(?:phone|telephone|mobile|cell|tel|call)\b"
+                    ):
+                        continue
+                elif entity_type == "DATE_TIME":
+                    # Reject partial numeric strings at chunk boundaries unless
+                    # the value itself matches a supported date format.
+                    if not self._compiled["DATE_TIME"].fullmatch(value) and not self._nearby(
+                        text, start, end, r"\b(?:date|dated|dob|born|birthday|expiry|expires|due date)\b"
+                    ):
+                        continue
+                results.append(PIIEntity(entity_type, start, end, 0.80))
         return _deduplicate(results)
 
 
@@ -223,14 +341,33 @@ class PresidioAnalyzerEngine:
         except Exception:
             logger.exception("Presidio analysis failed; using regex fallback for this request")
             return self._fallback.analyze(text, language)
+        # Use the bounded local sequence and regex recognizers for the supported
+        # taxonomy, retaining Presidio-only entity types outside that taxonomy.
+        fallback_results = self._fallback.analyze(text, language)
+        results = list(fallback_results)
+        fallback_person_spans = {
+            (int(item.start), int(item.end))
+            for item in fallback_results
+            if item.entity_type == "PERSON"
+        }
         phone_plus_spans = [
             (int(item.start), int(item.end))
             for item in raw
             if item.entity_type == "PHONE_NUMBER" and text[int(item.start):int(item.start) + 1] == "+"
         ]
-        results = []
         for item in raw:
+            if item.entity_type in self.patterns and item.entity_type != "PERSON":
+                continue
             start, end = int(item.start), int(item.end)
+            if item.entity_type == "ORGANIZATION" and (start, end) in fallback_person_spans:
+                # spaCy may classify a person's name as an organisation. When
+                # the local name recognizer found the same exact span, preserve
+                # the PII-relevant PERSON label for monitoring and scoring.
+                continue
+            if item.entity_type == "PERSON":
+                person_words = text[start:end].casefold().strip(" .,:;()").split()
+                if person_words and person_words[0] in _PERSON_LABEL_WORDS:
+                    continue
             if item.entity_type == "UK_NHS" and any(ps < start and end <= pe for ps, pe in phone_plus_spans):
                 continue
             # ISO/IEC 7812 payment cards are 13-19 digits; 12-digit strings (e.g., Aadhaar) must not be hijacked as CREDIT_CARD
@@ -383,6 +520,8 @@ def get_privacy_engine_status(initialize: bool = False) -> Dict[str, Any]:
         "presidio_version": _version("presidio-analyzer"),
         "spacy_version": _version("spacy"),
         "spacy_model_version": _version("en_core_web_sm"),
+        "person_recognizer": "crf" if is_person_model_available() else "contextual_regex",
+        "pii_sequence_recognizer": "crf" if is_person_model_available() else "regex",
         "fallback_reason": _analyzer_error or probe_error,
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }

@@ -1,0 +1,87 @@
+{
+  "timestamp_utc": "2026-12-16T16:14:18.580262+00:00",
+  "scoring": "Character-level micro coverage over supported PII types; exact spans and document presence are supplementary.",
+  "dataset_provenance": "Dataset and split provenance are recorded in each source row.",
+  "results": {
+    "regex": {
+      "dataset": "openpii_validation_positive_fresh_20261216.jsonl",
+      "records": 1127,
+      "documents_with_supported_pii": 1127,
+      "supported_gold_entities": 3982,
+      "ignored_gold_entities_outside_shared_taxonomy": 0,
+      "character_micro": {
+        "tp_characters": 55080,
+        "fp_characters": 5878,
+        "fn_characters": 5958,
+        "tn_characters": 2178594,
+        "precision": 0.9036,
+        "recall": 0.9024,
+        "f1": 0.903
+      },
+      "character_by_type": {
+        "CREDIT_CARD": {
+          "tp_characters": 2790,
+          "fp_characters": 40,
+          "fn_characters": 1965,
+          "tn_characters": 444307,
+          "precision": 0.9859,
+          "recall": 0.5868,
+          "f1": 0.7357
+        },
+        "DATE_TIME": {
+          "tp_characters": 14803,
+          "fp_characters": 59,
+          "fn_characters": 949,
+          "tn_characters": 433291,
+          "precision": 0.996,
+          "recall": 0.9398,
+          "f1": 0.9671
+        },
+        "EMAIL_ADDRESS": {
+          "tp_characters": 11409,
+          "fp_characters": 99,
+          "fn_characters": 60,
+          "tn_characters": 437534,
+          "precision": 0.9914,
+          "recall": 0.9948,
+          "f1": 0.9931
+        },
+        "PERSON": {
+          "tp_characters": 20154,
+          "fp_characters": 3118,
+          "fn_characters": 1432,
+          "tn_characters": 424398,
+          "precision": 0.866,
+          "recall": 0.9337,
+          "f1": 0.8986
+        },
+        "PHONE_NUMBER": {
+          "tp_characters": 5924,
+          "fp_characters": 2562,
+          "fn_characters": 1552,
+          "tn_characters": 439064,
+          "precision": 0.6981,
+          "recall": 0.7924,
+          "f1": 0.7423
+        }
+      },
+      "exact_span": {
+        "tp": 3437,
+        "fp": 515,
+        "fn": 545,
+        "precision": 0.8697,
+        "recall": 0.8631
+      },
+      "entity_count_accuracy": 0.5626,
+      "document_presence": {
+        "tp": 1099,
+        "fp": 0,
+        "tn": 0,
+        "fn": 28,
+        "accuracy": 0.9752,
+        "precision": 1.0,
+        "recall": 0.9752
+      }
+    }
+  }
+}

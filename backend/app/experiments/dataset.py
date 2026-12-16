@@ -917,24 +917,48 @@ def _ds10_adversarial_evasion_suite(seed: int = 991) -> ScenarioDatasetSpec:
     )
 
 
-def generate_generalization_datasets() -> List[ScenarioDatasetSpec]:
-    """Return 10 genuinely distinct deterministic scenario datasets for generalization analysis."""
-    ds01 = ScenarioDatasetSpec(
-        dataset_id="DS01_Baseline_Paper_Mix",
-        name="DS01: Paper Baseline Personas",
-        description="Core 7-persona baseline modeled directly on IEEE Access 2026 scenarios (seed=42).",
-        seed=42,
-        events=generate_benchmark_dataset(seed=42, size_multiplier=1),
-    )
-    return [
-        ds01,
-        _ds02_engineering_burst_and_coldstart(),
-        _ds03_multicloud_balanced(),
-        _ds04_stealth_low_rate_exfil(),
-        _ds05_burst_boundary_stress(),
-        _ds06_sensitivity_spectrum_audit(),
-        _ds07_coldstart_takeover_churn(),
-        _ds08_calm_baseline_sudden_spike(),
-        _ds09_interleaved_concurrency_noise(),
-        _ds10_adversarial_evasion_suite(),
+def generate_generalization_datasets(replicates: int = 1) -> List[ScenarioDatasetSpec]:
+    """Return seeded replications of 10 distinct deterministic scenario families.
+
+    Replications vary event timing and synthetic values through their seeds. They
+    increase uncertainty/robustness coverage, but are not counted as new scenario
+    families; the report preserves both the family and replicate identifiers.
+    """
+    if isinstance(replicates, bool) or not isinstance(replicates, int) or not 1 <= replicates <= 20:
+        raise ValueError("replicates must be an integer between 1 and 20")
+
+    datasets: List[ScenarioDatasetSpec] = []
+    families = [
+        ("DS02_Engineering_Burst_Coldstart", _ds02_engineering_burst_and_coldstart, 107),
+        ("DS03_Multicloud_Balanced", _ds03_multicloud_balanced, 219),
+        ("DS04_Stealth_Low_Rate_Exfil", _ds04_stealth_low_rate_exfil, 331),
+        ("DS05_Burst_Boundary_Stress", _ds05_burst_boundary_stress, 443),
+        ("DS06_Sensitivity_Spectrum", _ds06_sensitivity_spectrum_audit, 557),
+        ("DS07_Coldstart_Takeover_Churn", _ds07_coldstart_takeover_churn, 661),
+        ("DS08_Calm_Baseline_Sudden_Spike", _ds08_calm_baseline_sudden_spike, 773),
+        ("DS09_Interleaved_Concurrency_Noise", _ds09_interleaved_concurrency_noise, 887),
+        ("DS10_Adversarial_Evasion", _ds10_adversarial_evasion_suite, 991),
     ]
+    for replicate in range(replicates):
+        seed_offset = replicate * 10007
+        seed = 42 + seed_offset
+        base = ScenarioDatasetSpec(
+            dataset_id=("DS01_Baseline_Paper_Mix" if replicate == 0 else f"DS01_Baseline_Paper_Mix_R{replicate + 1:02d}"),
+            name=f"DS01: Paper Baseline Personas (replicate {replicate + 1})",
+            description="Core 7-persona baseline modeled on the paper; deterministic seeded replication.",
+            seed=seed,
+            events=generate_benchmark_dataset(seed=seed, size_multiplier=1),
+        )
+        datasets.append(base)
+        for family_id, generator, family_seed in families:
+            scenario = generator(seed=family_seed + seed_offset)
+            if replicate:
+                scenario = ScenarioDatasetSpec(
+                    dataset_id=f"{family_id}_R{replicate + 1:02d}",
+                    name=f"{scenario.name} (replicate {replicate + 1})",
+                    description=scenario.description + " Seeded replication; scenario family is unchanged.",
+                    seed=scenario.seed,
+                    events=scenario.events,
+                )
+            datasets.append(scenario)
+    return datasets

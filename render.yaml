@@ -52,7 +52,9 @@ services:
       - key: COOKIE_SAMESITE
         value: lax
       - key: PII_ENGINE
-        value: auto
+        # Keep evaluation and runtime deterministic on the free-tier instance.
+        # The full Presidio/spaCy stack is intentionally omitted for memory use.
+        value: regex
       - key: PII_MAX_TEXT_LENGTH
         value: 100000
       - key: AUTO_RISK_ENABLED

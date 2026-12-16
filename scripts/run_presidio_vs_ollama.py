@@ -174,20 +174,22 @@ def evaluate_engine_timed(
         t0 = time.perf_counter()
         try:
             findings = engine.analyze(sample.text)
-            detected = {item.entity_type for item in findings if item.entity_type in TARGET_ENTITIES}
+            supported_findings = [item for item in findings if item.entity_type in TARGET_ENTITIES]
+            detected = {item.entity_type for item in supported_findings}
         except Exception:
             errors += 1
+            supported_findings = []
             detected = set()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-        if len(detected) == len(sample.expected_entities):
+        if len(supported_findings) == sample.true_entity_count:
             exact_entity_count_matches += 1
 
         per_file_timings_ms.append({
             "sample_id": sample.sample_id,
             "runtime_ms": round(elapsed_ms, 3),
-            "true_entity_count": len(sample.expected_entities),
-            "detected_entity_count": len(detected),
+            "true_entity_count": sample.true_entity_count,
+            "detected_entity_count": len(supported_findings),
         })
 
         for ent in TARGET_ENTITIES:

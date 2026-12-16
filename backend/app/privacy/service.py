@@ -29,7 +29,17 @@ def _detect_entities(text: str, chunk_size: int):
         for start in range(0, len(text), step):
             for result in analyzer.analyze(text=text[start:start + chunk_size], language="en"):
                 unique_spans.add((result.entity_type, start + result.start, start + result.end))
-        return list(unique_spans)
+        # Chunk overlap can yield differently sized spans for the same entity
+        # near a boundary (for example, a long card number). Merge overlapping
+        # same-type spans so one source value contributes only one finding.
+        merged = []
+        for entity_type, span_start, span_end in sorted(unique_spans, key=lambda item: (item[0], item[1], item[2])):
+            if merged and merged[-1][0] == entity_type and span_start < merged[-1][2]:
+                previous_type, previous_start, previous_end = merged[-1]
+                merged[-1] = (previous_type, previous_start, max(previous_end, span_end))
+            else:
+                merged.append((entity_type, span_start, span_end))
+        return merged
 
 
 async def analyze_text(

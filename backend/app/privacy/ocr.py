@@ -114,7 +114,21 @@ def get_ocr_status() -> dict[str, Any]:
 
 def _ocr_image(image, pytesseract, timeout: int = 45) -> str:
     try:
-        return pytesseract.image_to_string(image, lang="eng", timeout=timeout)
+        from PIL import Image
+
+        # Small screenshots and generated scans often have text too tiny for
+        # Tesseract at native resolution. Upscale only modest-sized inputs;
+        # larger inputs are already legible and must stay within memory caps.
+        ocr_image = image
+        if max(image.size) < 1_000:
+            scale = min(2, MAX_OCR_PAGE_EDGE // max(image.size))
+            if scale > 1:
+                ocr_image = image.resize(
+                    (image.width * scale, image.height * scale),
+                    resample=Image.Resampling.LANCZOS,
+                )
+        # PSM 6 performed slightly better on the project scan corpus.
+        return pytesseract.image_to_string(ocr_image, lang="eng", config="--psm 6", timeout=timeout)
     except Exception as exc:
         err_msg = str(exc).lower()
         if "timed out" in err_msg or "timeout" in err_msg:
