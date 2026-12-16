@@ -117,6 +117,9 @@ export default function SensitiveFiles() {
   const [ocrResult, setOcrResult] = useState(null);
   const [ocrStatus, setOcrStatus] = useState(null);
   const [ocrStatusLoading, setOcrStatusLoading] = useState(true);
+  const ocrEntities = ocrResult?.entities || [];
+  const ocrHasDetectedEntities = ocrEntities.length > 0;
+  const ocrHasLowScoreFinding = ocrResult?.category === 'SAFE' && ocrHasDetectedEntities;
 
   const load = useCallback(
     async ({ silent = false } = {}) => {
@@ -1352,9 +1355,17 @@ export default function SensitiveFiles() {
                 ) : null}
               </div>
               <Badge
-                tone={ocrResult.critical_credentials_detected ? 'red' : CATEGORY_TONE[ocrResult.category] || 'neutral'}
+                tone={ocrResult.critical_credentials_detected
+                  ? 'red'
+                  : ocrHasLowScoreFinding
+                    ? 'amber'
+                    : CATEGORY_TONE[ocrResult.category] || 'neutral'}
               >
-                {ocrResult.critical_credentials_detected ? 'CRITICAL CREDENTIAL' : ocrResult.category}
+                {ocrResult.critical_credentials_detected
+                  ? 'CRITICAL CREDENTIAL'
+                  : ocrHasLowScoreFinding
+                    ? 'PII FOUND · LOW RISK'
+                    : ocrResult.category}
               </Badge>
             </div>
             <div className="mt-3 flex items-baseline justify-between gap-3">
@@ -1372,7 +1383,7 @@ export default function SensitiveFiles() {
               aria-valuenow={ocrResult.sensitivity_score ?? 0}
             >
               <div
-                className={`h-full rounded-full transition-all ${ocrResult.critical_credentials_detected || ocrResult.category === 'HIGH_RISK' ? 'bg-red-500' : ocrResult.category === 'SENSITIVE' ? 'bg-amber-400' : ocrResult.category === 'SAFE' ? 'bg-emerald-500' : 'bg-slate-600'}`}
+                className={`h-full rounded-full transition-all ${ocrResult.critical_credentials_detected || ocrResult.category === 'HIGH_RISK' ? 'bg-red-500' : ocrResult.category === 'SENSITIVE' || ocrHasLowScoreFinding ? 'bg-amber-400' : ocrResult.category === 'SAFE' ? 'bg-emerald-500' : 'bg-slate-600'}`}
                 style={{ width: `${Math.max(0, Math.min(100, ocrResult.sensitivity_score ?? 0))}%` }}
               />
             </div>
@@ -1380,7 +1391,9 @@ export default function SensitiveFiles() {
               {ocrResult.critical_credentials_detected
                 ? 'A high-sensitivity credential was detected. Treat this file as sensitive even when its numeric score is below a tier threshold.'
                 : ocrResult.category === 'SAFE'
-                ? 'No recognized sensitive data was detected in the extracted text.'
+                  ? ocrHasDetectedEntities
+                    ? 'PII was detected, but its score is below the SENSITIVE tier threshold (20/100).'
+                    : 'No recognized sensitive data was detected in the extracted text.'
                 : ocrResult.category === 'UNKNOWN'
                   ? 'The scan completed, but the API did not return a usable sensitivity score.'
                   : `${ocrResult.category === 'HIGH_RISK' ? 'High-risk' : 'Sensitive'} data was detected in the extracted text.`}
@@ -1390,9 +1403,9 @@ export default function SensitiveFiles() {
             </p>
             <div className="mt-2 text-[11px] text-slate-400">
               Detected entity types:{' '}
-              {(ocrResult.entities || []).length === 0
+              {!ocrHasDetectedEntities
                 ? 'None recognized'
-                : ocrResult.entities.map((e) => `${e.entity_type} ×${e.count}${e.sensitivity ? ` (${e.sensitivity})` : ''}`).join(', ')}
+                : ocrEntities.map((e) => `${e.entity_type} ×${e.count}${e.sensitivity ? ` (${e.sensitivity})` : ''}`).join(', ')}
             </div>
             {ocrResult.risk_assessment?.combined_score != null ? (
               <p className="mt-2 text-[11px] text-slate-500">

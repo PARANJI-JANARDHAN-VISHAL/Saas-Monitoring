@@ -35,6 +35,10 @@ Full report: `experiments/results/expanded_pii_eval_20261216_162333.json`.
 
 The fresh OCR rerun was not possible on this workstation because the Tesseract executable is unavailable (`Tesseract is unavailable`). Prior Phase B evaluation artifacts exist for 100 synthetic image and scanned-PDF fixtures; they are not rerun evidence for this closeout. Production `/health` reported Tesseract OCR available, but a fresh production OCR upload was not part of this final browser check. The 16 role cases are a hand-authored regression set, not an independent population estimate.
 
+### Follow-up production OCR check
+
+After this report was first committed, a production upload of `positive_ocr_pii_verification.pdf` confirmed positive OCR extraction: Tesseract, one page, one `EMAIL_ADDRESS` entity (MODERATE), score `5/100`. The category remained `SAFE` because the documented threshold is `SENSITIVE` at 20/100; the result card simultaneously said “No recognized sensitive data was detected,” which contradicted the entity list. `frontend/src/pages/SensitiveFiles.jsx` now renders `PII FOUND · LOW RISK` for a SAFE-tier result with one or more detected entities, uses an amber visual cue, and explains that the score is below the 20/100 SENSITIVE threshold. The score and tier formula are unchanged. The generated PDF is retained at `artifacts/positive_ocr_pii_verification.pdf` for repeat checks.
+
 ## Verification boundary
 
 Automated suite evidence from the closeout work: 690 passed, 8 skipped, 3 warnings. Skips require external MongoDB or optional OCR conditions. This closeout used the local verification virtual environment; no production test data was generated for the holdout runs. The new benchmark artifacts and this report are local repository evidence; they do not modify the production service or trigger another Render deployment.
