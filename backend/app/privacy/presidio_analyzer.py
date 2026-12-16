@@ -161,11 +161,12 @@ class PresidioAnalyzerEngine:
     def __init__(self) -> None:
         from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer, RecognizerRegistry
         from presidio_analyzer.nlp_engine import NlpEngineProvider
-        from presidio_analyzer.nlp_engine.ner_model_configuration import (
-            LABELS_TO_IGNORE,
-            LOW_SCORE_ENTITY_NAMES,
-            MODEL_TO_PRESIDIO_ENTITY_MAPPING,
-        )
+        from presidio_analyzer.nlp_engine import ner_model_configuration
+
+        # Presidio 2.2.364 removed LABELS_TO_IGNORE; its configuration model
+        # now defaults this field to an empty list. Keep compatibility with
+        # versions that still export the constant without requiring it.
+        labels_to_ignore = getattr(ner_model_configuration, "LABELS_TO_IGNORE", [])
 
         supported_languages = list(self.supported_languages)
         provider = NlpEngineProvider(
@@ -175,9 +176,9 @@ class PresidioAnalyzerEngine:
                 # Set Presidio's documented spaCy NER defaults explicitly so
                 # startup stays quiet across supported Presidio releases.
                 "ner_model_configuration": {
-                    "model_to_presidio_entity_mapping": MODEL_TO_PRESIDIO_ENTITY_MAPPING,
-                    "low_score_entity_names": LOW_SCORE_ENTITY_NAMES,
-                    "labels_to_ignore": LABELS_TO_IGNORE,
+                    "model_to_presidio_entity_mapping": ner_model_configuration.MODEL_TO_PRESIDIO_ENTITY_MAPPING,
+                    "low_score_entity_names": ner_model_configuration.LOW_SCORE_ENTITY_NAMES,
+                    "labels_to_ignore": labels_to_ignore,
                 },
             }
         )

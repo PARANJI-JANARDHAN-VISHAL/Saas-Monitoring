@@ -1,5 +1,8 @@
 """Coverage for explainable role behavior across attributed activity sources."""
 
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
 import pytest
 
 from app.behavior.role_analytics import assess_role_activity
@@ -220,6 +223,65 @@ async def test_delta_snapshot_keeps_role_mismatch_without_inventing_rate_anomaly
     assert "Activity rate exceeded" not in anomaly["reason"]
     assert "ROLE_POLICY_MISMATCH" in risk["risk_factors"]
     assert await db.behavior_profiles.count_documents({"user_id": user_id}) == 0
+
+
+@pytest.mark.asyncio
+async def test_delayed_provider_activity_does_not_enter_live_rate_baseline(db, monkeypatch):
+    monkeypatch.setattr(settings, "AUTO_RISK_ENABLED", True)
+    user_id = "delayed-provider-user"
+    received_at = datetime.now(timezone.utc)
+    await db.users.insert_one({"user_id": user_id, "business_role": "GENERAL"})
+    event = EventModel(
+        event_id="delayed-provider-event-0001",
+        user_id=user_id,
+        source="provider_api",
+        saas_app="google_drive",
+        event_type="google_drive.file_modified",
+        action=ActionEnum.MODIFY,
+        resource_id="file-delayed",
+        resource_name="Shared project notes.txt",
+        timestamp=received_at - timedelta(hours=2),
+        ingestion_timestamp=received_at,
+        metadata={"identity_verified": True, "event_origin": "provider_activity"},
+    ).model_dump()
+
+    await evaluate_persisted_endpoint_event(db, event)
+
+    assert await db.behavior_profiles.count_documents({"user_id": user_id}) == 0
+    assert await db.anomalies.count_documents({"event_id": event["event_id"]}) == 0
+    assert await db.alerts.count_documents({"event_id": event["event_id"]}) == 0
+
+
+@pytest.mark.asyncio
+async def test_recent_provider_activity_uses_provider_occurrence_time(db, monkeypatch):
+    monkeypatch.setattr(settings, "AUTO_RISK_ENABLED", True)
+    user_id = "recent-provider-user"
+    await db.users.insert_one({"user_id": user_id, "business_role": "GENERAL"})
+    occurred_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+    received_at = occurred_at + timedelta(seconds=2)
+    event = EventModel(
+        event_id="recent-provider-event-0001",
+        user_id=user_id,
+        source="provider_api",
+        saas_app="google_drive",
+        event_type="google_drive.file_modified",
+        action=ActionEnum.MODIFY,
+        resource_id="file-recent",
+        resource_name="Shared project notes.txt",
+        timestamp=occurred_at,
+        ingestion_timestamp=received_at,
+        metadata={"identity_verified": True, "event_origin": "provider_activity"},
+    ).model_dump()
+    observed = {}
+
+    async def capture_behavior(request, **kwargs):
+        observed["timestamp"] = request.timestamp
+        return SimpleNamespace(is_anomaly=False)
+
+    monkeypatch.setattr("app.services.risk_pipeline.analyze_behavior", capture_behavior)
+    await evaluate_persisted_endpoint_event(db, event)
+
+    assert observed["timestamp"] == occurred_at
 
 
 def test_role_only_explanation_does_not_claim_rate_spike():

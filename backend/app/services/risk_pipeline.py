@@ -1,13 +1,14 @@
-"""Automatic risk evaluation for endpoint events.
+"""Automatic risk evaluation for persisted endpoint and SaaS events.
 
-Runs after an authenticated agent event is persisted. Only server-generated
-timestamps are used for baseline updates, so a compromised endpoint cannot move
-its own baseline backwards or forwards.
+Endpoint events use server ingestion time so an endpoint cannot move its own
+baseline. Authenticated provider events use their occurrence time only when
+fresh; delayed provider batches are excluded from rate baselines.
 """
 
 import hashlib
 import logging
 import traceback
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.behavior.baseline import save_anomaly_finding
@@ -21,6 +22,42 @@ from app.risk.service import analyze_risk
 from app.services.alerts import create_alerts_from_risk
 
 logger = logging.getLogger(__name__)
+
+# Provider APIs can deliver activity in polling batches. Events older than this
+# are still useful for role policy checks, but must not be treated as a live
+# inter-arrival sample for EWMA or download-burst behavior.
+MAX_PROVIDER_BEHAVIOR_LAG = timedelta(minutes=5)
+MAX_PROVIDER_CLOCK_SKEW = timedelta(minutes=1)
+
+
+def _utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _provider_behavior_state(event: dict[str, Any], metadata: dict[str, Any]) -> tuple[datetime, bool]:
+    """Return the behavior timestamp and whether this event is baseline eligible.
+
+    Only normalized, authenticated provider activity/webhook events use their
+    provider occurrence time. Delayed or future-dated provider events remain
+    eligible for role and content risk checks but do not distort rate baselines.
+    Endpoint and app-mediated events continue to use server ingestion time.
+    """
+    ingestion_time = event.get("ingestion_timestamp") or event.get("timestamp")
+    provider_source_origins = {
+        "provider_api": {"provider_activity"},
+        "provider_webhook": {"provider_webhook"},
+    }
+    expected_origins = provider_source_origins.get(event.get("source"), set())
+    occurred_at = event.get("timestamp")
+    if not expected_origins or metadata.get("event_origin") not in expected_origins:
+        return ingestion_time, True
+    if not isinstance(occurred_at, datetime) or not isinstance(ingestion_time, datetime):
+        return ingestion_time, False
+
+    delay = _utc(ingestion_time) - _utc(occurred_at)
+    if delay > MAX_PROVIDER_BEHAVIOR_LAG or delay < -MAX_PROVIDER_CLOCK_SKEW:
+        return ingestion_time, False
+    return occurred_at, True
 
 
 async def evaluate_persisted_endpoint_event(db, event: dict[str, Any]) -> None:
@@ -36,21 +73,19 @@ async def evaluate_persisted_endpoint_event(db, event: dict[str, Any]) -> None:
         if existing:
             return
 
-        baseline_time = event.get("ingestion_timestamp") or event.get("timestamp")
         user = await db.users.find_one({"user_id": user_id})
         file_doc = await find_scoped_file(db, event) if event.get("resource_id") else None
         analysis_event = {**event, "resource_name": event.get("resource_name") or (file_doc or {}).get("name")}
         metadata = event.get("metadata") or {}
+        baseline_time, provider_behavior_eligible = _provider_behavior_state(event, metadata)
         is_delta_snapshot = (
             event.get("source") == "provider_api"
             and metadata.get("event_origin") == "delta_metadata_state_change"
         )
-        if is_delta_snapshot:
-            # Drive/Graph delta feeds report file-state changes during polling,
-            # often many at one ingestion instant. Their cadence is the
-            # collector's batch timing, not the user's action rate, so never
-            # feed these snapshots into EWMA or the download-burst window.
-            # Still apply the verified user's role policy to the event.
+        if is_delta_snapshot or not provider_behavior_eligible:
+            # Delta snapshots describe polled file state, and delayed provider
+            # events describe earlier activity. Neither represents the current
+            # inter-arrival rate. Still apply the verified user's role policy.
             role = assess_role_activity((user or {}).get("business_role", "GENERAL"), analysis_event)
             finding = None
             if role["role_mismatch"]:
