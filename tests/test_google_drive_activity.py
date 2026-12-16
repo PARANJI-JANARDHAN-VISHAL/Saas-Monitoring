@@ -285,7 +285,8 @@ def test_change_and_activity_normalization_preserve_provenance_and_no_fake_reads
     named_change = collector._change_event({
         "id": "named-change-id",
         "fileId": "file-2",
-        "time": "2026-12-08T09:00:00Z",
+        # Drive's Changes timestamp can lag the Docs modifiedTime by minutes.
+        "time": "2026-12-08T09:03:00Z",
         "file": {
             "id": "file-2",
             "name": "identity-test.docx",

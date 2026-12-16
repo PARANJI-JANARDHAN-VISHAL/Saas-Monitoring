@@ -504,7 +504,10 @@ def _change_event(change: dict[str, Any], namespace: str) -> Optional[CloudActiv
         display_name = safe_jira_display_name(modifier.get("displayName"))
         try:
             modified_at = datetime.fromisoformat(str(modified_at_raw).replace("Z", "+00:00"))
-            same_modification = abs((_utc(modified_at) - _utc(occurred_at)).total_seconds()) <= 5
+            # Google Drive change time and the file's modifiedTime can differ
+            # by a few minutes for Docs edits. Keep the window bounded so a
+            # much older last modifier is never attributed to a newer change.
+            same_modification = abs((_utc(modified_at) - _utc(occurred_at)).total_seconds()) <= 300
         except (TypeError, ValueError):
             same_modification = False
         # Changes.list returns a current File snapshot, not an immutable event
