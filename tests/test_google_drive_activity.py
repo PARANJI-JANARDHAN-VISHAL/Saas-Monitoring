@@ -666,7 +666,10 @@ async def test_changes_fields_valid_v3_structured_failure_diagnostics_and_recove
     with caplog.at_level(logging.INFO, logger=collector.logger.name):
         degraded = await collector._process_account(db, account)
 
-    assert degraded["status"] == "degraded"
+    assert degraded["status"] == "partial"
+    assert degraded["changes_status"] == "degraded"
+    assert degraded["activity_status"] == "healthy"
+    assert captured_activity_queries
     assert captured_changes_fields
     # Verify invalid v2/activity fields are absent from Drive v3 changes.list fields
     change_fields = captured_changes_fields[0]
@@ -685,8 +688,9 @@ async def test_changes_fields_valid_v3_structured_failure_diagnostics_and_recove
     assert "refresh-token-secret-xyz" not in logs
 
     health_degraded = await collector.get_collector_health(db)
-    assert health_degraded["status"] == "degraded"
+    assert health_degraded["status"] == "partial"
     assert health_degraded["accounts"][0]["channel_status"] == "active"
+    assert health_degraded["accounts"][0]["changes_error_reason"] == "invalidParameter"
     assert health_degraded["accounts"][0]["retry_count"] == 1
 
     # Second cycle: recovery succeeds, clears last_error_category, resets retry_count, persists event
@@ -814,7 +818,7 @@ async def test_changes_success_with_activity_403_preserves_changes_and_reports_p
     assert acct_health["activity_status"] == "degraded"
     assert acct_health["activity_http_status"] == 403
     assert acct_health["activity_error_reason"] == "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
-    assert acct_health["retry_count"] == 0
+    assert acct_health["retry_count"] == 1
     assert acct_health["last_successful_collection"] is not None
 
     logs = "\n".join(r.getMessage() for r in caplog.records)
@@ -839,6 +843,64 @@ async def test_changes_success_with_activity_403_preserves_changes_and_reports_p
     assert health_ok["accounts"][0]["activity_http_status"] is None
     assert health_ok["accounts"][0]["activity_error_reason"] is None
     assert health_ok["accounts"][0]["last_error_category"] is None
+
+
+@pytest.mark.asyncio
+async def test_activity_actor_event_is_collected_even_when_changes_api_fails(db, monkeypatch):
+    monkeypatch.setattr(monitoring, "get_database", lambda: db)
+    monkeypatch.setattr(collector, "get_database", lambda: db)
+    monkeypatch.setattr(collector.settings, "AUTO_RISK_ENABLED", False)
+    monkeypatch.setattr(collector.settings, "GOOGLE_DRIVE_WEBHOOK_URL", "https://backend.test/api/google-drive/webhooks/changes")
+    namespace = await collector.save_oauth_account(
+        db, subject="changes-outage-activity-subject", refresh_token="refresh-secret", connected_by="admin"
+    )
+    account = await db.system_config.find_one({"key": collector._oauth_key(namespace)})
+
+    async def fake_access_token(_db, _account):
+        return "access-secret"
+
+    async def fake_google_request(method, url, access_token, *, params=None, json_body=None):
+        operation = collector._operation_for_url(method, url)
+        if operation == "changes.getStartPageToken":
+            return {"startPageToken": "start-token"}
+        if operation == "changes.watch":
+            return {"id": json_body["id"], "resourceId": "resource", "expiration": "4102444800000"}
+        if operation == "changes.list":
+            raise collector.GoogleDriveCollectorError(
+                "Google API request failed with HTTP 400", operation="changes.list",
+                http_status=400, error_reason="invalidParameter",
+            )
+        if operation == "activity.query":
+            return {"activities": [{
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "actions": [{"detail": {"edit": {}}}],
+                "actors": [{"user": {"knownUser": {"personName": "people/12345", "isCurrentUser": True}}}],
+                "targets": [{"driveItem": {"name": "items/live-doc", "title": "Cross-Cloud Name Verification Test 20261215"}}],
+            }]}
+        raise AssertionError(f"Unexpected operation {operation}")
+
+    async def fake_actor_names(_token, names):
+        return {name: "Paranji Janardhan Vishal" for name in names}
+
+    async def fake_current_actor_name(_token):
+        return "Paranji Janardhan Vishal"
+
+    monkeypatch.setattr(collector, "get_access_token", fake_access_token)
+    monkeypatch.setattr(collector, "_google_request", fake_google_request)
+    monkeypatch.setattr(collector, "_google_actor_names", fake_actor_names)
+    monkeypatch.setattr(collector, "_google_current_actor_name", fake_current_actor_name)
+
+    result = await collector._process_account(db, account)
+
+    assert result["status"] == "partial"
+    assert result["changes_status"] == "degraded"
+    assert result["activity_status"] == "healthy"
+    assert result["activity_events"] == 1
+    stored = await db.events.find_one({"saas_app": "google_drive", "resource_name": "Cross-Cloud Name Verification Test 20261215"})
+    assert stored is not None
+    assert stored["event_type"] == "google_drive.file_modified"
+    assert stored["metadata"]["google_actor_display_name"] == "Paranji Janardhan Vishal"
+    assert stored["metadata"]["identity_status"] == "UNVERIFIED"
 
 
 @pytest.mark.asyncio

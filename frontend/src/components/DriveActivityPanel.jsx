@@ -37,6 +37,7 @@ export default function DriveActivityPanel() {
       {status?.accounts?.map((account, index) => <div key={index} className="text-xs text-slate-400">
         Changes: {account.changes_status || 'unknown'} · Activity: {account.activity_status || 'unknown'} · Channel: {account.channel_status || 'unknown'}
         <br />Last successful collection: {account.last_successful_collection ? formatDateTime(account.last_successful_collection) : 'None'}
+        {account.changes_status === 'degraded' && <><br />Changes collector issue: {[account.changes_error_operation, account.changes_http_status && `HTTP ${account.changes_http_status}`, account.changes_error_reason || account.changes_error_category].filter(Boolean).join(' · ') || 'See backend collector logs'}.</>}
         {account.activity_error_reason && <><br />Activity error: {account.activity_error_reason}</>}
       </div>)}
       <p className="text-xs text-slate-400">Drive file sync also records observed metadata changes. File reads and downloads require a provider audit or an observed application action. Provider actors remain unverified until explicitly mapped.</p>

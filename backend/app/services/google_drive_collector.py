@@ -900,8 +900,35 @@ async def _process_account(db, account: dict) -> dict[str, Any]:
     correlation_id = f"gdrive_{uuid.uuid4().hex[:12]}"
     try:
         access_token = await get_access_token(db, account)
-        await _create_or_renew_channel(db, account, access_token, lease=lease)
-        change_count, pages = await _run_changes(db, account, access_token, lease=lease, scope="changes")
+        change_count = 0
+        pages = 0
+        changes_status = "healthy"
+        changes_error_category: Optional[str] = None
+        changes_http_status: Optional[int] = None
+        changes_error_reason: Optional[str] = None
+        changes_operation: Optional[str] = None
+        try:
+            await _create_or_renew_channel(db, account, access_token, lease=lease)
+            change_count, pages = await _run_changes(db, account, access_token, lease=lease, scope="changes")
+        except asyncio.CancelledError:
+            raise
+        except Exception as changes_exc:
+            changes_status = "degraded"
+            changes_error_category = type(changes_exc).__name__[:64]
+            changes_http_status = getattr(changes_exc, "http_status", None) if isinstance(changes_exc, GoogleDriveCollectorError) else None
+            changes_error_reason = getattr(changes_exc, "error_reason", None) if isinstance(changes_exc, GoogleDriveCollectorError) else None
+            changes_operation = getattr(changes_exc, "operation", "changes.collect") if isinstance(changes_exc, GoogleDriveCollectorError) else "changes.collect"
+            logger.warning(
+                "Google Drive Changes API failed safely while Activity collection continues "
+                "(correlation_id=%s operation=%s exception=%s http_status=%s error_reason=%s message=%s traceback=%s)",
+                correlation_id,
+                changes_operation,
+                changes_error_category,
+                changes_http_status if changes_http_status is not None else "none",
+                changes_error_reason or "none",
+                _sanitize_exception_message(changes_exc),
+                _format_safe_traceback(changes_exc),
+            )
 
         activity_count = 0
         activity_status = "healthy"
@@ -935,23 +962,25 @@ async def _process_account(db, account: dict) -> dict[str, Any]:
             )
 
         now = datetime.now(timezone.utc)
-        overall_status = "healthy" if activity_status == "healthy" else "partial"
-        state_error_cat = (
-            None
-            if activity_status == "healthy"
-            else _safe_error_category("activity", activity_error_reason or activity_error_category)
-        )
+        overall_status = "healthy" if changes_status == "healthy" and activity_status == "healthy" else "partial"
+        collector_state_status = "healthy" if overall_status == "healthy" else "degraded"
+        state_error_cat = None
+        if changes_status != "healthy":
+            state_error_cat = _safe_error_category("changes", changes_error_reason or changes_error_category)
+        elif activity_status != "healthy":
+            state_error_cat = _safe_error_category("activity", activity_error_reason or activity_error_category)
         latest = await db.system_config.find_one({"key": lease.key}) or {}
         rev = int(latest.get("revision") or 0)
         commit = await commit_fenced_collector_state_for_namespace(
             db, lease,
             CollectorStateUpdate(
-                status="healthy",
+                status=collector_state_status,
                 last_successful_collection=now,
                 last_error_category=state_error_cat,
             ),
             expected_revision=rev,
-            reset_retry_count=True,
+            reset_retry_count=overall_status == "healthy",
+            retry_increment=1 if overall_status != "healthy" else 0,
         )
         if not commit.committed:
             return {"status": "lease_lost"}
@@ -960,7 +989,11 @@ async def _process_account(db, account: dict) -> dict[str, Any]:
             {
                 "$set": {
                     "status": overall_status,
-                    "changes_status": "healthy",
+                    "changes_status": changes_status,
+                    "changes_http_status": changes_http_status,
+                    "changes_error_reason": changes_error_reason,
+                    "changes_error_operation": changes_operation,
+                    "changes_error_category": changes_error_category,
                     "activity_status": activity_status,
                     "activity_http_status": activity_http_status,
                     "activity_error_reason": activity_error_reason,
@@ -975,9 +1008,10 @@ async def _process_account(db, account: dict) -> dict[str, Any]:
             {"$set": {"sync_requested": False}},
         )
         logger.info(
-            "Google Drive collector cycle completed (correlation_id=%s status=%s changes_status=healthy activity_status=%s change_events=%d activity_events=%d change_pages=%d)",
+            "Google Drive collector cycle completed (correlation_id=%s status=%s changes_status=%s activity_status=%s change_events=%d activity_events=%d change_pages=%d)",
             correlation_id,
             overall_status,
+            changes_status,
             activity_status,
             change_count,
             activity_count,
@@ -985,13 +1019,17 @@ async def _process_account(db, account: dict) -> dict[str, Any]:
         )
         result_payload: dict[str, Any] = {
             "status": overall_status,
-            "changes_status": "healthy",
+            "changes_status": changes_status,
+            "changes_http_status": changes_http_status,
+            "changes_error_reason": changes_error_reason,
+            "changes_error_operation": changes_operation,
             "activity_status": activity_status,
             "change_events": change_count,
             "activity_events": activity_count,
             "change_pages": pages,
         }
-        if activity_status != "healthy":
+        if changes_status != "healthy" or activity_status != "healthy":
+            result_payload["changes_error_category"] = changes_error_category
             result_payload["activity_http_status"] = activity_http_status
             result_payload["activity_error_reason"] = activity_error_reason
             result_payload["activity_error_category"] = activity_error_category
@@ -1152,6 +1190,10 @@ async def get_collector_health(db=None) -> dict[str, Any]:
         output.append({
             "status": account.get("status", "configured"),
             "changes_status": account.get("changes_status"),
+            "changes_http_status": account.get("changes_http_status"),
+            "changes_error_reason": account.get("changes_error_reason"),
+            "changes_error_operation": account.get("changes_error_operation"),
+            "changes_error_category": account.get("changes_error_category"),
             "activity_status": account.get("activity_status"),
             "activity_http_status": account.get("activity_http_status"),
             "activity_error_reason": account.get("activity_error_reason"),
