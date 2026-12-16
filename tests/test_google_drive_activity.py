@@ -282,6 +282,42 @@ def test_change_and_activity_normalization_preserve_provenance_and_no_fake_reads
     assert change.collection_method == CollectionMethod.DELTA_STATE_CHANGE
     assert change.action not in {ActionEnum.DOWNLOAD, ActionEnum.ACCESS}
 
+    named_change = collector._change_event({
+        "id": "named-change-id",
+        "fileId": "file-2",
+        "time": "2026-12-08T09:00:00Z",
+        "file": {
+            "id": "file-2",
+            "name": "identity-test.docx",
+            "modifiedTime": "2026-12-08T09:00:01Z",
+            "lastModifyingUser": {
+                "displayName": "PARANJI JANARDHAN VISHAL",
+                "permissionId": "123456789",
+            },
+        },
+    }, namespace)
+    assert named_change is not None
+    assert named_change.actor_id == "people/123456789"
+    assert named_change.metadata["google_actor_display_name"] == "PARANJI JANARDHAN VISHAL"
+
+    stale_modifier = collector._change_event({
+        "id": "stale-modifier-change",
+        "fileId": "file-3",
+        "time": "2026-12-08T09:00:00Z",
+        "file": {
+            "id": "file-3",
+            "name": "metadata-only-change.docx",
+            "modifiedTime": "2026-12-08T08:00:00Z",
+            "lastModifyingUser": {
+                "displayName": "PARANJI JANARDHAN VISHAL",
+                "permissionId": "123456789",
+            },
+        },
+    }, namespace)
+    assert stale_modifier is not None
+    assert stale_modifier.actor_id is None
+    assert "google_actor_display_name" not in stale_modifier.metadata
+
     activity = collector._activity_event({
         "timestamp": "2026-12-08T09:01:00Z",
         "actions": [{"detail": {"rename": {}}}],
@@ -311,8 +347,7 @@ def test_change_and_activity_normalization_preserve_provenance_and_no_fake_reads
     assert ranged_activity is not None
     assert ranged_activity.occurred_at == datetime(2026, 12, 8, 9, 2, tzinfo=timezone.utc)
     assert ranged_activity.metadata["timestamp_precision"] == "provider_time_range_end"
-    # Actual Drive Activity v2 REST JSON represents protobuf timestamps as
-    # seconds/nanos objects. These must not be silently dropped by the collector.
+    # Accept seconds/nanos timestamps too, as returned by protobuf-backed clients.
     protobuf_activity = collector._activity_event({
         "timestamp": {"seconds": "1796720400", "nanos": 250000000},
         "actions": [{"detail": {"edit": {}}}],
@@ -704,6 +739,7 @@ async def test_changes_fields_valid_v3_structured_failure_diagnostics_and_recove
     assert "removedParents" not in change_fields
     assert "changes(id," not in change_fields
     assert "changeType" in change_fields and "fileId" in change_fields
+    assert "lastModifyingUser(displayName,permissionId)" in change_fields
 
     logs = "\n".join(r.getMessage() for r in caplog.records)
     assert "correlation_id=gdrive_" in logs

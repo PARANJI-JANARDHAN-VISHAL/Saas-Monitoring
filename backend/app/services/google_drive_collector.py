@@ -496,6 +496,24 @@ def _change_event(change: dict[str, Any], namespace: str) -> Optional[CloudActiv
         except ValueError:
             pass
     metadata: dict[str, Any] = {"change_id": str(change.get("id") or "")}
+    actor_id = None
+    modifier = file.get("lastModifyingUser")
+    modified_at_raw = file.get("modifiedTime")
+    if event_type == "google_drive.file_modified" and isinstance(modifier, dict) and modified_at_raw:
+        permission_id = str(modifier.get("permissionId") or "").strip()
+        display_name = safe_jira_display_name(modifier.get("displayName"))
+        try:
+            modified_at = datetime.fromisoformat(str(modified_at_raw).replace("Z", "+00:00"))
+            same_modification = abs((_utc(modified_at) - _utc(occurred_at)).total_seconds()) <= 5
+        except (TypeError, ValueError):
+            same_modification = False
+        # Changes.list returns a current File snapshot, not an immutable event
+        # snapshot. Attribute only when lastModifyingUser is present and its
+        # modifiedTime agrees with this change's own timestamp.
+        if same_modification and permission_id and display_name:
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", permission_id):
+                actor_id = f"people/{permission_id}"
+                metadata["google_actor_display_name"] = display_name
     if file.get("name"):
         metadata["resource_name"] = str(file["name"])
     if file.get("mimeType"):
@@ -511,7 +529,7 @@ def _change_event(change: dict[str, Any], namespace: str) -> Optional[CloudActiv
         source="provider_api",
         resource_id=file_id,
         resource_type="drive_file",
-        actor_id=None,
+        actor_id=actor_id,
         occurred_at=occurred_at,
         metadata=metadata,
         collection_method=CollectionMethod.DELTA_STATE_CHANGE,
@@ -554,8 +572,7 @@ def _activity_event(activity: dict[str, Any], namespace: str) -> Optional[CloudA
         occurred = activity["timeRange"].get("endTime")
         range_timestamp = True
     if isinstance(occurred, dict):
-        # Drive Activity v2 serializes google.protobuf.Timestamp as
-        # {seconds: "...", nanos: ...}; also accept ISO strings in legacy fixtures.
+        # Accept protobuf-style timestamps as well as the REST API's RFC 3339 form.
         nested = occurred.get("timestamp")
         if nested is None and isinstance(occurred.get("range"), dict):
             nested = occurred["range"].get("endTime")
@@ -747,7 +764,7 @@ async def _run_changes(db, account: dict, access_token: str, *, lease, scope: st
                 "supportsAllDrives": "true",
                 "includeItemsFromAllDrives": "true",
                 # Use only valid Drive API v3 Change fields (v3 Change has no 'id' or 'removedParents').
-                "fields": "nextPageToken,newStartPageToken,changes(changeType,time,removed,fileId,driveId,file(id,name,mimeType,createdTime,modifiedTime,viewedByMeTime,trashed,parents,webViewLink))",
+                "fields": "nextPageToken,newStartPageToken,changes(changeType,time,removed,fileId,driveId,file(id,name,mimeType,createdTime,modifiedTime,viewedByMeTime,lastModifyingUser(displayName,permissionId),trashed,parents,webViewLink))",
                 "pageSize": 100,
             },
         )
