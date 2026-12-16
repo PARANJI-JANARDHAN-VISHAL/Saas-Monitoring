@@ -333,7 +333,11 @@ export default function LiveActivity() {
                     <td className="text-slate-600 dark:text-slate-300">
                       {event.user_display_name || event.user_id || <span className="font-medium text-amber-700 dark:text-amber-400">unverified</span>}
                       {event.display_identity_status === 'CURRENT_MAPPING' && <span className="ml-1 text-xs text-slate-500" title="Mapped after capture">· mapped</span>}
-                      {event.display_identity_status === 'PROVIDER_REPORTED' && <ProviderReportedLabel provider={event.saas_app} />}
+                      {event.display_identity_status === 'PROVIDER_REPORTED' && <ProviderReportedLabel
+                        provider={event.saas_app}
+                        identityVerified={event.metadata?.identity_verified === true && event.metadata?.identity_status === 'VERIFIED'}
+                        mappedUserId={event.user_id}
+                      />}
                     </td>
                     <td><Badge tone={providerTone(event.saas_app)}>{formatProviderLabel(event.saas_app)}</Badge></td>
                     <td className="max-w-[16rem] truncate text-slate-400" title={event.resource_name || event.resource_id || ''}>{event.resource_name || event.resource_id || '—'}</td>
@@ -363,7 +367,12 @@ export default function LiveActivity() {
               <KeyValue label="Source">{formatSourceLabel(context.event?.source)}</KeyValue>
               <KeyValue label="Timestamp">{formatDateTime(context.event?.timestamp)}</KeyValue>
               <KeyValue label="User">{selected?.user_display_name || context.event?.user_id || <span className="font-medium text-amber-700 dark:text-amber-300">{unverifiedLabel(context.event)}</span>}
-                {selected?.display_identity_status === 'PROVIDER_REPORTED' && <ProviderReportedLabel provider={selected.saas_app} detail />}
+                {selected?.display_identity_status === 'PROVIDER_REPORTED' && <ProviderReportedLabel
+                  provider={selected.saas_app}
+                  detail
+                  identityVerified={selected.metadata?.identity_verified === true && selected.metadata?.identity_status === 'VERIFIED'}
+                  mappedUserId={selected.user_id}
+                />}
               </KeyValue>
               <KeyValue label="Device">{context.event?.device_info?.hostname || context.event?.device_id || '—'}</KeyValue>
               <KeyValue label="Provider">{formatProviderLabel(context.event?.saas_app)}</KeyValue>
