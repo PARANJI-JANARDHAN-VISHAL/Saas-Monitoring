@@ -340,6 +340,18 @@ def test_change_and_activity_normalization_preserve_provenance_and_no_fake_reads
     assert upload is not None
     assert upload.event_type == "google_drive.file_uploaded"
     assert upload.action == ActionEnum.UPLOAD
+    comment = collector._activity_event({
+        "timestamp": "2026-12-08T09:02:00Z",
+        "actions": [{"detail": {"comment": {"post": {"subtype": "SUGGESTION"}, "content": "sensitive comment text"}}}],
+        "actors": [{"user": {"knownUser": {"personName": "people/456"}}}],
+        "targets": [{"driveItem": {"name": "items/file-3", "title": "test-doc"}}],
+    }, namespace)
+    assert comment is not None
+    assert comment.event_type == "google_drive.comment_activity"
+    assert comment.action == ActionEnum.MODIFY
+    assert comment.actor_id == "people/456"
+    # Comment text is used only transiently in the provider-event digest.
+    assert "sensitive comment text" not in str(comment.model_dump())
     ranged_activity = collector._activity_event({
         "timeRange": {"startTime": "2026-12-08T09:00:00Z", "endTime": "2026-12-08T09:02:00Z"},
         "primaryActionDetail": {"edit": {}},

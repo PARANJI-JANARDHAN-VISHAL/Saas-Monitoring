@@ -158,6 +158,12 @@ def extract_file_content(
             "text/plain": ".txt",
             "text/csv": ".csv",
             "application/pdf": ".pdf",
+            # Google Drive exports native Workspace files as ordinary PDF or
+            # XLSX bytes, but the synced metadata can retain the native MIME
+            # type and Google does not provide a filename extension.
+            "application/vnd.google-apps.document": ".pdf",
+            "application/vnd.google-apps.presentation": ".pdf",
+            "application/vnd.google-apps.spreadsheet": ".xlsx",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
             "image/png": ".png",
@@ -179,7 +185,13 @@ def extract_file_content(
 
     if ext in (PDF_EXTENSIONS | IMAGE_EXTENSIONS):
         try:
-            extraction = extract_document_text(payload, filename or f"file{ext}")
+            # Preserve the provider title but supply the inferred extension to
+            # the PDF/image parser. Extensionless Google Drive exports would
+            # otherwise be rejected as an unsupported OCR upload.
+            extraction_name = filename or "file"
+            if not Path(extraction_name).suffix:
+                extraction_name = f"{extraction_name}{ext}"
+            extraction = extract_document_text(payload, extraction_name)
             return extraction.text, extraction.engine, extraction.page_count
         except (OCRInputError, OCRUnavailableError) as exc:
             raise ContentExtractionError(str(exc)) from exc

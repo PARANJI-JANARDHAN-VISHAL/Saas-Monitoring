@@ -5,6 +5,8 @@ from io import BytesIO
 from PIL import Image
 from app.privacy import ocr
 from app.privacy.ocr import extract_document_text, OCRInputError
+from app.privacy.extractors import extract_file_content
+import zipfile
 
 
 def test_pdf_extraction_with_pymupdf_no_deprecation_warning():
@@ -37,6 +39,46 @@ def test_pdf_extraction_handles_empty_or_corrupt_files():
 
     with pytest.raises(OCRInputError, match="file is empty"):
         extract_document_text(b"", "empty.pdf")
+
+
+def test_extensionless_google_docs_export_uses_pdf_extractor():
+    """Drive native Docs exports can have neither a .pdf name nor PDF MIME."""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((50, 50), "Synthetic employee email alex@example.com")
+    payload = doc.tobytes()
+    doc.close()
+
+    text, engine, pages = extract_file_content(
+        payload,
+        "Cross-Account Monitoring Test 20261215",
+        "application/vnd.google-apps.document",
+    )
+
+    assert "alex@example.com" in text
+    assert engine in {"pymupdf", "tesseract"}
+    assert pages == 1
+
+
+def test_extensionless_google_sheets_export_uses_xlsx_extractor():
+    """Drive native Sheets exports retain readable values without extensions."""
+    payload = BytesIO()
+    with zipfile.ZipFile(payload, "w") as archive:
+        archive.writestr(
+            "xl/sharedStrings.xml",
+            '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<si><t>finance-report@example.com</t></si></sst>',
+        )
+
+    text, engine, items = extract_file_content(
+        payload.getvalue(),
+        "Synthetic Finance Sheet",
+        "application/vnd.google-apps.spreadsheet",
+    )
+
+    assert "finance-report@example.com" in text
+    assert engine == "xlsx_extractor"
+    assert items == 1
 
 
 def test_hybrid_pdf_inspects_large_image_alongside_native_text(monkeypatch):

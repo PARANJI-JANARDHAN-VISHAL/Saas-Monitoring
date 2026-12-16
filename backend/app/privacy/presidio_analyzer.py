@@ -161,12 +161,24 @@ class PresidioAnalyzerEngine:
     def __init__(self) -> None:
         from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer, RecognizerRegistry
         from presidio_analyzer.nlp_engine import NlpEngineProvider
+        from presidio_analyzer.nlp_engine.ner_model_configuration import (
+            LABELS_TO_IGNORE,
+            LOW_SCORE_ENTITY_NAMES,
+            MODEL_TO_PRESIDIO_ENTITY_MAPPING,
+        )
 
         supported_languages = list(self.supported_languages)
         provider = NlpEngineProvider(
             nlp_configuration={
                 "nlp_engine_name": "spacy",
                 "models": [{"lang_code": "en", "model_name": "en_core_web_sm"}],
+                # Set Presidio's documented spaCy NER defaults explicitly so
+                # startup stays quiet across supported Presidio releases.
+                "ner_model_configuration": {
+                    "model_to_presidio_entity_mapping": MODEL_TO_PRESIDIO_ENTITY_MAPPING,
+                    "low_score_entity_names": LOW_SCORE_ENTITY_NAMES,
+                    "labels_to_ignore": LABELS_TO_IGNORE,
+                },
             }
         )
         nlp_engine = provider.create_engine()

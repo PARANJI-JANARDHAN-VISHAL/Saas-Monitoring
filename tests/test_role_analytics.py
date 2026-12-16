@@ -167,6 +167,61 @@ async def test_provider_activity_mismatch_flows_into_risk_and_role_alert(db, mon
     assert alert["title"] == "Role-based access mismatch detected"
 
 
+@pytest.mark.asyncio
+async def test_delta_snapshot_does_not_create_ewma_burst_or_alert_noise(db, monkeypatch):
+    monkeypatch.setattr(settings, "AUTO_RISK_ENABLED", True)
+    user_id = "delta-sync-user"
+    await db.users.insert_one({"user_id": user_id, "business_role": "GENERAL"})
+    event = EventModel(
+        event_id="delta-sync-event-0001",
+        user_id=user_id,
+        source="provider_api",
+        saas_app="onedrive",
+        event_type="onedrive.delta_modify",
+        action=ActionEnum.MODIFY,
+        resource_id="drive-file-1",
+        resource_name="Shared project notes.txt",
+        metadata={"identity_verified": True, "event_origin": "delta_metadata_state_change"},
+    ).model_dump()
+    await db.events.insert_one(event)
+
+    await evaluate_persisted_endpoint_event(db, event)
+
+    assert await db.behavior_profiles.count_documents({"user_id": user_id}) == 0
+    assert await db.anomalies.count_documents({"event_id": event["event_id"]}) == 0
+    assert await db.risk_assessments.count_documents({"event_id": event["event_id"]}) == 0
+    assert await db.alerts.count_documents({"event_id": event["event_id"]}) == 0
+
+
+@pytest.mark.asyncio
+async def test_delta_snapshot_keeps_role_mismatch_without_inventing_rate_anomaly(db, monkeypatch):
+    monkeypatch.setattr(settings, "AUTO_RISK_ENABLED", True)
+    user_id = "delta-role-user"
+    await db.users.insert_one({"user_id": user_id, "business_role": "HR"})
+    event = EventModel(
+        event_id="delta-role-event-0001",
+        user_id=user_id,
+        source="provider_api",
+        saas_app="onedrive",
+        event_type="onedrive.delta_permission_change",
+        action=ActionEnum.PERMISSION_CHANGE,
+        resource_id="drive-file-2",
+        resource_name="Quarterly Finance invoices.xlsx",
+        metadata={"identity_verified": True, "event_origin": "delta_metadata_state_change"},
+    ).model_dump()
+    await db.events.insert_one(event)
+
+    await evaluate_persisted_endpoint_event(db, event)
+
+    anomaly = await db.anomalies.find_one({"event_id": event["event_id"]})
+    risk = await db.risk_assessments.find_one({"event_id": event["event_id"]})
+    assert anomaly["role_mismatch"] is True
+    assert anomaly["deviation"] == 1.0
+    assert "Activity rate exceeded" not in anomaly["reason"]
+    assert "ROLE_POLICY_MISMATCH" in risk["risk_factors"]
+    assert await db.behavior_profiles.count_documents({"user_id": user_id}) == 0
+
+
 def test_role_only_explanation_does_not_claim_rate_spike():
     factors, explanation = generate_risk_explanation(
         0, 90, None, {"is_anomaly": True, "role_mismatch": True,

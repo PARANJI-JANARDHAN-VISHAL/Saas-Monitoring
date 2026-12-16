@@ -548,14 +548,14 @@ def _activity_event(activity: dict[str, Any], namespace: str) -> Optional[CloudA
             continue
         candidate = action_record.get("detail")
         if isinstance(candidate, dict):
-            supported = next((key for key in ("upload", "create", "edit", "rename", "move", "delete", "restore", "permissionChange") if key in candidate), None)
+            supported = next((key for key in ("upload", "create", "edit", "rename", "move", "delete", "restore", "permissionChange", "comment") if key in candidate), None)
             if supported:
                 detail, detail_key = candidate[supported], supported
                 break
     if detail_key is None:
         primary = activity.get("primaryActionDetail")
         if isinstance(primary, dict):
-            detail_key = next((key for key in ("upload", "create", "edit", "rename", "move", "delete", "restore", "permissionChange") if key in primary), None)
+            detail_key = next((key for key in ("upload", "create", "edit", "rename", "move", "delete", "restore", "permissionChange", "comment") if key in primary), None)
             detail = primary.get(detail_key) if detail_key else None
     mapping = {
         "upload": ("google_drive.file_uploaded", ActionEnum.UPLOAD),
@@ -566,6 +566,9 @@ def _activity_event(activity: dict[str, Any], namespace: str) -> Optional[CloudA
         "delete": ("google_drive.file_deleted", ActionEnum.DELETE),
         "restore": ("google_drive.file_restored", ActionEnum.MODIFY),
         "permissionChange": ("google_drive.permission_changed", ActionEnum.PERMISSION_CHANGE),
+        # Drive Activity exposes comment actions but the app intentionally
+        # stores only the action and actor metadata, never comment text.
+        "comment": ("google_drive.comment_activity", ActionEnum.MODIFY),
     }
     if detail_key not in mapping:
         return None

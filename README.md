@@ -108,10 +108,12 @@ These are deliberate boundaries, not hidden behavior:
    No endpoint collector reads document contents. User-selected OCR uploads are
    processed by the API for that request and are not retained.
 4. **SaaS proxy events are unattributed.** The backend clears `user_id` from
-   proxy events and marks them `identity_verified: false`. A raw proxy event
-   therefore cannot be attributed to an employee, and it is not counted as a
-   measured user access signal. User attribution requires a separate verified
-   identity mapping that is not implemented.
+   proxy events and marks them `identity_verified: false`; they are not counted
+   as measured user access signals. Provider webhooks and provider activity
+   feeds can be mapped when the source supplies a stable actor ID and an
+   administrator has created an account-scoped mapping. Metadata snapshots
+   without an actor remain unverified. A connected account or file owner is
+   never treated as proof of the person who acted.
 5. **Role analytics are heuristic.** They classify known department terms in
    attributed endpoint metadata, do not understand document content, and skip
    unknown or shared categories. Unattributed proxy events are not assigned a
@@ -313,19 +315,20 @@ For a one-off OCR scan with no behavioral baseline, the available privacy
 signal is renormalized to its full value; missing behavior is not treated as a
 measured zero. The assessment remains marked partial.
 
-**Access-signal limitation:** proxy events are stored unattributed
-(`user_id=None`), so the access signal is currently unavailable for user risk
-scoring. It is omitted rather than counted as zero. The endpoint signal comes
-from authenticated agent events.
+**Access-signal limitation:** raw proxy events remain unattributed
+(`user_id=None`), so those events cannot contribute to an individual's access
+score. Actor-verified webhook and provider activity events may contribute when
+they are explicitly mapped. Batch metadata snapshots without an actor are
+excluded from EWMA rate learning because poll cadence does not measure a user's
+action rate. The endpoint signal comes from authenticated agent events.
 
 **Role-policy scoring:** administrators assign a business role separately from
 the `ADMIN` / `USER` application permission. A mismatch on an attributed
-endpoint event sets a rule-based score (65–90) that feeds the behavior signal
-and adds `ROLE_POLICY_MISMATCH` to the explanation. The policy inspects
-resource and application metadata transiently, then stores only the role,
-category labels and score. It does not infer an employee's job or inspect file
-contents. SaaS proxy events remain excluded until verified identity mapping is
-implemented.
+endpoint or provider activity event sets a rule-based score (65–90) that feeds
+the behavior signal and adds `ROLE_POLICY_MISMATCH` to the explanation. The
+policy inspects resource and application metadata transiently, then stores only
+the role, category labels and score. It does not infer an employee's job or
+inspect file contents. Unverified events remain excluded from role assignment.
 
 ### Thresholds
 

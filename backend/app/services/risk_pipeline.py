@@ -10,7 +10,9 @@ import logging
 import traceback
 from typing import Any
 
-from app.behavior.schemas import BehaviorAnalysisRequest
+from app.behavior.baseline import save_anomaly_finding
+from app.behavior.role_analytics import assess_role_activity
+from app.behavior.schemas import AnomalyFindingModel, BehaviorAnalysisRequest
 from app.behavior.service import analyze_behavior
 from app.core.config import settings
 from app.risk.context import endpoint_signal_for_event, access_signal_for_event, recent_context_scores, find_scoped_file
@@ -38,15 +40,47 @@ async def evaluate_persisted_endpoint_event(db, event: dict[str, Any]) -> None:
         user = await db.users.find_one({"user_id": user_id})
         file_doc = await find_scoped_file(db, event) if event.get("resource_id") else None
         analysis_event = {**event, "resource_name": event.get("resource_name") or (file_doc or {}).get("name")}
-        finding = await analyze_behavior(
-            BehaviorAnalysisRequest(
-                user_id=user_id,
-                event_id=event_id,
-                timestamp=baseline_time,
-            ),
-            business_role=(user or {}).get("business_role", "GENERAL"),
-            event=analysis_event,
+        metadata = event.get("metadata") or {}
+        is_delta_snapshot = (
+            event.get("source") == "provider_api"
+            and metadata.get("event_origin") == "delta_metadata_state_change"
         )
+        if is_delta_snapshot:
+            # Drive/Graph delta feeds report file-state changes during polling,
+            # often many at one ingestion instant. Their cadence is the
+            # collector's batch timing, not the user's action rate, so never
+            # feed these snapshots into EWMA or the download-burst window.
+            # Still apply the verified user's role policy to the event.
+            role = assess_role_activity((user or {}).get("business_role", "GENERAL"), analysis_event)
+            finding = None
+            if role["role_mismatch"]:
+                finding = AnomalyFindingModel(
+                    user_id=user_id,
+                    event_id=event_id,
+                    timestamp=baseline_time,
+                    activity_rate=0.0,
+                    ewma={},
+                    deviation=1.0,
+                    is_anomaly=True,
+                    reason=role["role_reason"] or "Activity conflicts with the user's business role.",
+                    anomaly_type="ROLE_ACCESS_MISMATCH",
+                    business_role=role["business_role"],
+                    role_mismatch=True,
+                    role_anomaly_score=role["role_anomaly_score"],
+                    observed_resource_categories=role["observed_resource_categories"],
+                    role_reason=role["role_reason"],
+                )
+                await save_anomaly_finding(finding)
+        else:
+            finding = await analyze_behavior(
+                BehaviorAnalysisRequest(
+                    user_id=user_id,
+                    event_id=event_id,
+                    timestamp=baseline_time,
+                ),
+                business_role=(user or {}).get("business_role", "GENERAL"),
+                event=analysis_event,
+            )
 
         endpoint_score = endpoint_signal_for_event(event)
         access_score = (
@@ -67,7 +101,7 @@ async def evaluate_persisted_endpoint_event(db, event: dict[str, Any]) -> None:
             sensitive_file = bool(file_finding and (file_finding.get("critical_credentials_detected")
                                                     or (file_finding.get("sensitivity_score") or 0) >= 20))
         significant = (
-            finding.is_anomaly
+            bool(finding and finding.is_anomaly)
             or endpoint_score >= 20
             or (access_score or 0.0) >= 35
             or sensitive_file
@@ -81,7 +115,7 @@ async def evaluate_persisted_endpoint_event(db, event: dict[str, Any]) -> None:
             user_id=user_id,
             event_id=event_id,
             privacy_finding_id=privacy.get("finding_id") if privacy else None,
-            anomaly_id=finding.anomaly_id,
+            anomaly_id=finding.anomaly_id if finding else None,
             timestamp=baseline_time,
         )
         assessment = await analyze_risk(
