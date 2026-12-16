@@ -81,7 +81,11 @@ def test_delta_pagination_expired_410_reset_throttling_and_network_retry():
                 "file": {"mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
                 "createdDateTime": "2026-12-01T09:00:00Z",
                 "lastModifiedDateTime": "2026-12-01T11:00:00Z",
-                "lastModifiedBy": {"user": {"email": "editor@corp.com"}},
+                "lastModifiedBy": {"user": {
+                    "email": "editor@corp.com",
+                    "id": "graph-editor",
+                    "displayName": "Editor Example",
+                }},
                 "parentReference": {"driveId": "drv-primary"},
             }
         ],
@@ -94,8 +98,12 @@ def test_delta_pagination_expired_410_reset_throttling_and_network_retry():
     assert len(changes) == 2
     assert changes[0]["action"] == "UPLOAD"
     assert changes[0]["actor_email"] is None  # Never fabricated from owner
+    assert changes[0]["actor_id"] is None
+    assert changes[0]["actor_display_name"] is None
     assert changes[1]["action"] == "MODIFY"
     assert changes[1]["actor_email"] == "editor@corp.com"
+    assert changes[1]["actor_id"] == "graph-editor"
+    assert changes[1]["actor_display_name"] == "Editor Example"
     assert next_link.endswith("token=final_cursor_xyz")
 
     # 2. Expired delta token (410 Gone) automatically resets to fresh baseline
@@ -268,6 +276,7 @@ async def test_multi_drive_cycle_sharepoint_vs_onedrive_and_live_activity_retrie
         "action": "UPLOAD",
         "actor_email": "alice@corp.com",
         "actor_id": "graph-alice",
+        "actor_display_name": "Alice Example",
         "timestamp": ts,
         "deleted": False,
         "shared": False,
@@ -329,6 +338,8 @@ async def test_multi_drive_cycle_sharepoint_vs_onedrive_and_live_activity_retrie
     assert od_items[0]["action"] == "UPLOAD"
     assert od_items[0]["user_id"] == "alice-verified"
     assert od_items[0]["metadata"]["identity_verified"] is True
+    assert od_items[0]["user_display_name"] == "Alice Example"
+    assert od_items[0]["display_identity_status"] == "PROVIDER_REPORTED"
 
     # Verify SharePoint event in Live Activity (unmapped actor stays unverified, provider=sharepoint)
     sp_resp = await client.get("/api/events", params={"saas_app": "sharepoint", "source": "provider_api"}, headers=headers)

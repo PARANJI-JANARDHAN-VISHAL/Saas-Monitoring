@@ -311,6 +311,34 @@ def test_change_and_activity_normalization_preserve_provenance_and_no_fake_reads
     assert ranged_activity is not None
     assert ranged_activity.occurred_at == datetime(2026, 12, 8, 9, 2, tzinfo=timezone.utc)
     assert ranged_activity.metadata["timestamp_precision"] == "provider_time_range_end"
+    # Actual Drive Activity v2 REST JSON represents protobuf timestamps as
+    # seconds/nanos objects. These must not be silently dropped by the collector.
+    protobuf_activity = collector._activity_event({
+        "timestamp": {"seconds": "1796720400", "nanos": 250000000},
+        "actions": [{"detail": {"edit": {}}}],
+        "actors": [{"user": {"knownUser": {
+            "personName": "people/123", "isCurrentUser": True,
+        }}}],
+        "targets": [{"driveItem": {"name": "items/file-1"}}],
+    }, namespace)
+    assert protobuf_activity is not None
+    assert protobuf_activity.occurred_at == datetime.fromtimestamp(
+        1796720400.25, tz=timezone.utc,
+    )
+    assert protobuf_activity.actor_id == "people/123"
+    protobuf_range_activity = collector._activity_event({
+        "timeRange": {
+            "startTime": {"seconds": "1796720400", "nanos": 0},
+            "endTime": {"seconds": "1796720520", "nanos": 500000000},
+        },
+        "primaryActionDetail": {"edit": {}},
+        "targets": [{"driveItem": {"name": "items/file-1"}}],
+    }, namespace)
+    assert protobuf_range_activity is not None
+    assert protobuf_range_activity.occurred_at == datetime.fromtimestamp(
+        1796720520.5, tz=timezone.utc,
+    )
+    assert protobuf_range_activity.metadata["timestamp_precision"] == "provider_time_range_end"
     unsupported = collector._activity_event({
         "timestamp": "2026-12-08T09:01:00Z",
         "actions": [{"detail": {"view": {}}}],

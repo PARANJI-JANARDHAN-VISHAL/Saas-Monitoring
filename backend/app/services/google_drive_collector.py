@@ -554,13 +554,30 @@ def _activity_event(activity: dict[str, Any], namespace: str) -> Optional[CloudA
         occurred = activity["timeRange"].get("endTime")
         range_timestamp = True
     if isinstance(occurred, dict):
-        occurred = occurred.get("timestamp") or occurred.get("range", {}).get("endTime")
-        range_timestamp = True
-    if not isinstance(occurred, str):
-        return None
-    try:
-        occurred_at = datetime.fromisoformat(occurred.replace("Z", "+00:00"))
-    except ValueError:
+        # Drive Activity v2 serializes google.protobuf.Timestamp as
+        # {seconds: "...", nanos: ...}; also accept ISO strings in legacy fixtures.
+        nested = occurred.get("timestamp")
+        if nested is None and isinstance(occurred.get("range"), dict):
+            nested = occurred["range"].get("endTime")
+        if nested is not None:
+            occurred = nested
+        elif occurred.get("seconds") is not None:
+            try:
+                occurred = datetime.fromtimestamp(
+                    float(occurred["seconds"]) + float(occurred.get("nanos") or 0) / 1_000_000_000,
+                    tz=timezone.utc,
+                )
+            except (OverflowError, TypeError, ValueError):
+                return None
+    if isinstance(occurred, datetime):
+        occurred_at = occurred.replace(tzinfo=timezone.utc) if occurred.tzinfo is None else occurred.astimezone(timezone.utc)
+    elif isinstance(occurred, str):
+        try:
+            occurred_at = datetime.fromisoformat(occurred.replace("Z", "+00:00"))
+            occurred_at = occurred_at.replace(tzinfo=timezone.utc) if occurred_at.tzinfo is None else occurred_at.astimezone(timezone.utc)
+        except ValueError:
+            return None
+    else:
         return None
     target = next((item for item in activity.get("targets", []) if isinstance(item, dict) and isinstance(item.get("driveItem"), dict)), {})
     drive_item = target.get("driveItem", {})
