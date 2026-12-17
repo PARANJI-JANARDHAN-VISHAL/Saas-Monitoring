@@ -13,6 +13,14 @@ _LOCAL = threading.local()
 _MISSING = object()
 
 
+class ScoredPIISpans(list):
+    """List-compatible sequence spans with token-label confidence metadata."""
+
+    def __init__(self, spans: list[tuple[str, int, int]], confidences: dict[tuple[str, int, int], float]):
+        super().__init__(spans)
+        self.confidences = confidences
+
+
 def _shape(word: str) -> str:
     value = "".join(
         "X" if char.isupper() else "x" if char.islower() else "d" if char.isdigit() else char
@@ -79,7 +87,9 @@ def recognize_pii_spans(text: str) -> list[tuple[str, int, int]] | None:
         return []
     labels = tagger.tag([_features([token[0] for token in tokens], i) for i in range(len(tokens))])
     spans: list[tuple[str, int, int]] = []
+    confidences: dict[tuple[str, int, int], float] = {}
     start: int | None = None
+    start_index: int | None = None
     entity_type: str | None = None
     for index, label in enumerate([*labels, "O"]):
         is_entity = label.startswith(("B-", "I-"))
@@ -89,17 +99,29 @@ def recognize_pii_spans(text: str) -> list[tuple[str, int, int]] | None:
             if start is not None:
                 end = tokens[index - 1][2]
                 if not any(char in text[start:end] for char in "\r\n"):
-                    spans.append((entity_type or "PERSON", start, end))
+                    span = (entity_type or "PERSON", start, end)
+                    spans.append(span)
+                    confidences[span] = min(
+                        float(tagger.marginal(labels[position], position))
+                        for position in range(start_index, index)
+                    ) if start_index is not None else 0.0
             start = tokens[index][1]
+            start_index = index
             entity_type = current_type
         elif not is_entity and start is not None:
             end = tokens[index - 1][2]
             # A single model span must not bridge headings or adjacent lines.
             if not any(char in text[start:end] for char in "\r\n"):
-                spans.append((entity_type or "PERSON", start, end))
+                span = (entity_type or "PERSON", start, end)
+                spans.append(span)
+                confidences[span] = min(
+                    float(tagger.marginal(labels[position], position))
+                    for position in range(start_index, index)
+                ) if start_index is not None else 0.0
             start = None
+            start_index = None
             entity_type = None
-    return spans
+    return ScoredPIISpans(spans, confidences)
 
 
 def recognize_person_spans(text: str) -> list[tuple[int, int]] | None:

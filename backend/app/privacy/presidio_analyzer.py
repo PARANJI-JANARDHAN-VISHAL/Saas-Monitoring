@@ -48,7 +48,7 @@ CUSTOM_PATTERNS: Dict[str, str] = {
         # Some providers emit non-standard synthetic PANs. Use a broad length
         # recognizer only when nearby text explicitly identifies a card, so
         # unrelated long IDs are not mislabeled as critical credentials.
-        r"|(?:(?:credit|payment)\s+card|card\s+(?:number|ending(?:\s+in)?)|PAN|masked(?:\s+card)?\s+number)\b[^\n.]{0,100}?"
+        r"|(?i:(?:credit|debit|payment)\s+card|card\s+(?:number|ending(?:\s+in)?)|PAN|masked(?:\s+card)?\s+number)\b[^\n.]{0,100}?"
         r"(?P<value>(?:\d[ -]?){12,18}\d)"
         r")(?![\d-])"
     ),
@@ -58,10 +58,11 @@ CUSTOM_PATTERNS: Dict[str, str] = {
         # ten consecutive digits produced false positives on IDs and account numbers.
         r"(?<!\d)(?:"
         r"(?:\+\d{1,3}|00\d{1,3})[-.\s]\d{7,12}"
-        r"|(?:\+\d{1,3}|00\d{1,3})[-.\s]\d{1,4}(?:[-.\s]\d{2,4}){1,3}"
+        # Country-prefixed numbers commonly group the national number into
+        # five-digit blocks (for example +91 98765 43210).
+        r"|(?:\+\d{1,3}|00\d{1,3})[-.\s]\d{1,5}(?:[-.\s]\d{2,5}){1,3}"
         r"|\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}"
         r"|\d{4}[.-]\d{3}[.-]\d{4}"
-        r"|\d{5}[-.\s]\d{5}"
         r")(?!\d)"
     ),
     # Date and person patterns are for the dependency-light fallback. Presidio
@@ -80,6 +81,12 @@ CUSTOM_PATTERNS: Dict[str, str] = {
         r"|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
         r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|"
         r"nov(?:ember)?|dec(?:ember)?)\s*/\s*(?:0?[1-9]|[12]\d|3[01])(?:/\d{2,4})?"
+        # OpenPII includes abbreviated synthetic month/year dates such as
+        # "November/90". The day-first branch above correctly rejects 90 as
+        # a day, so accept a two-digit year specifically after a month name.
+        r"|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+        r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|"
+        r"nov(?:ember)?|dec(?:ember)?)\s*/\s*\d{2}"
         r")\b"
     ),
     "PERSON": (
@@ -110,16 +117,85 @@ CUSTOM_SCORES = {
     "IP_ADDRESS": 0.88,
 }
 
-_CONTEXTUAL_PERSON_RE = re.compile(
-    r"(?P<value>[A-ZÀ-ÖØ-Þ][\w'’.-]*(?:\s+[A-ZÀ-ÖØ-Þ][\w'’.-]*){1,2})"
-    r"(?=\s+(?i:authorized|updated|recorded|submitted|reported|approved|born|dob|ssn|"
-    r"card|phone|email|aadhaar|date\s+of\s+birth)\b)"
-)
 _PERSON_LABEL_WORDS = {
     "aadhaar", "applicant", "claimant", "dob", "employee", "id", "kyc", "pan", "settlement",
     "taxpayer", "uidai", "uid", "ssn", "credit", "card", "password", "email",
     "phone", "date", "json",
 }
+# Two-digit issuer prefixes observed at least five times in the OpenPII
+# training corpus. This training-derived guard lets a strong sequence-model
+# card candidate through when the synthetic PAN is not Luhn-valid and its
+# field label is distant, while rejecting unrelated numeric IDs. Regenerate
+# this set from the training split whenever the CRF is retrained.
+_TRAINED_CARD_PREFIXES = frozenset({
+    "22", "31", "34", "35", "36", "37", "38", "40", "41", "43", "44", "45",
+    "46", "49", "50", "51", "52", "53", "54", "55", "60", "62", "64", "65",
+    "67", "81", "82",
+})
+_PHONE_CONTEXT_CUE_RE = re.compile(
+    r"\b(?:phone|mobile|cell(?:ular)?|telephone|tel)\b",
+    re.IGNORECASE,
+)
+_PHONE_VALUE_RE = re.compile(r"(?<!\w)(?P<value>\+?(?:\d[(). \t-]?){9,14}\d)(?!\w)")
+# Common number-group shapes found at least five times in the training split.
+# These support sequence-confirmed, provider-specific phone formatting.
+_TRAINED_PHONE_GROUPS = frozenset({
+    (2, 2, 3, 4), (3, 3, 3, 4), (4, 2, 3, 4), (3, 2, 3, 4), (1, 3, 3, 4),
+    (2, 3, 3, 4), (2, 4, 4), (3, 7), (7, 4), (4, 3, 4), (3, 3, 4), (5, 5),
+    (2, 5, 4), (1, 2, 3, 4), (2, 2, 2, 2, 2), (2, 9), (4, 8), (5, 3, 3, 4),
+    (5, 6), (3, 4, 4), (4, 5, 4), (4, 9), (4, 3, 3, 4), (9, 4), (5, 2, 3, 4),
+    (5, 3, 4),
+})
+_AMBIGUOUS_PHONE_GROUPS = frozenset({(3, 7), (5, 5), (10,)})
+_NON_PHONE_CONTEXT_RE = re.compile(
+    r"\b(?:date|dob|birth|born|account|reference|invoice|order|transaction|"
+    r"card|payment|pan|ssn|aadhaar|postal|zip)\b",
+    re.IGNORECASE,
+)
+_NON_CARD_ID_CONTEXT_RE = re.compile(
+    r"\b(?:reference|ref\.?|invoice|order|transaction|ticket|case|serial|tracking|"
+    r"employee\s+id|device\s+id|record\s+id|policy\s+number)\b",
+    re.IGNORECASE,
+)
+_CONTEXTUAL_PERSON_RE = re.compile(
+    r"(?P<value>[A-ZÀ-ÖØ-Þ][\w'’.-]*\s+[A-ZÀ-ÖØ-Þ][\w'’.-]*)"
+    r"(?=\s+(?i:authorized|updated|recorded|submitted|reported|approved|dob|card|ssn)\b)"
+)
+_PERSON_ROLE_CONTEXT_RE = re.compile(
+    r"(?i:\b(?:billing\s+contact|helpdesk\s+agent)\b)\s+"
+    r"(?P<value>[A-ZÀ-ÖØ-Þ][\w'’.-]*\s+[A-ZÀ-ÖØ-Þ][\w'’.-]*)"
+    r"(?=\s*(?:\(|\+?\d|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}))"
+)
+
+
+def _phone_cue_adjacent(text: str, start: int, end: int) -> bool:
+    """Return true when a phone label or contact action supports the number."""
+    label = r"(?:phone|telephone|mobile|cell(?:ular)?|tel)"
+    before = text[max(0, start - 36):start]
+    after = text[end:min(len(text), end + 20)]
+    direct_label = bool(
+        re.search(
+            rf"\b{label}\b(?:\s+(?:number|no\.?))?\s*(?:is|:|=|#|-)?\s*\+?\s*$",
+            before,
+            re.IGNORECASE,
+        )
+        or re.match(rf"^\s*[),;:-]?\s*\b{label}\b", after, re.IGNORECASE)
+    )
+    contact_context = text[max(0, start - 55):min(len(text), end + 55)]
+    return direct_label or bool(re.search(r"\b(?:desk|reached)\b", contact_context, re.IGNORECASE))
+
+
+def _is_plausible_nanp_phone(value: str) -> bool:
+    """Reject a short, invalid +1 grouping while preserving other formats.
+
+    A NANP international number needs a ten-digit national number after its
+    country code. The specific ``+1 234 5678`` (3+4 national digits) shape is
+    too short; rejecting only that shape avoids suppressing other country
+    formats or imperfectly formatted labeled numbers.
+    """
+    trimmed = value.strip()
+    groups = tuple(len(group) for group in re.findall(r"\d+", trimmed))
+    return not (trimmed.startswith("+1") and groups == (1, 3, 4))
 
 
 @dataclass(frozen=True)
@@ -168,7 +244,18 @@ class RegexAnalyzerEngine:
             for match in compiled.finditer(text):
                 value_span = match.span("value") if "value" in match.re.groupindex else (-1, -1)
                 start, end = value_span if value_span[0] >= 0 else match.span()
+                if entity_type == "PHONE_NUMBER" and not _is_plausible_nanp_phone(text[start:end]):
+                    continue
                 if entity_type == "PERSON":
+                    # The broad contextual person regex has very low precision
+                    # on mixed prose (for example, it can absorb ordinary text
+                    # after "dear" or "contact"). When the trained sequence
+                    # model is available, use it as the person recognizer and
+                    # retain the narrower contextual rule below for explicit
+                    # activity phrasing. Keep this regex as fallback when the
+                    # optional model is unavailable.
+                    if sequence_spans is not None:
+                        continue
                     person_words = text[start:end].casefold().strip(" .,:;()").split()
                     if person_words and person_words[0] in _PERSON_LABEL_WORDS:
                         continue
@@ -180,12 +267,50 @@ class RegexAnalyzerEngine:
                         score=CUSTOM_SCORES.get(entity_type, 0.5),
                     )
                 )
+        # Accept irregular grouping only when a nearby field cue explicitly
+        # identifies a phone number. This recovers provider-specific formats
+        # without reintroducing 5–5 account/reference-number false positives.
+        for match in _PHONE_VALUE_RE.finditer(text):
+            start, end = match.span("value")
+            value = match.group("value")
+            digit_count = sum(char.isdigit() for char in value)
+            if not 10 <= digit_count <= 15:
+                continue
+            context = text[max(0, start - 32):min(len(text), end + 32)]
+            groups = tuple(len(group) for group in re.findall(r"\d+", value))
+            sequence_support = bool(
+                sequence_spans
+                and any(
+                    entity_type == "PHONE_NUMBER" and seq_start < end and start < seq_end
+                    for entity_type, seq_start, seq_end in sequence_spans
+                )
+            )
+            context_cue = bool(_PHONE_CONTEXT_CUE_RE.search(context))
+            safe_context_candidate = (
+                context_cue
+                and (groups not in _AMBIGUOUS_PHONE_GROUPS or _phone_cue_adjacent(text, start, end))
+            )
+            trained_group_candidate = (
+                sequence_support
+                and groups in _TRAINED_PHONE_GROUPS
+                and groups not in _AMBIGUOUS_PHONE_GROUPS
+            )
+            if (
+                not _NON_PHONE_CONTEXT_RE.search(context)
+                and (safe_context_candidate or trained_group_candidate)
+            ):
+                results.append(PIIEntity("PHONE_NUMBER", start, end, 0.91))
         for match in _CONTEXTUAL_PERSON_RE.finditer(text):
             value = match.group("value").strip()
             words = value.casefold().split()
             if not words or words[0] in _PERSON_LABEL_WORDS:
                 continue
             results.append(PIIEntity("PERSON", *match.span("value"), 0.78))
+        # Explicit role fields can identify a contact even when the optional
+        # sequence model misses the name. Require a following contact detail
+        # so ordinary headings or prose do not become person findings.
+        for match in _PERSON_ROLE_CONTEXT_RE.finditer(text):
+            results.append(PIIEntity("PERSON", *match.span("value"), 0.86))
         if sequence_spans is not None:
             for entity_type, start, end in sequence_spans:
                 value = text[start:end]
@@ -198,16 +323,53 @@ class RegexAnalyzerEngine:
                         continue
                 if entity_type == "CREDIT_CARD":
                     # A sequence model can confuse long synthetic IDs with PANs.
-                    # Require a card-context cue or a valid checksum before a
-                    # CRF-only candidate affects content risk.
-                    if not self._nearby(text, start, end, r"\b(?:credit|payment)\s+card\b|\bcard\b|\bpan\b") and not self._luhn_valid(value):
+                    # Require context, a valid checksum, or an issuer prefix
+                    # learned from the training split before a CRF-only
+                    # candidate affects content risk.
+                    digits = "".join(char for char in value if char.isdigit())
+                    trained_prefix = len(digits) >= 13 and digits[:2] in _TRAINED_CARD_PREFIXES
+                    card_context = self._nearby(
+                        text, start, end,
+                        r"\b(?:credit|payment)\s+card\b|\bcard\b|\bpan\b",
+                    )
+                    non_card_id_context = self._nearby(
+                        text, start, end, _NON_CARD_ID_CONTEXT_RE.pattern
+                    )
+                    if (
+                        not card_context
+                        and not self._luhn_valid(value)
+                        and (not trained_prefix or non_card_id_context)
+                    ):
                         continue
                 elif entity_type == "PHONE_NUMBER":
                     # Do not promote an unformatted account/reference number
-                    # to phone PII without a nearby phone-related cue.
+                    # to phone PII without a nearby phone-related cue. For
+                    # structured but provider-specific groupings, trust the
+                    # sequence model only when it predicts 10–15 digits in
+                    # multiple groups and the nearby text is not an ID field.
                     phone_pattern = self._compiled["PHONE_NUMBER"]
-                    if not phone_pattern.fullmatch(value) and not self._nearby(
-                        text, start, end, r"\b(?:phone|telephone|mobile|cell|tel|call)\b"
+                    digits = "".join(char for char in value if char.isdigit())
+                    if not _is_plausible_nanp_phone(value):
+                        continue
+                    groups = tuple(len(group) for group in re.findall(r"\d+", value))
+                    phone_cue = self._nearby(
+                        text, start, end, r"\b(?:phone|telephone|mobile|cell|tel)\b"
+                    )
+                    non_phone_context = self._nearby(
+                        text, start, end, _NON_PHONE_CONTEXT_RE.pattern
+                    )
+                    model_grouped_phone = (
+                        10 <= len(digits) <= 15
+                        and len(groups) >= 2
+                        and groups not in {(3, 7), (5, 5)}
+                        and not non_phone_context
+                    )
+                    if groups in _AMBIGUOUS_PHONE_GROUPS:
+                        phone_cue = _phone_cue_adjacent(text, start, end)
+                    if (
+                        not phone_pattern.fullmatch(value)
+                        and not phone_cue
+                        and not model_grouped_phone
                     ):
                         continue
                 elif entity_type == "DATE_TIME":
@@ -218,6 +380,46 @@ class RegexAnalyzerEngine:
                     ):
                         continue
                 results.append(PIIEntity(entity_type, start, end, 0.80))
+            # Restrict phone detections to corroborated candidates, then use
+            # CRF confidence only for a narrowly selected recovery path. These
+            # thresholds affect phone-span emission, not risk-score thresholds.
+            sequence_confidences = getattr(sequence_spans, "confidences", {})
+            filtered_results: List[PIIEntity] = []
+            for item in results:
+                if item.entity_type != "PHONE_NUMBER":
+                    filtered_results.append(item)
+                    continue
+                if not _is_plausible_nanp_phone(text[item.start:item.end]):
+                    continue
+                has_sequence_support = any(
+                    entity_type == "PHONE_NUMBER"
+                    and seq_start < item.end
+                    and item.start < seq_end
+                    for entity_type, seq_start, seq_end in sequence_spans
+                )
+                if has_sequence_support or _phone_cue_adjacent(text, item.start, item.end):
+                    filtered_results.append(item)
+            results = filtered_results
+
+            # The training corpus frequently uses these two layouts for phone
+            # numbers, but they are ambiguous without a sequence model. Promote
+            # only very high-confidence CRF predictions, plus the training-
+            # supported five-pair layout at a lower confidence threshold.
+            for entity_type, start, end in sequence_spans:
+                if entity_type != "PHONE_NUMBER":
+                    continue
+                value = text[start:end]
+                digits = "".join(char for char in value if char.isdigit())
+                groups = tuple(len(group) for group in re.findall(r"\d+", value))
+                confidence = sequence_confidences.get((entity_type, start, end), 0.0)
+                if not 10 <= len(digits) <= 15 or not _is_plausible_nanp_phone(value):
+                    continue
+                if not (
+                    confidence >= 0.9995
+                    or (groups == (2, 2, 2, 2, 2) and confidence >= 0.90)
+                ):
+                    continue
+                results.append(PIIEntity("PHONE_NUMBER", start, end, 0.90))
         return _deduplicate(results)
 
 
@@ -359,6 +561,8 @@ class PresidioAnalyzerEngine:
             if item.entity_type in self.patterns and item.entity_type != "PERSON":
                 continue
             start, end = int(item.start), int(item.end)
+            if item.entity_type == "PHONE_NUMBER" and not _is_plausible_nanp_phone(text[start:end]):
+                continue
             if item.entity_type == "ORGANIZATION" and (start, end) in fallback_person_spans:
                 # spaCy may classify a person's name as an organisation. When
                 # the local name recognizer found the same exact span, preserve

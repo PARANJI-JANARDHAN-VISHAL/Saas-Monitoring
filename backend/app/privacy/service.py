@@ -39,7 +39,21 @@ def _detect_entities(text: str, chunk_size: int):
                 merged[-1] = (previous_type, previous_start, max(previous_end, span_end))
             else:
                 merged.append((entity_type, span_start, span_end))
-        return merged
+        # A chunk can start inside a payment card, causing the sequence model
+        # to interpret part of that PAN as a phone number. Once another
+        # overlapping chunk identifies the full card, discard the contained
+        # phone fragment so one value cannot contribute two findings.
+        card_spans = [
+            (start, end)
+            for entity_type, start, end in merged
+            if entity_type == "CREDIT_CARD"
+        ]
+        return [
+            item
+            for item in merged
+            if item[0] != "PHONE_NUMBER"
+            or not any(start < item[2] and item[1] < end for start, end in card_spans)
+        ]
 
 
 async def analyze_text(

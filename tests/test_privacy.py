@@ -103,14 +103,105 @@ def test_regex_fallback_detects_contextual_person_and_date_without_bare_number_f
     engine = RegexAnalyzerEngine()
     text = (
         "Hi Sheila Anoma, call +26 28.246 0883 on 18th October 1982. "
-        "Account reference 1234567890 is not a phone number."
+        "Account reference 12345-67890 is not a phone number."
     )
     findings = engine.analyze(text)
     by_type = {item.entity_type: text[item.start:item.end] for item in findings}
     assert by_type["PERSON"] == "Sheila Anoma"
     assert by_type["DATE_TIME"] == "18th October 1982"
     assert by_type["PHONE_NUMBER"] == "+26 28.246 0883"
-    assert "1234567890" not in by_type.values()
+    assert "12345-67890" not in by_type.values()
+
+
+def test_phone_detector_rejects_short_north_american_country_code_number():
+    engine = RegexAnalyzerEngine()
+    valid = "Call +1-202-555-0129 or +44 20 7946 0958."
+    valid_numbers = [
+        valid[item.start:item.end]
+        for item in engine.analyze(valid)
+        if item.entity_type == "PHONE_NUMBER"
+    ]
+    assert "+1-202-555-0129" in valid_numbers
+    assert "+44 20 7946 0958" in valid_numbers
+
+    invalid = "Reference +1 234 5678 should not be classified as a phone number."
+    assert not [
+        item for item in engine.analyze(invalid)
+        if item.entity_type == "PHONE_NUMBER"
+    ]
+
+
+def test_phone_detector_uses_contact_desk_and_reached_context():
+    engine = RegexAnalyzerEngine()
+    samples = (
+        "Claimant record reached (650) 555-0148.",
+        "Regional desk (408) 555-0177 and compliance@example.org.",
+    )
+    for text in samples:
+        assert any(item.entity_type == "PHONE_NUMBER" for item in engine.analyze(text))
+
+
+def test_crf_sequence_spans_keep_assigned_label_confidence(monkeypatch):
+    from app.privacy import crf_person
+
+    class FakeTagger:
+        def tag(self, _features):
+            return ["O", "B-PHONE_NUMBER", "I-PHONE_NUMBER", "I-PHONE_NUMBER"]
+
+        def marginal(self, label, position):
+            assert label in {"O", "B-PHONE_NUMBER", "I-PHONE_NUMBER"}
+            return {1: 0.99, 2: 0.96, 3: 0.98}.get(position, 1.0)
+
+    monkeypatch.setattr(crf_person, "_tagger", lambda: FakeTagger())
+    spans = crf_person.recognize_pii_spans("Call 202 555 0199")
+
+    assert spans == [("PHONE_NUMBER", 5, 17)]
+    assert spans.confidences[("PHONE_NUMBER", 5, 17)] == 0.96
+
+
+def test_regex_fallback_detects_month_two_digit_year_format():
+    engine = RegexAnalyzerEngine()
+    text = "The policy was issued in November/90 and reviewed later."
+    dates = [
+        text[item.start:item.end]
+        for item in engine.analyze(text)
+        if item.entity_type == "DATE_TIME"
+    ]
+    assert dates == ["November/90"]
+
+
+def test_person_regex_is_fallback_only_when_sequence_model_is_available(monkeypatch):
+    from app.privacy import presidio_analyzer
+
+    # An available sequence model returning no names should prevent the broad
+    # fallback pattern from labeling ordinary prose as a person.
+    monkeypatch.setattr(presidio_analyzer, "recognize_pii_spans", lambda _text: [])
+    text = "Dear Customer Support, please contact the help desk."
+    assert not [
+        item for item in RegexAnalyzerEngine().analyze(text)
+        if item.entity_type == "PERSON"
+    ]
+
+    role_text = (
+        "Billing contact Grace Kelly (206) 555-0166. "
+        "Helpdesk agent Chloe Diaz +1-617-555-0129."
+    )
+    role_people = [
+        role_text[item.start:item.end]
+        for item in RegexAnalyzerEngine().analyze(role_text)
+        if item.entity_type == "PERSON"
+    ]
+    assert role_people == ["Grace Kelly", "Chloe Diaz"]
+
+    # When the optional model is unavailable, keep the contextual fallback.
+    monkeypatch.setattr(presidio_analyzer, "recognize_pii_spans", lambda _text: None)
+    text = "Hi Sheila Anoma, please call our office."
+    people = [
+        text[item.start:item.end]
+        for item in RegexAnalyzerEngine().analyze(text)
+        if item.entity_type == "PERSON"
+    ]
+    assert people == ["Sheila Anoma"]
 
 
 def test_regex_person_detection_does_not_treat_section_headings_as_names():
